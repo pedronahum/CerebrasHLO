@@ -5,6 +5,7 @@ target_link_libraries(cerebras-hlo-opt
   PRIVATE
   CerebrasHLOFabric
   CerebrasHLOFabricTransforms
+  CerebrasHLOXernImport
   MLIRIR
   MLIRParser
   MLIRSupport

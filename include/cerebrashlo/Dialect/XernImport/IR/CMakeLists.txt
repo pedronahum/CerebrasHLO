@@ -1,0 +1,8 @@
+set(LLVM_TARGET_DEFINITIONS XernImport.td)
+mlir_tablegen(XernImportDialect.h.inc -gen-dialect-decls -dialect=xern)
+mlir_tablegen(XernImportDialect.cpp.inc -gen-dialect-defs -dialect=xern)
+mlir_tablegen(XernImportAttrs.h.inc -gen-attrdef-decls -attrdefs-dialect=xern)
+mlir_tablegen(XernImportAttrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=xern)
+mlir_tablegen(XernImportTypes.h.inc -gen-typedef-decls -typedefs-dialect=xern)
+mlir_tablegen(XernImportTypes.cpp.inc -gen-typedef-defs -typedefs-dialect=xern)
+add_public_tablegen_target(CerebrasHLOXernImportIncGen)

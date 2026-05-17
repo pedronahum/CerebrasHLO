@@ -18,3 +18,7 @@ compile_commands.json
 
 # Emitter-generated CSL
 examples/p1_gemm/csl/
+
+# P2 generated intermediates
+examples/p2_matmul/csl/
+examples/p2_matmul/*.fabric.mlir

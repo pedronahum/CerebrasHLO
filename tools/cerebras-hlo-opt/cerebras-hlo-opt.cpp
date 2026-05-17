@@ -10,10 +10,12 @@
 
 #include "cerebrashlo/Dialect/Fabric/IR/FabricDialect.h"
 #include "cerebrashlo/Dialect/Fabric/Transforms/Passes.h"
+#include "cerebrashlo/Dialect/XernImport/IR/XernImport.h"
 
 int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
   registry.insert<cerebrashlo::fabric::FabricDialect>();
+  registry.insert<cerebrashlo::xern::XernImportDialect>();
 
   cerebrashlo::fabric::registerFabricPasses();
 
