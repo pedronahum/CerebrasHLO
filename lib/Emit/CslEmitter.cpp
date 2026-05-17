@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 #include "cerebrashlo/Emit/CslEmitter.h"
 
+#include "SpatialGemmTemplate.h" // generated: kernels/spatial_gemm/ embedded
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
@@ -37,6 +38,7 @@ struct Tensor {
 
 struct GemmSpec {
   int64_t m = 0, k = 0, n = 0;
+  int64_t grid = 1; // PE-rectangle edge: 1 = single-PE, P>1 = spatial SUMMA
   Tensor a, b, c;
   std::string kernelLoc;
 };
@@ -96,10 +98,12 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
     rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
     return failure();
   }
-  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
-    rect.emitOpError("P1 CSL emitter supports only a 1x1 rectangle");
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != rshape[1] || rshape[0] < 1) {
+    rect.emitOpError("CSL emitter supports a square PxP rectangle");
     return failure();
   }
+  int64_t grid = rshape[0];
 
   KernelOp kernel;
   for (Operation &op : rect.getBody().front()) {
@@ -168,6 +172,19 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   spec.c = {collectC.getName().str(), hostDtypeOf(c.getElementType()),
             locStr(collectC)};
   spec.kernelLoc = locStr(kernel);
+  spec.grid = grid;
+  if (grid > 1) {
+    if (spec.m % grid || spec.k % grid || spec.n % grid) {
+      kernel.emitOpError("spatial @gemm dimensions must be divisible by the "
+                         "grid P");
+      return failure();
+    }
+    if (!a.getElementType().isF32() || !b.getElementType().isF32() ||
+        !c.getElementType().isF32()) {
+      kernel.emitOpError("the P3 spatial GEMM template is f32-only");
+      return failure();
+    }
+  }
   return spec;
 }
 
@@ -292,6 +309,46 @@ std::string buildSourcemap(const std::vector<SrcEntry> &smap) {
   return out;
 }
 
+std::string buildSpatialManifest(const GemmSpec &g) {
+  int64_t P = g.grid, Mt = g.m / P, Kt = g.k / P, Nt = g.n / P;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"spatial_gemm\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"grid\": [" << P << ", " << P << "],\n"
+     << "  \"tile\": { \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": "
+     << Nt << " },\n"
+     << "  \"cslc_params\": \"P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
+     << ",Nt:" << Nt << "\",\n"
+     << "  \"fabric_dims\": [" << (P + 7) << ", " << (P + 2) << "],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n"
+     << "    { \"name\": \"A\", \"shape\": [" << g.m << ", " << g.k
+     << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"B\", \"shape\": [" << g.k << ", " << g.n
+     << "], \"dtype\": \"f32\" }\n"
+     << "  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"C\", \"shape\": [" << g.m << ", " << g.n
+     << "], \"dtype\": \"f32\" }\n"
+     << "  ]\n}\n";
+  return out;
+}
+
+std::string buildSpatialSourcemap(const GemmSpec &g) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n  \"entries\": [\n"
+     << "    { \"file\": \"pe.csl\", \"line\": 1, \"fabric_op\": "
+     << "\"fabric.kernel\", \"fabric_loc\": \"" << jsonEscape(g.kernelLoc)
+     << "\", \"detail\": \"spatial_gemm SUMMA " << g.grid << "x" << g.grid
+     << "\" }\n  ]\n}\n";
+  return out;
+}
+
 } // namespace
 
 FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
@@ -299,11 +356,22 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
   if (failed(spec))
     return failure();
 
-  std::vector<SrcEntry> smap;
   EmitResult result;
-  result.peCsl = buildPeCsl(*spec, smap);
-  result.layoutCsl = buildLayoutCsl(*spec);
-  result.manifestJson = buildManifest(*spec);
-  result.sourcemapJson = buildSourcemap(smap);
+  if (spec->grid == 1) {
+    // Single PE: the correctness-first scalar triple loop (P1).
+    std::vector<SrcEntry> smap;
+    result.peCsl = buildPeCsl(*spec, smap);
+    result.layoutCsl = buildLayoutCsl(*spec);
+    result.manifestJson = buildManifest(*spec);
+    result.sourcemapJson = buildSourcemap(smap);
+  } else {
+    // Spatial SUMMA on a PxP rectangle: select the hand-tuned kernel
+    // template (DESIGN.md §6, D5). The template is fully parameterised by
+    // cslc --params, so its CSL is emitted verbatim.
+    result.layoutCsl = kSpatialGemmLayoutCsl;
+    result.peCsl = kSpatialGemmPeCsl;
+    result.manifestJson = buildSpatialManifest(*spec);
+    result.sourcemapJson = buildSpatialSourcemap(*spec);
+  }
   return result;
 }
