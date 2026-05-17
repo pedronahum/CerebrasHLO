@@ -1,6 +1,6 @@
 # CerebrasHLO — Design Document
 
-**Status:** Draft v0.2 — design phase, no code yet
+**Status:** Draft v0.3 — design phase, no code yet; ready to start P0/P1 against
 **Last updated:** 2026-05-17
 **Repository:** `/Users/pedro/programming/CerebrasHLO` (standalone, sibling to `XERN/` and `MetalHLO/`)
 
@@ -9,11 +9,11 @@ program and executes it on the Cerebras Wafer-Scale Engine (WSE-2 / WSE-3). It
 is the Cerebras analogue of `MetalHLO` (StableHLO → Apple Metal) — but, as §3
 explains, it cannot be a clone of it.
 
-> **v0.2 note.** This revision incorporates a full design review. The two
-> structural changes: (a) §5.1 now gives a concrete Fabric dialect strawman;
-> (b) D5 (kernel-library-anchored composition) is promoted from a hedge to **the
-> defining architectural choice** — see §4 and §6. A review-response map is in
-> §16.
+> **v0.3 note.** This revision adds the **kernel template ABI strawman** (§6.1) —
+> the last load-bearing under-specified contract — and tightens the §5 dialect
+> strawman (SRAM-pressure analysis, op-level clarifications, pipeline
+> scheduling §5.5). It also adds a testing strategy (§12.5). Full
+> review-response history is in §16.
 
 ---
 
@@ -34,6 +34,7 @@ on a recommendation that may be revisited at the noted phase.
 | D8 | Core IR | A new **Fabric dialect** (MLIR), distinct from the front door | Confirmed 2026-05-17 |
 | D9 | How placement is encoded in the IR | **Layout in types** (verifiable), **rectangle placement in attributes** (mutated in place by the placement pass), **routing & dataflow as explicit ops** | Confirmed v0.2 — see §5.2 |
 | D10 | Training | A distinct workstream: stateful Fabric IR (resident weights/optimizer state) + multi-step runtime orchestration. Inheriting the backward *graph* from XERN is necessary but not sufficient | Confirmed v0.2 — see §11 |
+| D11 | How kernel templates declare their interface | `fabric.kernel_decl` MLIR symbols — one parameterized symbol per kernel family; cost-model-driven variant selection; structurally verified call sites | Confirmed v0.3 — see §6.1 |
 
 ---
 
@@ -188,10 +189,12 @@ evaluable.
 | `fabric.task @fn {color}` | A dataflow task bound to a color; lowers to a CSL `task` + `@bind_*`. |
 | `fabric.yield` | Region terminator. |
 
-**Verifier invariants** (maintained across all passes):
+**Verifier invariants** (structural, checked on every IR mutation):
 
-1. Every `!fabric.dtensor` value is defined inside exactly **one** `fabric.rect`
-   region — anchored to exactly one rectangle.
+1. Every `!fabric.dtensor` value is **anchored to exactly one rectangle** —
+   either by being defined inside that `fabric.rect` region, or, for
+   host-boundary ops (`fabric.dist`), by an explicit `anchor` symbol-ref
+   attribute naming the rectangle.
 2. A value's producer and consumer must have **matching `layout`**, or be
    bridged by an explicit `fabric.redist` / `fabric.route`. (Layout lives in the
    type, so this is a verification-time check, not a runtime surprise.)
@@ -199,8 +202,26 @@ evaluable.
    **and** whose timing windows overlap may share a color.
 4. Each `fabric.rect`'s `shape` plus the memcpy infrastructure must fit within
    `fabric_dims`.
-5. Per-PE resident footprint — the sum of the in-PE-memory slice of every
-   `dtensor` live on that PE — must be ≤ the PE SRAM budget (~48 KB).
+
+The **per-PE SRAM budget** (~48 KB) is deliberately *not* a structural verifier
+invariant — checking it needs per-PE liveness analysis across the rectangle. It
+is the output of a named **SRAM-pressure analysis pass**; the verifier only
+checks that an SRAM-pressure annotation, once attached, is internally
+consistent. Overflow is a typed diagnostic from that pass (§7).
+
+**Op-level clarifications.**
+
+- **`fabric.dist`** is a *program-level* op (not nested in a rect): it represents
+  the host→fabric ingest and produces a `dtensor` anchored, per invariant 1, by
+  an `anchor` attribute. `fabric.collect` is its host-egress dual.
+- **`fabric.color` is an SSA value, so color allocation *inserts* the ops that
+  produce it** — color allocation is therefore a **structural rewrite**, unlike
+  placement (§5.2), which only mutates a `fabric.rect` attribute in place. The
+  two passes' costs must not be conflated: placement is cheap and re-runnable;
+  color allocation rewrites the IR.
+- **`fabric.redist` always lowers to one or more `fabric.route`s** in a
+  pre-color-allocation *redist-legalization* pass. Consequence: every layout
+  change consumes color budget, and does so *visibly to the color allocator*.
 
 ### 5.2 Where placement decisions live (D9)
 
@@ -249,6 +270,16 @@ gap, not a calibration knob, and the policy is fixed at **P1**:
   tolerance bands** rather than a single global epsilon — so "numeric parity" is
   an unambiguous, non-flaky exit criterion.
 
+### 5.5 Pipeline scheduling
+
+Color allocation (§5.3) consumes per-route **timing windows**, so the schedule
+must be representable before it runs. v1 keeps the representation minimal: a
+scheduling pass annotates each `fabric.route` and `fabric.kernel` with a
+**timing-window attribute** — a `[start, end]` stage interval. There is no
+separate `fabric.stage` op in v1; the schedule *is* attributes, produced by the
+scheduling pass and consumed by color allocation. A richer explicit schedule
+representation is deferred until P4 demonstrates attributes are insufficient.
+
 ---
 
 ## 6. The spatial kernel library
@@ -268,6 +299,45 @@ generate spatial kernels from scratch; it **composes hand-tuned ones**.
   explicitly **not** research-grade auto-placement.
 - **Generic per-PE fallback** for the long tail of elementwise / shape ops that
   do not warrant a hand-tuned kernel.
+
+### 6.1 Strawman: the kernel template ABI
+
+Each spatial kernel template ships two artifacts — a `.csl` implementation and a
+**declaration** the composer consumes. The declaration is the contract the
+entire composer reads, so it gets a strawman now, the same way §5.1 gave the
+dialect one (D11):
+
+- **Declarations are MLIR symbols.** Each kernel family is a `fabric.kernel_decl`
+  symbol op. The build harvests every template's declaration into a single
+  registry module the composer imports. (Not external JSON — keeping the
+  declaration in MLIR lets the verifier check call sites and lets the cost model
+  read it natively.)
+- **One symbol per family, parameterized** — not a symbol per combination:
+  ```
+  fabric.kernel_decl @gemm {
+    params  = { precision : {f16, f32}, rect : {16x16, 32x32, 64x64} },
+    inputs  = [ dtensor<precision, [M,K], {px=0,py=1}>,
+                dtensor<precision, [K,N], {px=1,py=0}> ],
+    outputs = [ dtensor<f32, [M,N], {px=0,py=1}> ],
+    colors  = fn(rect) -> i32,        // color demand as a function of params
+    csl     = "kernels/gemm.csl"
+  }
+  ```
+  The composer instantiates a concrete variant — `@gemm<precision=f16,
+  rect=32x32>` — rather than the library exporting a symbol per combination.
+- **Selection is cost-model-driven, annotation-overridable.** When several
+  families match a graph cluster, kernel selection queries a cost model keyed on
+  the cluster shape and the device descriptor; an explicit Xern-MLIR annotation
+  overrides it; ties break deterministically. The v1 cost model can be a lookup
+  table seeded by P3 benchmark numbers.
+- **Call sites are verified structurally.** A `fabric.kernel` call carries a
+  resolved `iface`; the verifier checks it matches the resolved variant's
+  declared interface exactly — operand/result count, each `dtensor` layout and
+  dtype, color demand, rectangle shape. A mismatch is a compile error, not a
+  `cslc` failure three layers down.
+
+This strawman is made real as P3 builds the first templates, just as §5.1 is
+made real by P1.
 
 Because CerebrasHLO consumes Xern MLIR *after* XERN's autodiff pass, forward and
 backward graphs are composed together. The backward *graph* is inherited; the
@@ -368,14 +438,17 @@ CerebrasHLO/
 
 - CerebrasHLO consumes **Xern MLIR** emitted by XERN.
 - **Interception point.** XERN's autodiff runs before sharding and before
-  `lower_to_stablehlo`; TileIR is emitted only for `@kernel_impl` kernels during
-  the late `xat`/StableHLO lowering. CerebrasHLO intercepts the module **after
-  the autodiff pass and after mesh/sharding lowering, but before the `xatlib`
-  late pipeline and `lower_to_stablehlo`** — so no graph-level TileIR exists
-  yet. If a particular `@kernel_impl` kernel has already been lowered to TileIR,
-  CerebrasHLO **bypasses the TileIR form and re-derives from the kernel's Xern
-  MLIR body** — TileIR's HBM model is precisely what §2 rules out. The exact
-  pass boundary is pinned against XERN's pass manager as a **P2 deliverable**.
+  `lower_to_stablehlo`; TileIR is emitted for `@kernel_impl` kernels only
+  *during* the late `xat`/StableHLO lowering. CerebrasHLO intercepts the module
+  **after the autodiff pass and after mesh/sharding lowering, but before the
+  `xatlib` late pipeline and `lower_to_stablehlo`**. Because interception
+  **strictly precedes** TileIR lowering, no TileIR exists at that point and
+  every `@kernel_impl` body is still in its Xern MLIR form — there is nothing to
+  bypass and nothing to save. The invariant the P2 work must hold is exactly
+  this ordering: *interception strictly before the first pass that can lower a
+  kernel body to TileIR.* The exact pass boundary is pinned against XERN's pass
+  manager as a **P2 deliverable**; if any earlier pass turns out to be
+  destructive of the body, interception moves earlier rather than copying it.
 - XERN gains a thin `--device cerebras` hook that hands the intercepted module
   to CerebrasHLO and executes via CerebrasHLO's runtime instead of XLA/PjRt.
 - All numeric validation is against XERN's `CpuBackend` reference, on the
@@ -405,7 +478,7 @@ small lift on top of inference.
 | Phase | Goal | Exit criterion |
 |---|---|---|
 | **P0** | Environment + **runtime-first milestone** | `cslc` driver invokes the `cs_sdk` VM; **a stock SDK GEMM binary executes end-to-end through CerebrasHLO's *own* SdkRuntime wrapper** — *before any compiler code*, so runtime correctness is proven independently of compiler correctness |
-| **P1** | Vertical slice | Fabric dialect per the §5.1 strawman (types, ops, verifier invariants); CSL emitter for **one** primitive on a single PE rectangle; `cslc` driver + artifact cache; §5.4 precision policy implemented; **numeric parity vs XERN CPU reference on the simulator with explicit per-op tolerance bands**; source maps wired end to end (§7) |
+| **P1** | Vertical slice | Fabric dialect per the §5.1 strawman (types, ops, verifier invariants); CSL emitter for **one** primitive on a single PE rectangle; `cslc` driver + artifact cache; §5.4 precision policy implemented; **numeric parity vs XERN CPU reference on the simulator with explicit per-op tolerance bands**; source maps wired end to end (§7), gated concretely: **given a color-exhaustion, layout-mismatch, or SRAM-overflow failure, a user can locate the offending Xern MLIR op without reading CSL** |
 | **P2** | Graph front door | Xern MLIR importer + graph optimizer (reuse `xatlib`); **interception point pinned against XERN's pass manager** (§10); generic per-PE lowering for whole small programs |
 | **P3** | Spatial kernel templates | Hand-tuned spatial GEMM across a PE rectangle, then attention + norm. **Concrete exit:** the spatial fp16 GEMM reaches **≥ 80% of the SDK's bundled GEMM benchmark throughput** at matched matrix shape and rectangle size on the simulator cycle model (soft target, ratified at P0 against measured SDK numbers). Placement inspection + tracing (§7) usable on this kernel |
 | **P4** | Composition: routing & color allocation | Given pre-placed `fabric.kernel`s with declared rectangle/color/DSD interfaces, **construct routes and allocate colors under the 24-color constraint** (§5.3); pipeline scheduling. **Not** auto-placement. Color exhaustion is a typed, source-mapped error |
@@ -415,6 +488,27 @@ small lift on top of inference.
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most
 of the project's risk, so their exit criteria are the most concrete in this doc.
+
+Note the division of labour: **P3's exit criterion gates the *kernel library's*
+quality** — a hand-written CSL kernel measured against the SDK's, exercising no
+composer — while **P4's exit criterion gates the *composer*** — generated
+routing and color allocation over those kernels. They test different things, and
+the composer is not exercised end to end until P4.
+
+### 12.5 Testing strategy
+
+The `test/` tree (§9) interlocks with the phases:
+
+- **P1** — `lit` tests for the Fabric dialect (parsing, the §5.1 verifier
+  invariants, each pass) under `test/Dialect/Fabric/`; the parity harness with
+  §5.4 per-op tolerance bands under `test/parity/`.
+- **P2** — a conformance suite under `test/conformance/` covering the Xern MLIR
+  ops the front door accepts.
+- **P4** — property / fuzz tests for the placement and color-allocation passes:
+  generated route graphs checked for "valid coloring **or** typed failure, never
+  a silent conflict." This is where composer correctness is stressed.
+- **All phases** — every typed compiler error (§7) carries a regression test
+  asserting both the diagnostic and its source mapping.
 
 ---
 
@@ -462,7 +556,7 @@ mirrored here at the project owner's request):
   example smoke-tests on 2026-05-17.
 - Build / simulate / CI host is the **`cs_sdk` Lima VM** (Ubuntu, aarch64,
   apptainer 1.5.0). `cslc` / `cs_python` run only inside the VM.
-- See §0 for the decision log (D1–D10).
+- See §0 for the decision log (D1–D11).
 
 ---
 
@@ -479,7 +573,9 @@ mirrored here at the project owner's request):
 
 ---
 
-## 16. Review-response map (v0.1 → v0.2)
+## 16. Review-response map
+
+### v0.1 → v0.2
 
 | Review point | Resolution |
 |---|---|
@@ -496,3 +592,18 @@ mirrored here at the project owner's request):
 | 10b. Interception point exactness | §10 specifies the exact pass boundary and the TileIR-bypass rule; pinning is a P2 deliverable |
 | 10c. CI fragility | §8 documents the Linux-box / cloud-builder backup |
 | 10d. Runtime-first milestone | P0 now requires a stock SDK GEMM binary through CerebrasHLO's SdkRuntime wrapper before any compiler code |
+
+### v0.2 → v0.3
+
+| Review point | Resolution |
+|---|---|
+| 1. Kernel template ABI thinnest | §6.1 strawman (D11): declarations as `fabric.kernel_decl` MLIR symbols, one parameterized symbol per family, cost-model selection, structurally verified call sites |
+| 2a. Invariant 5 not structural | §5.1: per-PE SRAM budget moved out of the verifier invariants into a named SRAM-pressure analysis pass |
+| 2b. Where `fabric.dist` lives | §5.1 op-level clarifications: `fabric.dist` is program-level and anchors its `dtensor` via an `anchor` attribute |
+| 2c. `fabric.color` SSA value = structural rewrite | §5.1: stated explicitly — color allocation rewrites the IR, unlike in-place placement |
+| 2d. `fabric.redist` lowering point | §5.1: always lowers to `fabric.route` in a pre-color-allocation redist-legalization pass |
+| 2e. Pipeline scheduling unspecified | New §5.5: timing-window attributes on routes/kernels, produced before color allocation |
+| 3a. P3 gates kernels, not the composer | §12: division-of-labour paragraph distinguishing the P3 (kernel) and P4 (composer) gates |
+| 3b. §10 bypass depends on body preservation | §10 tightened: interception strictly precedes TileIR lowering, so the body is always intact — nothing to bypass or save |
+| 3c. Observability soft criteria | §12 P1 row: concrete UX gate added |
+| 3d. No testing strategy | New §12.5 |
