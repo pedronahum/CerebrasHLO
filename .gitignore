@@ -25,3 +25,6 @@ examples/p2_matmul/*.fabric.mlir
 
 # P3 generated CSL
 examples/p3_gemm/csl/
+
+# P3 attention generated CSL
+examples/p3_attention/csl/

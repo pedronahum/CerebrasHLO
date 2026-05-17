@@ -349,9 +349,7 @@ std::string buildSpatialSourcemap(const GemmSpec &g) {
   return out;
 }
 
-} // namespace
-
-FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
+FailureOr<EmitResult> emitGemm(ProgramOp program) {
   FailureOr<GemmSpec> spec = matchGemm(program);
   if (failed(spec))
     return failure();
@@ -374,4 +372,233 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     result.sourcemapJson = buildSpatialSourcemap(*spec);
   }
   return result;
+}
+
+//===----------------------------------------------------------------------===//
+// @attention — single-PE fused attention (DESIGN.md §6, P3).
+//===----------------------------------------------------------------------===//
+
+struct AttentionSpec {
+  int64_t tq = 0, tk = 0, d = 0;
+  std::string qName, kName, vName, oName;
+  std::string kernelLoc;
+};
+
+/// Match a single 1x1-rectangle @attention(Q, K, V) -> O with f32 2-D
+/// operands: Q[Tq,D], K[Tk,D], V[Tk,D] -> O[Tq,D].
+FailureOr<AttentionSpec> matchAttention(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) {
+    program.emitOpError("attention emitter supports exactly one fabric.rect");
+    return failure();
+  }
+  RectOp rect = rects.front();
+  if (!rect.getOrigin()) {
+    rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
+    return failure();
+  }
+  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
+    rect.emitOpError("P3 attention emitter supports only a 1x1 rectangle "
+                     "(spatial attention is deferred)");
+    return failure();
+  }
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op))
+      kernel = k;
+  if (!kernel || kernel.getInputs().size() != 3 ||
+      kernel.getOutputs().size() != 1) {
+    rect.emitOpError("@attention expects 3 inputs (Q, K, V) and 1 output");
+    return failure();
+  }
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType q = dt(kernel.getInputs()[0]), k = dt(kernel.getInputs()[1]),
+              v = dt(kernel.getInputs()[2]), o = dt(kernel.getOutputs()[0]);
+  for (DTensorType t : {q, k, v, o}) {
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2) {
+      kernel.emitOpError("@attention operands must be f32 2-D dtensors");
+      return failure();
+    }
+  }
+  int64_t tq = q.getShape()[0], d = q.getShape()[1], tk = k.getShape()[0];
+  if (k.getShape()[1] != d || v.getShape()[0] != tk || v.getShape()[1] != d ||
+      o.getShape()[0] != tq || o.getShape()[1] != d) {
+    kernel.emitOpError("@attention shapes must be Q[Tq,D] K[Tk,D] V[Tk,D] "
+                       "-> O[Tq,D]");
+    return failure();
+  }
+  auto distQ = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto distK = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  auto distV = kernel.getInputs()[2].getDefiningOp<DistOp>();
+  if (!distQ || !distK || !distV) {
+    kernel.emitOpError("@attention inputs must come from fabric.dist");
+    return failure();
+  }
+  CollectOp collectO;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u))
+      collectO = c;
+  if (!collectO) {
+    kernel.emitOpError("@attention output must be consumed by fabric.collect");
+    return failure();
+  }
+  AttentionSpec s;
+  s.tq = tq;
+  s.tk = tk;
+  s.d = d;
+  s.qName = distQ.getName().str();
+  s.kName = distK.getName().str();
+  s.vName = distV.getName().str();
+  s.oName = collectO.getName().str();
+  s.kernelLoc = locStr(kernel);
+  return s;
+}
+
+std::string buildAttentionPeCsl(const AttentionSpec &s) {
+  const std::string &Q = s.qName, &K = s.kName, &V = s.vName, &O = s.oName;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO P3 emitted kernel — generated, do not edit.\n"
+     << "// Source: fabric.kernel @attention on a 1x1 PE rectangle.\n"
+     << "// softmax exp uses exp(y) = 1/sig(-y) - 1 for y <= 0 — CSL <math>\n"
+     << "// has sigmoid but no exp (DESIGN.md §6).\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math = @import_module(\"<math>\");\n\n"
+     << "const Tq: i16 = " << s.tq << ";\n"
+     << "const Tk: i16 = " << s.tk << ";\n"
+     << "const D:  i16 = " << s.d << ";\n\n"
+     << "var " << Q << ": [Tq*D]f32;\n"
+     << "var " << K << ": [Tk*D]f32;\n"
+     << "var " << V << ": [Tk*D]f32;\n"
+     << "var " << O << ": [Tq*D]f32;\n"
+     << "var Srow: [Tk]f32;\n\n"
+     << "var " << Q << "_ptr: [*]f32 = &" << Q << ";\n"
+     << "var " << K << "_ptr: [*]f32 = &" << K << ";\n"
+     << "var " << V << "_ptr: [*]f32 = &" << V << ";\n"
+     << "var " << O << "_ptr: [*]f32 = &" << O << ";\n\n"
+     << "fn main() void {\n"
+     << "  // scale = 1/sqrt(D); invsqrt_f32 is not comptime-safe, so runtime\n"
+     << "  var scale: f32 = math.invsqrt_f32(@as(f32, D));\n"
+     << "  for (@range(i16, Tq)) |q| {\n"
+     << "    // scores: Srow[k] = scale * dot(Q[q], K[k]); track the row max\n"
+     << "    var maxv: f32 = -3.0e38;\n"
+     << "    for (@range(i16, Tk)) |kk| {\n"
+     << "      var acc: f32 = 0.0;\n"
+     << "      for (@range(i16, D)) |dd| {\n"
+     << "        acc += " << Q << "[q*D + dd] * " << K << "[kk*D + dd];\n"
+     << "      }\n"
+     << "      acc *= scale;\n"
+     << "      Srow[kk] = acc;\n"
+     << "      if (acc > maxv) { maxv = acc; }\n"
+     << "    }\n"
+     << "    // softmax: e = exp(Srow - maxv) via 1/sig(-y) - 1\n"
+     << "    var denom: f32 = 0.0;\n"
+     << "    for (@range(i16, Tk)) |kk| {\n"
+     << "      const y: f32 = Srow[kk] - maxv;\n"
+     << "      const e: f32 = 1.0 / math.sig(-y) - 1.0;\n"
+     << "      Srow[kk] = e;\n"
+     << "      denom += e;\n"
+     << "    }\n"
+     << "    // output: O[q] = (Srow / denom) @ V\n"
+     << "    for (@range(i16, D)) |dd| {\n"
+     << "      var acc: f32 = 0.0;\n"
+     << "      for (@range(i16, Tk)) |kk| {\n"
+     << "        acc += Srow[kk] * " << V << "[kk*D + dd];\n"
+     << "      }\n"
+     << "      " << O << "[q*D + dd] = acc / denom;\n"
+     << "    }\n"
+     << "  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << Q << "_ptr, \"" << Q << "\");\n"
+     << "  @export_symbol(" << K << "_ptr, \"" << K << "\");\n"
+     << "  @export_symbol(" << V << "_ptr, \"" << V << "\");\n"
+     << "  @export_symbol(" << O << "_ptr, \"" << O << "\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildAttentionLayoutCsl(const AttentionSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO P3 emitted layout — generated, do not edit.\n"
+     << "// Source: fabric.program / fabric.rect (1x1).\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", .{\n"
+     << "  .width = 1,\n  .height = 1,\n});\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n  });\n\n"
+     << "  @export_name(\"" << s.qName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.kName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.vName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.oName << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildAttentionManifest(const AttentionSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"attention\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [0, 0] },\n"
+     << "  \"fabric_dims\": [8, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n"
+     << "    { \"name\": \"" << s.qName << "\", \"shape\": [" << s.tq << ", "
+     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.kName << "\", \"shape\": [" << s.tk << ", "
+     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.vName << "\", \"shape\": [" << s.tk << ", "
+     << s.d << "], \"dtype\": \"f32\" }\n"
+     << "  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"" << s.oName << "\", \"shape\": [" << s.tq << ", "
+     << s.d << "], \"dtype\": \"f32\" }\n"
+     << "  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitAttention(ProgramOp program) {
+  FailureOr<AttentionSpec> s = matchAttention(program);
+  if (failed(s))
+    return failure();
+  EmitResult result;
+  result.peCsl = buildAttentionPeCsl(*s);
+  result.layoutCsl = buildAttentionLayoutCsl(*s);
+  result.manifestJson = buildAttentionManifest(*s);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(s->kernelLoc) + "\", \"detail\": \"attention\" }\n  ]\n}\n";
+  return result;
+}
+
+} // namespace
+
+FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
+  // Dispatch on the kernel template named by the fabric.kernel op.
+  KernelOp kernel;
+  program.walk([&](KernelOp k) { kernel = k; });
+  if (!kernel) {
+    program.emitOpError("no fabric.kernel in the program");
+    return failure();
+  }
+  StringRef callee = kernel.getCallee();
+  if (callee == "gemm")
+    return emitGemm(program);
+  if (callee == "attention")
+    return emitAttention(program);
+  kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
+  return failure();
 }
