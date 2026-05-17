@@ -11,3 +11,7 @@ simfab_traces/
 __pycache__/
 *.pyc
 .venv/
+
+# CMake / build
+build/
+compile_commands.json
