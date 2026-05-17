@@ -28,3 +28,6 @@ examples/p3_gemm/csl/
 
 # P3 attention generated CSL
 examples/p3_attention/csl/
+
+# P3 spatial attention generated CSL
+examples/p3_spatial_attention/csl/

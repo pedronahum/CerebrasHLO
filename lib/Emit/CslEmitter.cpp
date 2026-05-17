@@ -380,8 +380,14 @@ FailureOr<EmitResult> emitGemm(ProgramOp program) {
 
 struct AttentionSpec {
   int64_t tq = 0, tk = 0, d = 0;
+  int64_t grid = 1; // PE-rectangle edge: 1 = single-PE, P>1 = row-parallel
   std::string qName, kName, vName, oName;
   std::string kernelLoc;
+
+  // Query rows handled by each PE (row-parallel: Tq split across P*P PEs).
+  int64_t rowsPerPe() const {
+    return grid == 1 ? tq : tq / (grid * grid);
+  }
 };
 
 /// Match a single 1x1-rectangle @attention(Q, K, V) -> O with f32 2-D
@@ -398,11 +404,12 @@ FailureOr<AttentionSpec> matchAttention(ProgramOp program) {
     rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
     return failure();
   }
-  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
-    rect.emitOpError("P3 attention emitter supports only a 1x1 rectangle "
-                     "(spatial attention is deferred)");
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != rshape[1] || rshape[0] < 1) {
+    rect.emitOpError("attention emitter supports a square PxP rectangle");
     return failure();
   }
+  int64_t grid = rshape[0];
   KernelOp kernel;
   for (Operation &op : rect.getBody().front())
     if (auto k = dyn_cast<KernelOp>(op))
@@ -443,10 +450,16 @@ FailureOr<AttentionSpec> matchAttention(ProgramOp program) {
     kernel.emitOpError("@attention output must be consumed by fabric.collect");
     return failure();
   }
+  if (grid > 1 && tq % (grid * grid) != 0) {
+    kernel.emitOpError("spatial @attention requires Tq divisible by P*P "
+                       "(row-parallel split across the PE grid)");
+    return failure();
+  }
   AttentionSpec s;
   s.tq = tq;
   s.tk = tk;
   s.d = d;
+  s.grid = grid;
   s.qName = distQ.getName().str();
   s.kName = distK.getName().str();
   s.vName = distV.getName().str();
@@ -460,13 +473,15 @@ std::string buildAttentionPeCsl(const AttentionSpec &s) {
   std::string out;
   llvm::raw_string_ostream os(out);
   os << "// CerebrasHLO P3 emitted kernel — generated, do not edit.\n"
-     << "// Source: fabric.kernel @attention on a 1x1 PE rectangle.\n"
+     << "// Source: fabric.kernel @attention. Each PE computes full attention\n"
+     << "// for its query-row slab (Tq below); K/V are replicated to every PE\n"
+     << "// (row-parallel — no inter-PE communication).\n"
      << "// softmax exp uses exp(y) = 1/sig(-y) - 1 for y <= 0 — CSL <math>\n"
      << "// has sigmoid but no exp (DESIGN.md §6).\n\n"
      << "param memcpy_params;\n\n"
      << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
      << "const math = @import_module(\"<math>\");\n\n"
-     << "const Tq: i16 = " << s.tq << ";\n"
+     << "const Tq: i16 = " << s.rowsPerPe() << ";\n"
      << "const Tk: i16 = " << s.tk << ";\n"
      << "const D:  i16 = " << s.d << ";\n\n"
      << "var " << Q << ": [Tq*D]f32;\n"
@@ -523,16 +538,25 @@ std::string buildAttentionPeCsl(const AttentionSpec &s) {
 }
 
 std::string buildAttentionLayoutCsl(const AttentionSpec &s) {
+  int64_t P = s.grid;
   std::string out;
   llvm::raw_string_ostream os(out);
+  // One PxP layout serves both cases — the loops run once for P == 1.
   os << "// CerebrasHLO P3 emitted layout — generated, do not edit.\n"
-     << "// Source: fabric.program / fabric.rect (1x1).\n\n"
+     << "// Source: fabric.program / fabric.rect (" << P << "x" << P << ", "
+     << "row-parallel attention).\n\n"
      << "const memcpy = @import_module(\"<memcpy/get_params>\", .{\n"
-     << "  .width = 1,\n  .height = 1,\n});\n\n"
+     << "  .width = " << P << ",\n  .height = " << P << ",\n});\n\n"
      << "layout {\n"
-     << "  @set_rectangle(1, 1);\n"
-     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
-     << "    .memcpy_params = memcpy.get_params(0),\n  });\n\n"
+     << "  @set_rectangle(" << P << ", " << P << ");\n"
+     << "  var px: u16 = 0;\n"
+     << "  while (px < " << P << ") : (px += 1) {\n"
+     << "    const mp = memcpy.get_params(px);\n"
+     << "    var py: u16 = 0;\n"
+     << "    while (py < " << P << ") : (py += 1) {\n"
+     << "      @set_tile_code(px, py, \"pe.csl\", .{ .memcpy_params = mp });\n"
+     << "    }\n"
+     << "  }\n\n"
      << "  @export_name(\"" << s.qName << "\", [*]f32, true);\n"
      << "  @export_name(\"" << s.kName << "\", [*]f32, true);\n"
      << "  @export_name(\"" << s.vName << "\", [*]f32, true);\n"
@@ -543,14 +567,18 @@ std::string buildAttentionLayoutCsl(const AttentionSpec &s) {
 }
 
 std::string buildAttentionManifest(const AttentionSpec &s) {
+  int64_t P = s.grid;
+  int64_t fdimX = P == 1 ? 8 : P + 7;
+  int64_t fdimY = P == 1 ? 3 : P + 2;
   std::string out;
   llvm::raw_string_ostream os(out);
   os << "{\n"
      << "  \"arch\": \"wse3\",\n"
      << "  \"kernel\": \"attention\",\n"
      << "  \"launch\": \"main\",\n"
-     << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [0, 0] },\n"
-     << "  \"fabric_dims\": [8, 3],\n"
+     << "  \"grid\": [" << P << ", " << P << "],\n"
+     << "  \"rows_per_pe\": " << s.rowsPerPe() << ",\n"
+     << "  \"fabric_dims\": [" << fdimX << ", " << fdimY << "],\n"
      << "  \"fabric_offsets\": [4, 1],\n"
      << "  \"device_dtype\": \"f32\",\n"
      << "  \"inputs\": [\n"
