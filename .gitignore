@@ -1,0 +1,13 @@
+# cslc / simulator build artifacts
+out/
+*.elf
+sim.log
+sim_stats.json
+simconfig.json
+simfab_traces/
+.cerebrashlo_cache.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
