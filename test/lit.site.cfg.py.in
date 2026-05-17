@@ -1,0 +1,10 @@
+@LIT_SITE_CFG_IN_HEADER@
+
+config.cerebras_hlo_obj_root = "@CMAKE_BINARY_DIR@"
+config.cerebras_hlo_tools_dir = "@CEREBRAS_HLO_TOOLS_DIR@"
+config.llvm_tools_dir = "@LLVM_TOOLS_BINARY_DIR@"
+
+import lit.llvm
+lit.llvm.initialize(lit_config, config)
+
+lit_config.load_config(config, "@CEREBRAS_HLO_SOURCE_DIR@/test/lit.cfg.py")

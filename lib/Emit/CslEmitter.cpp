@@ -1,9 +1,15 @@
 //===- CslEmitter.cpp - Fabric IR -> CSL source ---------------------------===//
 //
 // P1 CSL emitter. Supports one primitive — @gemm — on a 1x1 PE rectangle: a
-// correctness-first scalar triple-loop matmul. Performance (DSDs, spatial
-// tiling) is P3. CSL comments tag each section with its originating Fabric op,
-// the P1 form of the §7 source map.
+// correctness-first scalar triple-loop matmul.
+//
+// Precision (DESIGN.md §5.4): operands may be f32 or bf16. bf16 is widened to
+// f32 on the device (lossless — bf16 is a truncated f32); accumulation is f32;
+// a bf16 result is narrowed at the host boundary by the runtime. The device
+// CSL is therefore f32 regardless of the host dtype.
+//
+// Source maps (DESIGN.md §7): the emitter records, per emitted CSL line, the
+// Fabric op and MLIR location it came from, written out as sourcemap.json.
 //
 //===----------------------------------------------------------------------===//
 #include "cerebrashlo/Emit/CslEmitter.h"
@@ -12,6 +18,9 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
+#include <vector>
+
 using namespace mlir;
 using namespace cerebrashlo;
 using namespace cerebrashlo::fabric;
@@ -19,14 +28,61 @@ using namespace cerebrashlo::emit;
 
 namespace {
 
-/// A validated P1 GEMM program.
-struct GemmSpec {
-  int64_t m = 0, k = 0, n = 0;
-  std::string aName, bName, cName;
+/// One operand/result of the GEMM, with its host dtype and provenance.
+struct Tensor {
+  std::string name;
+  std::string hostDtype; // "f32" or "bf16"
+  std::string loc;       // MLIR source location of the producing op
 };
 
-/// Match the P1-supported program shape: one placed 1x1 rectangle running
-/// fabric.kernel @gemm(A, B) -> C with f32 2-D operands.
+struct GemmSpec {
+  int64_t m = 0, k = 0, n = 0;
+  Tensor a, b, c;
+  std::string kernelLoc;
+};
+
+/// One CSL-line -> Fabric-op mapping (DESIGN.md §7 source map).
+struct SrcEntry {
+  std::string file;
+  int line;
+  std::string fabricOp;
+  std::string fabricLoc;
+  std::string detail;
+};
+
+std::string locStr(Operation *op) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  op->getLoc().print(os);
+  return s;
+}
+
+/// "f32", "bf16", or "" for an unsupported element type.
+std::string hostDtypeOf(Type t) {
+  if (t.isF32())
+    return "f32";
+  if (t.isBF16())
+    return "bf16";
+  return "";
+}
+
+int lineOf(const std::string &buf) {
+  return 1 + (int)std::count(buf.begin(), buf.end(), '\n');
+}
+
+/// Escape a string for embedding as a JSON string value.
+std::string jsonEscape(StringRef s) {
+  std::string out;
+  for (char c : s) {
+    if (c == '"' || c == '\\')
+      out += '\\';
+    out += c;
+  }
+  return out;
+}
+
+/// Match the P1-supported program: one placed 1x1 rectangle running
+/// fabric.kernel @gemm(A, B) -> C with f32/bf16 2-D operands.
 FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   SmallVector<RectOp> rects;
   program.getBody().walk([&](RectOp r) { rects.push_back(r); });
@@ -36,13 +92,11 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   }
   RectOp rect = rects.front();
 
-  std::optional<ArrayRef<int64_t>> origin = rect.getOrigin();
-  if (!origin) {
+  if (!rect.getOrigin()) {
     rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
     return failure();
   }
-  ArrayRef<int64_t> shape = rect.getShape();
-  if (shape != ArrayRef<int64_t>{1, 1}) {
+  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
     rect.emitOpError("P1 CSL emitter supports only a 1x1 rectangle");
     return failure();
   }
@@ -75,13 +129,12 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   DTensorType b = dtensor(kernel.getInputs()[1]);
   DTensorType c = dtensor(kernel.getOutputs()[0]);
   for (DTensorType t : {a, b, c}) {
-    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2) {
-      kernel.emitOpError("@gemm operands must be f32 2-D dtensors");
+    if (!t || hostDtypeOf(t.getElementType()).empty() ||
+        t.getShape().size() != 2) {
+      kernel.emitOpError("@gemm operands must be f32 or bf16 2-D dtensors");
       return failure();
     }
   }
-
-  // A:[M,K] @ B:[K,N] -> C:[M,N].
   if (a.getShape()[1] != b.getShape()[0] ||
       a.getShape()[0] != c.getShape()[0] ||
       b.getShape()[1] != c.getShape()[1]) {
@@ -108,34 +161,51 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   spec.m = a.getShape()[0];
   spec.k = a.getShape()[1];
   spec.n = b.getShape()[1];
-  spec.aName = distA.getName().str();
-  spec.bName = distB.getName().str();
-  spec.cName = collectC.getName().str();
+  spec.a = {distA.getName().str(), hostDtypeOf(a.getElementType()),
+            locStr(distA)};
+  spec.b = {distB.getName().str(), hostDtypeOf(b.getElementType()),
+            locStr(distB)};
+  spec.c = {collectC.getName().str(), hostDtypeOf(c.getElementType()),
+            locStr(collectC)};
+  spec.kernelLoc = locStr(kernel);
   return spec;
 }
 
-std::string buildPeCsl(const GemmSpec &g) {
+std::string buildPeCsl(const GemmSpec &g, std::vector<SrcEntry> &smap) {
   std::string out;
   llvm::raw_string_ostream os(out);
-  const std::string &A = g.aName, &B = g.bName, &C = g.cName;
+  const std::string &A = g.a.name, &B = g.b.name, &C = g.c.name;
+  auto mark = [&](StringRef op, StringRef loc, StringRef detail) {
+    os.flush();
+    smap.push_back({"pe.csl", lineOf(out), op.str(), loc.str(), detail.str()});
+  };
+
   os << "// CerebrasHLO P1 emitted kernel — generated, do not edit.\n"
-     << "// Source: fabric.kernel @gemm on a 1x1 PE rectangle.\n\n"
+     << "// Source: fabric.kernel @gemm on a 1x1 PE rectangle.\n"
+     << "// Device computes in f32; bf16 operands are widened (§5.4).\n\n"
      << "param memcpy_params;\n\n"
      << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n\n"
      << "const M: i16 = " << g.m << ";\n"
      << "const K: i16 = " << g.k << ";\n"
-     << "const N: i16 = " << g.n << ";\n\n"
-     << "// fabric.dist \"" << A << "\"\n"
-     << "var " << A << ": [M*K]f32;\n"
-     << "// fabric.dist \"" << B << "\"\n"
-     << "var " << B << ": [K*N]f32;\n"
-     << "// fabric.collect \"" << C << "\"\n"
+     << "const N: i16 = " << g.n << ";\n\n";
+
+  mark("fabric.dist", g.a.loc, A);
+  os << "// fabric.dist \"" << A << "\"  (host dtype " << g.a.hostDtype << ")\n"
+     << "var " << A << ": [M*K]f32;\n";
+  mark("fabric.dist", g.b.loc, B);
+  os << "// fabric.dist \"" << B << "\"  (host dtype " << g.b.hostDtype << ")\n"
+     << "var " << B << ": [K*N]f32;\n";
+  mark("fabric.collect", g.c.loc, C);
+  os << "// fabric.collect \"" << C << "\"  (host dtype " << g.c.hostDtype
+     << ")\n"
      << "var " << C << ": [M*N]f32;\n\n"
      << "// host-writable exports need a `var` pointer (CSL mutability rule)\n"
      << "var " << A << "_ptr: [*]f32 = &" << A << ";\n"
      << "var " << B << "_ptr: [*]f32 = &" << B << ";\n"
-     << "var " << C << "_ptr: [*]f32 = &" << C << ";\n\n"
-     << "// fabric.kernel @gemm : " << C << " = " << A << " @ " << B << "\n"
+     << "var " << C << "_ptr: [*]f32 = &" << C << ";\n\n";
+
+  mark("fabric.kernel", g.kernelLoc, "gemm");
+  os << "// fabric.kernel @gemm : " << C << " = " << A << " @ " << B << "\n"
      << "fn main() void {\n"
      << "  for (@range(i16, M)) |m| {\n"
      << "    for (@range(i16, N)) |n| {\n"
@@ -154,6 +224,7 @@ std::string buildPeCsl(const GemmSpec &g) {
      << "  @export_symbol(" << C << "_ptr, \"" << C << "\");\n"
      << "  @export_symbol(main);\n"
      << "}\n";
+  os.flush();
   return out;
 }
 
@@ -171,9 +242,9 @@ std::string buildLayoutCsl(const GemmSpec &g) {
      << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
      << "    .memcpy_params = memcpy.get_params(0),\n"
      << "  });\n\n"
-     << "  @export_name(\"" << g.aName << "\", [*]f32, true);\n"
-     << "  @export_name(\"" << g.bName << "\", [*]f32, true);\n"
-     << "  @export_name(\"" << g.cName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << g.a.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << g.b.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << g.c.name << "\", [*]f32, true);\n"
      << "  @export_name(\"main\", fn()void);\n"
      << "}\n";
   return out;
@@ -182,9 +253,9 @@ std::string buildLayoutCsl(const GemmSpec &g) {
 std::string buildManifest(const GemmSpec &g) {
   std::string out;
   llvm::raw_string_ostream os(out);
-  auto io = [&](StringRef name, int64_t r, int64_t c) {
-    os << "    { \"name\": \"" << name << "\", \"shape\": [" << r << ", " << c
-       << "], \"dtype\": \"f32\" }";
+  auto io = [&](const Tensor &t, int64_t r, int64_t c) {
+    os << "    { \"name\": \"" << t.name << "\", \"shape\": [" << r << ", " << c
+       << "], \"dtype\": \"" << t.hostDtype << "\" }";
   };
   os << "{\n"
      << "  \"arch\": \"wse3\",\n"
@@ -193,15 +264,31 @@ std::string buildManifest(const GemmSpec &g) {
      << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [0, 0] },\n"
      << "  \"fabric_dims\": [8, 3],\n"
      << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
      << "  \"inputs\": [\n";
-  io(g.aName, g.m, g.k);
+  io(g.a, g.m, g.k);
   os << ",\n";
-  io(g.bName, g.k, g.n);
+  io(g.b, g.k, g.n);
   os << "\n  ],\n"
      << "  \"outputs\": [\n";
-  io(g.cName, g.m, g.n);
-  os << "\n  ]\n"
-     << "}\n";
+  io(g.c, g.m, g.n);
+  os << "\n  ]\n}\n";
+  return out;
+}
+
+std::string buildSourcemap(const std::vector<SrcEntry> &smap) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n  \"entries\": [\n";
+  for (size_t i = 0; i < smap.size(); ++i) {
+    const SrcEntry &e = smap[i];
+    os << "    { \"file\": \"" << jsonEscape(e.file)
+       << "\", \"line\": " << e.line << ", \"fabric_op\": \""
+       << jsonEscape(e.fabricOp) << "\", \"fabric_loc\": \""
+       << jsonEscape(e.fabricLoc) << "\", \"detail\": \"" << jsonEscape(e.detail)
+       << "\" }" << (i + 1 < smap.size() ? "," : "") << "\n";
+  }
+  os << "  ]\n}\n";
   return out;
 }
 
@@ -211,9 +298,12 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
   FailureOr<GemmSpec> spec = matchGemm(program);
   if (failed(spec))
     return failure();
+
+  std::vector<SrcEntry> smap;
   EmitResult result;
+  result.peCsl = buildPeCsl(*spec, smap);
   result.layoutCsl = buildLayoutCsl(*spec);
-  result.peCsl = buildPeCsl(*spec);
   result.manifestJson = buildManifest(*spec);
+  result.sourcemapJson = buildSourcemap(smap);
   return result;
 }

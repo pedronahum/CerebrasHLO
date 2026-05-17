@@ -31,6 +31,18 @@ include_directories(${PROJECT_BINARY_DIR}/include)
 link_directories(${LLVM_BUILD_LIBRARY_DIR})
 add_definitions(${LLVM_DEFINITIONS})
 
+# Built tools land in a single bin/ directory so the lit suite can find them.
+set(LLVM_RUNTIME_OUTPUT_INTDIR ${CMAKE_BINARY_DIR}/bin)
+set(LLVM_LIBRARY_OUTPUT_INTDIR ${CMAKE_BINARY_DIR}/lib)
+set(CEREBRAS_HLO_TOOLS_DIR ${LLVM_RUNTIME_OUTPUT_INTDIR})
+set(CEREBRAS_HLO_SOURCE_DIR ${CMAKE_SOURCE_DIR})
+
+# `lit` is pip-installed; it is not on PATH, so search the usual user dirs.
+if(NOT LLVM_EXTERNAL_LIT)
+  find_program(LLVM_EXTERNAL_LIT NAMES llvm-lit lit
+    HINTS "$ENV{HOME}/Library/Python/3.14/bin" "$ENV{HOME}/.local/bin")
+endif()
+
 add_subdirectory(include/cerebrashlo/Dialect/Fabric/IR)
 add_subdirectory(include/cerebrashlo/Dialect/Fabric/Transforms)
 add_subdirectory(lib/Dialect/Fabric/IR)
@@ -38,3 +50,4 @@ add_subdirectory(lib/Dialect/Fabric/Transforms)
 add_subdirectory(lib/Emit)
 add_subdirectory(tools/cerebras-hlo-opt)
 add_subdirectory(tools/cerebras-hlo-translate)
+add_subdirectory(test)

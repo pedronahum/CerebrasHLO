@@ -79,18 +79,22 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  SmallString<128> layoutPath(outDir), pePath(outDir), manifestPath(outDir);
+  SmallString<128> layoutPath(outDir), pePath(outDir), manifestPath(outDir),
+      sourcemapPath(outDir);
   sys::path::append(layoutPath, "layout.csl");
   sys::path::append(pePath, "pe.csl");
   sys::path::append(manifestPath, "manifest.json");
+  sys::path::append(sourcemapPath, "sourcemap.json");
 
   if (failed(writeFile(layoutPath, result->layoutCsl)) ||
       failed(writeFile(pePath, result->peCsl)) ||
-      failed(writeFile(manifestPath, result->manifestJson)))
+      failed(writeFile(manifestPath, result->manifestJson)) ||
+      failed(writeFile(sourcemapPath, result->sourcemapJson)))
     return 1;
 
   outs() << "wrote " << layoutPath << "\n"
          << "wrote " << pePath << "\n"
-         << "wrote " << manifestPath << "\n";
+         << "wrote " << manifestPath << "\n"
+         << "wrote " << sourcemapPath << "\n";
   return 0;
 }
