@@ -31,3 +31,6 @@ examples/p3_attention/csl/
 
 # P3 spatial attention generated CSL
 examples/p3_spatial_attention/csl/
+
+# P3 flash attention dev artifacts
+examples/p3_flash_attention/csl/

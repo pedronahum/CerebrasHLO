@@ -14,7 +14,8 @@
 //===----------------------------------------------------------------------===//
 #include "cerebrashlo/Emit/CslEmitter.h"
 
-#include "SpatialGemmTemplate.h" // generated: kernels/spatial_gemm/ embedded
+#include "FlashAttention.h" // generated: kernels/flash_attention/ embedded
+#include "SpatialGemm.h"    // generated: kernels/spatial_gemm/ embedded
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
@@ -612,6 +613,138 @@ FailureOr<EmitResult> emitAttention(ProgramOp program) {
   return result;
 }
 
+//===----------------------------------------------------------------------===//
+// @flash_attention — on-fabric two-pass key-tiled flash attention (DESIGN §6).
+//===----------------------------------------------------------------------===//
+
+/// Match @flash_attention(Q,K,V) -> O on a square PxP rectangle, f32 2-D
+/// operands, with Tq and Tk divisible by P.
+FailureOr<AttentionSpec> matchFlashAttention(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) {
+    program.emitOpError("flash attention emitter supports one fabric.rect");
+    return failure();
+  }
+  RectOp rect = rects.front();
+  if (!rect.getOrigin()) {
+    rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
+    return failure();
+  }
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != rshape[1] || rshape[0] < 1) {
+    rect.emitOpError("flash attention emitter supports a square PxP rectangle");
+    return failure();
+  }
+  int64_t grid = rshape[0];
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op))
+      kernel = k;
+  if (!kernel || kernel.getInputs().size() != 3 ||
+      kernel.getOutputs().size() != 1) {
+    rect.emitOpError("@flash_attention expects 3 inputs (Q,K,V) and 1 output");
+    return failure();
+  }
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType q = dt(kernel.getInputs()[0]), k = dt(kernel.getInputs()[1]),
+              v = dt(kernel.getInputs()[2]), o = dt(kernel.getOutputs()[0]);
+  for (DTensorType t : {q, k, v, o}) {
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2) {
+      kernel.emitOpError("@flash_attention operands must be f32 2-D dtensors");
+      return failure();
+    }
+  }
+  int64_t tq = q.getShape()[0], d = q.getShape()[1], tk = k.getShape()[0];
+  if (k.getShape()[1] != d || v.getShape()[0] != tk || v.getShape()[1] != d ||
+      o.getShape()[0] != tq || o.getShape()[1] != d) {
+    kernel.emitOpError("@flash_attention shapes must be Q[Tq,D] K[Tk,D] "
+                       "V[Tk,D] -> O[Tq,D]");
+    return failure();
+  }
+  if (tq % grid != 0 || tk % grid != 0) {
+    kernel.emitOpError("@flash_attention requires Tq and Tk divisible by the "
+                       "grid P (queries tiled across rows, keys across cols)");
+    return failure();
+  }
+  auto distQ = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto distK = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  auto distV = kernel.getInputs()[2].getDefiningOp<DistOp>();
+  if (!distQ || !distK || !distV) {
+    kernel.emitOpError("@flash_attention inputs must come from fabric.dist");
+    return failure();
+  }
+  CollectOp collectO;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u))
+      collectO = c;
+  if (!collectO) {
+    kernel.emitOpError("@flash_attention output must feed a fabric.collect");
+    return failure();
+  }
+  AttentionSpec s;
+  s.tq = tq;
+  s.tk = tk;
+  s.d = d;
+  s.grid = grid;
+  s.qName = distQ.getName().str();
+  s.kName = distK.getName().str();
+  s.vName = distV.getName().str();
+  s.oName = collectO.getName().str();
+  s.kernelLoc = locStr(kernel);
+  return s;
+}
+
+std::string buildFlashManifest(const AttentionSpec &s) {
+  int64_t P = s.grid, Tqp = s.tq / P, Tkp = s.tk / P;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"flash_attention\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"grid\": [" << P << ", " << P << "],\n"
+     << "  \"tile\": { \"Tqp\": " << Tqp << ", \"Tkp\": " << Tkp
+     << ", \"D\": " << s.d << " },\n"
+     << "  \"cslc_params\": \"P:" << P << ",Tqp:" << Tqp << ",Tkp:" << Tkp
+     << ",D:" << s.d << "\",\n"
+     << "  \"fabric_dims\": [" << (P + 7) << ", " << (P + 2) << "],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n"
+     << "    { \"name\": \"" << s.qName << "\", \"shape\": [" << s.tq << ", "
+     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.kName << "\", \"shape\": [" << s.tk << ", "
+     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.vName << "\", \"shape\": [" << s.tk << ", "
+     << s.d << "], \"dtype\": \"f32\" }\n"
+     << "  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"" << s.oName << "\", \"shape\": [" << s.tq << ", "
+     << s.d << "], \"dtype\": \"f32\" }\n"
+     << "  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitFlashAttention(ProgramOp program) {
+  FailureOr<AttentionSpec> s = matchFlashAttention(program);
+  if (failed(s))
+    return failure();
+  EmitResult result;
+  // The flash attention template is fully parameterised by cslc --params;
+  // its CSL is emitted verbatim (DESIGN.md §6, D5).
+  result.layoutCsl = kFlashAttentionLayoutCsl;
+  result.peCsl = kFlashAttentionPeCsl;
+  result.manifestJson = buildFlashManifest(*s);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(s->kernelLoc) +
+      "\", \"detail\": \"flash_attention\" }\n  ]\n}\n";
+  return result;
+}
+
 } // namespace
 
 FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
@@ -627,6 +760,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     return emitGemm(program);
   if (callee == "attention")
     return emitAttention(program);
+  if (callee == "flash_attention")
+    return emitFlashAttention(program);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }

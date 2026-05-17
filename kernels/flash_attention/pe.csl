@@ -1,0 +1,148 @@
+// CerebrasHLO flash attention — on-fabric, two-pass, key-tiled (DESIGN.md §6).
+//
+// Grid PxP: PE(x,y) holds query-block y [Tqp,D] and key/value-block x [Tkp,D].
+//   Pass 1 (max):  local row-max -> gather to row-root -> max -> broadcast.
+//   Pass 2 (sum):  exp-weighted num/den -> reduce_fadds along x -> normalise.
+// The cross-PE softmax reduction runs entirely on the fabric (collectives_2d).
+// softmax exp uses exp(y) = 1/sig(-y) - 1 — CSL <math> has sigmoid, not exp.
+
+param c2d_params;
+param memcpy_params;
+param Tqp: i16;   // query rows on this PE
+param Tkp: i16;   // key rows on this PE
+param D:   i16;   // head dimension
+param P:   i16;   // grid width = number of key blocks
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+  .dim_params = c2d_params.x,
+  .queues = [2]u16{ 2, 4 },
+  .dest_dsr_ids = [1]u16{ 1 },
+  .src0_dsr_ids = [1]u16{ 1 },
+  .src1_dsr_ids = [1]u16{ 1 },
+});
+const mpi_y = @import_module("<collectives_2d/pe>", .{
+  .dim_params = c2d_params.y,
+  .queues = [2]u16{ 3, 5 },
+  .dest_dsr_ids = [1]u16{ 2 },
+  .src0_dsr_ids = [1]u16{ 2 },
+  .src1_dsr_ids = [1]u16{ 2 },
+});
+
+// Host-visible buffers.
+var Q = @zeros([Tqp*D]f32);
+var K = @zeros([Tkp*D]f32);
+var V = @zeros([Tkp*D]f32);
+var O = @zeros([Tqp*D]f32);
+var Q_ptr: [*]f32 = &Q;
+var K_ptr: [*]f32 = &K;
+var V_ptr: [*]f32 = &V;
+var O_ptr: [*]f32 = &O;
+
+// Scratch.
+var m_local    = @zeros([Tqp]f32);
+var m_gathered = @zeros([P*Tqp]f32);
+var m_global   = @zeros([Tqp]f32);
+var numden     = @zeros([Tqp*D + Tqp]f32);
+var numden_sum = @zeros([Tqp*D + Tqp]f32);
+var numden_p:     [*]f32 = &numden;
+var numden_sum_p: [*]f32 = &numden_sum;
+
+var px: u16;
+var scale: f32;
+
+const gather_done_id: local_task_id = @get_local_task_id(12);
+const bcast_done_id:  local_task_id = @get_local_task_id(13);
+const reduce_done_id: local_task_id = @get_local_task_id(14);
+
+// scale * dot(Q[qrow], K[krow])
+fn score(qrow: i16, krow: i16) f32 {
+  var acc: f32 = 0.0;
+  for (@range(i16, D)) |d| {
+    acc += Q[qrow*D + d] * K[krow*D + d];
+  }
+  return scale * acc;
+}
+
+fn main() void {
+  mpi_x.init();
+  mpi_y.init();
+  px = mpi_x.pe_id;
+  scale = math.invsqrt_f32(@as(f32, D));
+
+  // Pass 1: local row-max over this PE's key block.
+  for (@range(i16, Tqp)) |q| {
+    var mx: f32 = -3.0e38;
+    for (@range(i16, Tkp)) |k| {
+      const s: f32 = score(q, k);
+      if (s > mx) { mx = s; }
+    }
+    m_local[q] = mx;
+  }
+  mpi_x.gather(0, @ptrcast([*]u32, &m_local), @ptrcast([*]u32, &m_gathered),
+               @as(u16, Tqp), gather_done_id);
+}
+
+task gather_done() void {
+  // The row-root reduces the P local maxes into the global row-max.
+  if (px == 0) {
+    for (@range(i16, Tqp)) |q| {
+      var mx: f32 = m_gathered[q];
+      for (@range(i16, P)) |b| {
+        const val: f32 = m_gathered[b*Tqp + q];
+        if (val > mx) { mx = val; }
+      }
+      m_global[q] = mx;
+    }
+  }
+  mpi_x.broadcast(0, @ptrcast([*]u32, &m_global), @as(u16, Tqp),
+                  bcast_done_id);
+}
+
+task bcast_done() void {
+  // Pass 2: exp-weighted partial numerator/denominator vs the global max.
+  for (@range(i16, Tqp)) |q| {
+    for (@range(i16, D)) |d| {
+      numden[q*D + d] = 0.0;
+    }
+    var den: f32 = 0.0;
+    for (@range(i16, Tkp)) |k| {
+      const y: f32 = score(q, k) - m_global[q];
+      const e: f32 = 1.0 / math.sig(-y) - 1.0;
+      den += e;
+      for (@range(i16, D)) |d| {
+        numden[q*D + d] += e * V[k*D + d];
+      }
+    }
+    numden[Tqp*D + q] = den;
+  }
+  mpi_x.reduce_fadds(0, numden_p, numden_sum_p, @as(u16, Tqp*D + Tqp),
+                     reduce_done_id);
+}
+
+task reduce_done() void {
+  // The row-root normalises: O = num / den.
+  if (px == 0) {
+    for (@range(i16, Tqp)) |q| {
+      const den: f32 = numden_sum[Tqp*D + q];
+      for (@range(i16, D)) |d| {
+        O[q*D + d] = numden_sum[q*D + d] / den;
+      }
+    }
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(gather_done, gather_done_id);
+  @bind_local_task(bcast_done, bcast_done_id);
+  @bind_local_task(reduce_done, reduce_done_id);
+
+  @export_symbol(Q_ptr, "Q");
+  @export_symbol(K_ptr, "K");
+  @export_symbol(V_ptr, "V");
+  @export_symbol(O_ptr, "O");
+  @export_symbol(main);
+}
