@@ -31,6 +31,7 @@ def Fabric_ProgramOp : Fabric_Op<"program", [
   let arguments = (ins DenseI64ArrayAttr:$fabric_dims);
   let regions = (region SizedRegion<1>:$body);
   let assemblyFormat = "`dims` $fabric_dims attr-dict-with-keyword $body";
+  let hasVerifier = 1;
 }
 
 def Fabric_RectOp : Fabric_Op<"rect", [
@@ -47,6 +48,7 @@ def Fabric_RectOp : Fabric_Op<"rect", [
   let regions = (region SizedRegion<1>:$body);
   let assemblyFormat =
       "`shape` $shape (`origin` $origin^)? attr-dict-with-keyword $body";
+  let hasVerifier = 1;
 }
 
 def Fabric_DistOp : Fabric_Op<"dist", []> {

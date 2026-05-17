@@ -32,5 +32,7 @@ link_directories(${LLVM_BUILD_LIBRARY_DIR})
 add_definitions(${LLVM_DEFINITIONS})
 
 add_subdirectory(include/cerebrashlo/Dialect/Fabric/IR)
+add_subdirectory(include/cerebrashlo/Dialect/Fabric/Transforms)
 add_subdirectory(lib/Dialect/Fabric/IR)
+add_subdirectory(lib/Dialect/Fabric/Transforms)
 add_subdirectory(tools/cerebras-hlo-opt)

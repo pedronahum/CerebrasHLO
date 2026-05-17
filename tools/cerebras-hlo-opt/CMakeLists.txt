@@ -4,6 +4,7 @@ llvm_update_compile_flags(cerebras-hlo-opt)
 target_link_libraries(cerebras-hlo-opt
   PRIVATE
   CerebrasHLOFabric
+  CerebrasHLOFabricTransforms
   MLIRIR
   MLIRParser
   MLIRSupport
