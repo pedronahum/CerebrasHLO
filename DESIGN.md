@@ -1,6 +1,6 @@
 # CerebrasHLO — Design Document
 
-**Status:** Draft v0.3 — design phase, no code yet; ready to start P0/P1 against
+**Status:** Draft v0.4 — P0 and P1 complete; P2 in progress
 **Last updated:** 2026-05-17
 **Repository:** `/Users/pedro/programming/CerebrasHLO` (standalone, sibling to `XERN/` and `MetalHLO/`)
 
@@ -9,10 +9,11 @@ program and executes it on the Cerebras Wafer-Scale Engine (WSE-2 / WSE-3). It
 is the Cerebras analogue of `MetalHLO` (StableHLO → Apple Metal) — but, as §3
 explains, it cannot be a clone of it.
 
-> **v0.3 note.** This revision adds the **kernel template ABI strawman** (§6.1) —
-> the last load-bearing under-specified contract — and tightens the §5 dialect
-> strawman (SRAM-pressure analysis, op-level clarifications, pipeline
-> scheduling §5.5). It also adds a testing strategy (§12.5). Full
+> **v0.4 note.** P0 and P1 are implemented (see the repo: the Fabric dialect,
+> `cerebras-hlo-opt`/`-translate`, the CSL emitter, the cslc driver + runtime,
+> and the f32/bf16 GEMM vertical slice). This revision pins the P2 Xern MLIR
+> **interception point** (§10) and records **D12** — Xern MLIR is consumed as a
+> textual interchange format, not by linking XERN's libraries. Earlier
 > review-response history is in §16.
 
 ---
@@ -35,6 +36,7 @@ on a recommendation that may be revisited at the noted phase.
 | D9 | How placement is encoded in the IR | **Layout in types** (verifiable), **rectangle placement in attributes** (mutated in place by the placement pass), **routing & dataflow as explicit ops** | Confirmed v0.2 — see §5.2 |
 | D10 | Training | A distinct workstream: stateful Fabric IR (resident weights/optimizer state) + multi-step runtime orchestration. Inheriting the backward *graph* from XERN is necessary but not sufficient | Confirmed v0.2 — see §11 |
 | D11 | How kernel templates declare their interface | `fabric.kernel_decl` MLIR symbols — one parameterized symbol per kernel family; cost-model-driven variant selection; structurally verified call sites | Confirmed v0.3 — see §6.1 |
+| D12 | How CerebrasHLO consumes Xern MLIR | As a **textual interchange format** — a CerebrasHLO-side import dialect mirrors the Xern op/type subset it needs. CerebrasHLO does **not** link XERN's `xern_dialect` C++ library: XERN builds against XLA's bundled LLVM, CerebrasHLO against Homebrew LLVM 22, and the two are ABI-incompatible | Confirmed v0.4 — see §10 |
 
 ---
 
@@ -403,9 +405,12 @@ host) — the normal macOS workflow, not a blocker.
 
 **Language:** C++ / MLIR (D7). The Fabric dialect (D8) is a real MLIR dialect.
 
-**Dependency on XERN:** CerebrasHLO depends on XERN *as a library* for the
-frontend, the Xern dialect, the autodiff pass, and the `xatlib` recognizers. It
-does not fork them. XERN's build stays free of the Linux-container dependency.
+**Dependency on XERN:** CerebrasHLO consumes XERN's *output* — Xern MLIR — as a
+**textual interchange format**, not by linking XERN's C++ libraries (D12, §10).
+XERN's frontend and autodiff still do the heavy lifting upstream; CerebrasHLO
+re-declares the Xern op/type subset it needs as an import dialect. This keeps
+the two builds — XERN on XLA's bundled LLVM, CerebrasHLO on Homebrew LLVM 22 —
+fully decoupled.
 
 Layout follows **standard MLIR conventions** so anyone with MLIR muscle memory
 navigates it natively:
@@ -436,23 +441,45 @@ CerebrasHLO/
 
 ## 10. Relationship to XERN
 
-- CerebrasHLO consumes **Xern MLIR** emitted by XERN.
-- **Interception point.** XERN's autodiff runs before sharding and before
-  `lower_to_stablehlo`; TileIR is emitted for `@kernel_impl` kernels only
-  *during* the late `xat`/StableHLO lowering. CerebrasHLO intercepts the module
-  **after the autodiff pass and after mesh/sharding lowering, but before the
-  `xatlib` late pipeline and `lower_to_stablehlo`**. Because interception
-  **strictly precedes** TileIR lowering, no TileIR exists at that point and
-  every `@kernel_impl` body is still in its Xern MLIR form — there is nothing to
-  bypass and nothing to save. The invariant the P2 work must hold is exactly
-  this ordering: *interception strictly before the first pass that can lower a
-  kernel body to TileIR.* The exact pass boundary is pinned against XERN's pass
-  manager as a **P2 deliverable**; if any earlier pass turns out to be
-  destructive of the body, interception moves earlier rather than copying it.
-- XERN gains a thin `--device cerebras` hook that hands the intercepted module
-  to CerebrasHLO and executes via CerebrasHLO's runtime instead of XLA/PjRt.
-- All numeric validation is against XERN's `CpuBackend` reference, on the
-  WSE simulator, with the §5.4 tolerance bands.
+CerebrasHLO consumes **Xern MLIR** — XERN's intermediate representation — as a
+textual interchange format (D12).
+
+**The interception point — pinned.** XERN's `xernc` runs this pass order
+between "AST → Xern MLIR" and StableHLO (`xern/tools/xernc.cc:955–970`):
+
+```
+autodiff → xat-decompose → xat-quantize-kv-cache
+  → LowerMeshToSdy → ShardingGate → LowerShardingToSdy
+  → FsdpLifecycle → RingAttention → ManualComputation
+  → [xat late pipeline: xat-lower-causal → xat-tile-fusion
+                        → xat-lower-to-stablehlo]
+  → LowerToStableHlo
+```
+
+CerebrasHLO intercepts **after `ManualComputationPass` and before
+`xat-lower-causal`**. At that boundary: autodiff is done (forward+backward are
+one graph), mesh/sharding is lowered to the SDY dialect, and **no kernel body
+has been lowered to TileIR or StableHLO** — the module is still Xern + SDY ops.
+TileIR for `@kernel_impl` kernels is a separate AST→TileIR transform and never
+appears in this pipeline, so there is nothing to bypass.
+
+**A dump hook is needed in XERN.** `xernc` exposes `dump` (Xern MLIR with *no*
+passes) and `--xat-dump-after=<xatlib-pass>`, but no xatlib pass sits exactly at
+the post-`ManualComputation` boundary. A small XERN-side change — a
+`xernc lower --emit=xern-mlir` / `--stop-after=manual-computation` that prints
+the module at the interception point — is a **P2 work item**.
+
+**The import dialect.** To parse the dumped Xern MLIR, CerebrasHLO registers a
+CerebrasHLO-side mirror of the Xern op/type subset it needs — for P2: `!xern.tensor`
+(named-index tensors via `#xern.index`), `xern.kernel`, `xern.contract`,
+`xern.reduce`, `xern.return`. SDY sharding attributes are tolerated and, for P2,
+ignored (single-rectangle lowering).
+
+**XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
+intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
+
+All numeric validation is against XERN's `CpuBackend` reference, on the WSE
+simulator, with the §5.4 tolerance bands.
 
 ---
 
