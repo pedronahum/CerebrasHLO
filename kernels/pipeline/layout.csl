@@ -1,0 +1,39 @@
+// CerebrasHLO 2-kernel on-fabric pipeline — gemm (PE 0) -> rmsnorm (PE 1).
+//
+// The gemm result streams PE0 -> PE1 over a routed color and is consumed
+// directly by rmsnorm; the intermediate never returns to the host. This is
+// the whole-program-composition model of DESIGN.md §3 in miniature.
+param M: i16;
+param K: i16;
+param N: i16;
+
+// The color carrying the gemm result from PE0 to PE1.
+const send_color: color = @get_color(0);
+
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 2, .height = 1 });
+
+layout {
+  @set_rectangle(2, 1);
+
+  // PE (0,0): gemm — sends its result east.
+  @set_tile_code(0, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 0, .M = M, .K = K, .N = N, .send_color = send_color,
+  });
+  @set_color_config(0, 0, send_color,
+                    .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+
+  // PE (1,0): rmsnorm — receives the gemm result from the west.
+  @set_tile_code(1, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 1, .M = M, .K = K, .N = N, .send_color = send_color,
+  });
+  @set_color_config(1, 0, send_color,
+                    .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+
+  @export_name("A", [*]f32, true);
+  @export_name("B", [*]f32, true);
+  @export_name("G", [*]f32, true);
+  @export_name("Y", [*]f32, true);
+  @export_name("main", fn()void);
+}

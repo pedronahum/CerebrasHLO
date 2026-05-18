@@ -1,0 +1,113 @@
+// CerebrasHLO 2-kernel on-fabric pipeline kernel.
+//
+//   pe_id 0:  C = A @ B,  then stream C east over `send_color`.
+//   pe_id 1:  receive C from the west,  Y = rmsnorm(C, gamma).
+//
+// The intermediate C crosses the fabric directly — it is never copied back to
+// the host. softmax-free; rmsnorm's reciprocal-RMS uses math.invsqrt_f32.
+
+param memcpy_params;
+param pe_id: i16;       // 0 = gemm PE, 1 = rmsnorm PE
+param M: i16;
+param K: i16;
+param N: i16;
+param send_color: color;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+const send_oq = @get_output_queue(2);
+const send_iq = @get_input_queue(2);
+
+const exit_task_id:    local_task_id = @get_local_task_id(9);
+const rmsnorm_task_id: local_task_id = @get_local_task_id(10);
+
+const eps: f32 = 1.0e-5;
+
+var A = @zeros([M*K]f32); // PE0 input
+var B = @zeros([K*N]f32); // PE0 input
+var G = @zeros([N]f32);   // PE1 input (gamma)
+var Y = @zeros([M*N]f32); // PE1 output
+var C = @zeros([M*N]f32); // intermediate: PE0 produces, PE1 receives
+
+var A_ptr: [*]f32 = &A;
+var B_ptr: [*]f32 = &B;
+var G_ptr: [*]f32 = &G;
+var Y_ptr: [*]f32 = &Y;
+
+// PE0: C = A @ B
+fn gemm() void {
+  for (@range(i16, M)) |m| {
+    for (@range(i16, N)) |n| {
+      var acc: f32 = 0.0;
+      for (@range(i16, K)) |k| {
+        acc += A[m*K + k] * B[k*N + n];
+      }
+      C[m*N + n] = acc;
+    }
+  }
+}
+
+// PE0: stream C east over the routed color.
+fn send_c() void {
+  const c_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &C, .extent = M*N });
+  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+                    .extent = M*N, .output_queue = send_oq
+                  } else .{
+                    .fabric_color = send_color, .extent = M*N,
+                    .output_queue = send_oq
+                  });
+  @fmovs(out_dsd, c_dsd, .{ .async = true, .activate = exit_task_id });
+}
+
+// PE1: receive C from the west; when complete, run rmsnorm.
+fn recv_c() void {
+  const c_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &C, .extent = M*N });
+  const in_dsd = @get_dsd(fabin_dsd, .{ .extent = M*N, .input_queue = send_iq });
+  @fmovs(c_dsd, in_dsd, .{ .async = true, .activate = rmsnorm_task_id });
+}
+
+// PE1: Y = rmsnorm(C, gamma)
+task rmsnorm_task() void {
+  for (@range(i16, M)) |m| {
+    var ss: f32 = 0.0;
+    for (@range(i16, N)) |n| {
+      const c: f32 = C[m*N + n];
+      ss += c * c;
+    }
+    const inv: f32 = math.invsqrt_f32(ss / @as(f32, N) + eps);
+    for (@range(i16, N)) |n| {
+      Y[m*N + n] = C[m*N + n] * inv * G[n];
+    }
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+task exit_task() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn main() void {
+  if (pe_id == 0) {
+    gemm();
+    send_c();
+  } else {
+    recv_c();
+  }
+}
+
+comptime {
+  @bind_local_task(exit_task, exit_task_id);
+  @bind_local_task(rmsnorm_task, rmsnorm_task_id);
+
+  // Bind the send/receive queues to the routing color.
+  @initialize_queue(send_oq,
+                    if (@is_arch("wse3")) .{ .color = send_color } else .{});
+  @initialize_queue(send_iq, .{ .color = send_color });
+
+  @export_symbol(A_ptr, "A");
+  @export_symbol(B_ptr, "B");
+  @export_symbol(G_ptr, "G");
+  @export_symbol(Y_ptr, "Y");
+  @export_symbol(main);
+}

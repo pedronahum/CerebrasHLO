@@ -56,19 +56,19 @@ class CerebrasRuntime:
             self._loaded = False
 
     # -- data movement -----------------------------------------------------
-    def h2d(self, symbol, tiles, w, h, elems_per_pe):
-        """Copy a host array of `(h, w, elems_per_pe)` tiles onto the PE grid."""
+    def h2d(self, symbol, tiles, w, h, elems_per_pe, x=0, y=0):
+        """Copy a host array onto a `w x h` PE region whose top-left is (x, y)."""
         arr = np.ascontiguousarray(tiles).ravel()
         self._runner.memcpy_h2d(
-            self._runner.get_id(symbol), arr, 0, 0, w, h, elems_per_pe,
+            self._runner.get_id(symbol), arr, x, y, w, h, elems_per_pe,
             streaming=False, data_type=_MEMCPY_DTYPE[arr.itemsize],
             order=MemcpyOrder.ROW_MAJOR, nonblock=True)
 
-    def d2h(self, symbol, w, h, elems_per_pe, dtype=np.float32):
-        """Collect a flat `(h*w*elems_per_pe,)` array off the PE grid."""
+    def d2h(self, symbol, w, h, elems_per_pe, dtype=np.float32, x=0, y=0):
+        """Collect an array off a `w x h` PE region whose top-left is (x, y)."""
         out = np.zeros(w * h * elems_per_pe, dtype=dtype)
         self._runner.memcpy_d2h(
-            out, self._runner.get_id(symbol), 0, 0, w, h, elems_per_pe,
+            out, self._runner.get_id(symbol), x, y, w, h, elems_per_pe,
             streaming=False, data_type=_MEMCPY_DTYPE[out.itemsize],
             order=MemcpyOrder.ROW_MAJOR, nonblock=False)
         return out
