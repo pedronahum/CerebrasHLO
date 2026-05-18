@@ -13,8 +13,9 @@ explains, it cannot be a clone of it.
 > `-translate`, the CSL emitter (kernel library: GEMM, attention, flash
 > attention, RMSNorm), the routing/scheduling/color-allocation passes, the
 > cslc driver + runtime. Multi-kernel composition (B) is under way — the
-> emitter *generates* composed N-stage linear pipelines (`@gemm|@attention →
-> @rmsnorm → …`, N ≥ 2, on a 1×N PE row). **§12.6 records progress and the
+> emitter *generates* composed N-stage heterogeneous linear pipelines
+> (`@gemm|@attention` then `@gemm|@rmsnorm` stages, N ≥ 2, on a 1×N PE row,
+> shape threaded through the stages). **§12.6 records progress and the
 > remaining follow-up: a fully-general arbitrary-topology composed-CSL
 > generator.**
 > Earlier decisions: D12 (Xern MLIR as textual interchange), D13 (color as an
@@ -525,20 +526,23 @@ general, arbitrary-topology composed-CSL generator.
 **Progress.** The emitter no longer selects hand-tuned composed templates; it
 *generates* composed CSL by splicing each kernel's *composable compute body*
 (`emitGemmComputeFn`, `emitRmsNormComputeFn`, `emitAttentionComputeFn`) onto a
-PE rectangle and wiring it to routed colors. As of the **N-stage linear
-pipeline** increment, `emitPipeline` composes any linear chain of
-`@gemm|@attention → @rmsnorm → … → @rmsnorm` (N ≥ 2 stages) onto a 1×N PE row
-with N−1 routed hop colors — one generated `pe.csl` whose `pe_id` selects the
-stage, an event-driven recv→stage→send chain, and per-PE host I/O. Examples:
-`p5_pipeline` (2-stage gemm), `p5_attn_pipeline` (2-stage attention),
-`p5_nstage` (3-stage). Adding a composable kernel is a body emitter + a branch.
+PE rectangle and wiring it to routed colors. `emitPipeline` composes any
+**N-stage heterogeneous linear pipeline** (N ≥ 2): stage 0 is `@gemm` or
+`@attention`; stages 1..N−1 are `@gemm` or `@rmsnorm`. It builds a `PipePlan`
+(a `PipeStage` list) and *threads the tensor shape* through the stages — a
+gemm stage re-projects the column width, rmsnorm preserves it — then generates
+a 1×N PE row with N−1 routed hop colors: one `pe.csl` whose `pe_id` selects
+the stage, an event-driven recv→stage→send chain, per-PE recv/send extents and
+host I/O. Examples: `p5_pipeline`, `p5_attn_pipeline`, `p5_nstage`,
+`p5_hetero` (`gemm→rmsnorm→gemm`, width 16→12). Adding a composable kernel is
+a body emitter + a branch.
 
-**Remaining.** The generator is still restricted to a *linear* chain (stage 0
-sets the shape; stages 1..N−1 are shape-preserving norms). The endgame is the
-**fully-general arbitrary-topology** generator: any multi-rectangle Fabric
-program (N kernels, an arbitrary route DAG, the placement/colors from P4),
-lowering each `fabric.route` to a colored fabric stream over a 2-D PE layout,
-with shape-threading across heterogeneous stages.
+**Remaining.** The generator is still restricted to a *linear* chain on a 1-D
+PE row. The endgame is the **fully-general arbitrary-topology** generator: any
+multi-rectangle Fabric program with an arbitrary route DAG (fan-out / fan-in,
+not just a chain), lowering each `fabric.route` to a colored fabric stream over
+a 2-D PE layout, taking the placement/colors from the P4 passes rather than
+the emitter's own 1×N assignment.
 
 This is the single largest piece of remaining compiler work and is a
 prerequisite for P5 (whole transformer blocks). It is tracked here as a

@@ -49,3 +49,6 @@ examples/p5_attn_pipeline/csl/
 
 # N-stage pipeline generated CSL
 examples/p5_nstage/csl/
+
+# heterogeneous pipeline generated CSL
+examples/p5_hetero/csl/
