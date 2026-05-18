@@ -998,57 +998,54 @@ void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
-/// Generate the composed pipeline layout (a 2x1 grid with the stage-0 ->
-/// stage-1 routing color). Fixed structure; the kernels vary in pe.csl.
-/// attention: O = softmax(Q Kᵀ / √D) V, over `const Tq, Tk, D` and a `Srow`
-/// scratch. softmax exp via 1/sig(-y)-1 (CSL <math> has no exp).
+/// attention: O[Tq,D] = softmax(Q Kᵀ / √D) V, with the dim bounds and the
+/// `[Tk]` softmax scratch passed by name. Per query row, the QKᵀ scores and
+/// the P·V product are whole-vector DSD fmac chains; the row max and the
+/// softmax (exp via 1/sig(-y)-1 — CSL <math> has no exp) stay scalar.
 void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
-                            StringRef K, StringRef V, StringRef O) {
-  // Per query row q: the scores (Q[q,:] · Kᵀ, over all Tk keys) and the
-  // P·V product (over all D channels) are whole-vector DSD fmac chains; the
-  // row max and the softmax (exp via 1/sig(-y)-1) stay scalar.
+                            StringRef K, StringRef V, StringRef O,
+                            StringRef Tq, StringRef Tk, StringRef D,
+                            StringRef Srow) {
   os << "// stage body: attention — " << O << " = softmax(" << Q << " " << K
      << "ᵀ/√D) " << V << "  (DSD scores + PV)\n"
      << "fn " << fn << "() void {\n"
-     << "  var scale: f32 = math.invsqrt_f32(@as(f32, D));\n"
-     << "  var s_dsd = @get_dsd(mem1d_dsd, "
-        ".{ .base_address = &Srow, .extent = Tk });\n"
+     << "  var scale: f32 = math.invsqrt_f32(@as(f32, " << D << "));\n"
+     << "  var s_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << Srow
+     << ", .extent = " << Tk << " });\n"
      << "  var o_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << O
-     << ", .extent = D });\n"
-     << "  for (@range(i16, Tq)) |q| {\n"
-     << "    // scores: Srow[:] = scale * (Q[q,:] dot Kᵀ), over all Tk keys.\n"
+     << ", .extent = " << D << " });\n"
+     << "  for (@range(i16, " << Tq << ")) |q| {\n"
      << "    var kcol = @get_dsd(mem1d_dsd, .{ .base_address = &" << K
-     << ", .extent = Tk, .stride = D });\n"
-     << "    @fmuls(s_dsd, " << Q << "[q*D], kcol);\n"
+     << ", .extent = " << Tk << ", .stride = " << D << " });\n"
+     << "    @fmuls(s_dsd, " << Q << "[q*" << D << "], kcol);\n"
      << "    var d: i16 = 1;\n"
-     << "    while (d < D) : (d += 1) {\n"
+     << "    while (d < " << D << ") : (d += 1) {\n"
      << "      kcol = @increment_dsd_offset(kcol, 1, f32);\n"
-     << "      @fmacs(s_dsd, s_dsd, kcol, " << Q << "[q*D + d]);\n"
+     << "      @fmacs(s_dsd, s_dsd, kcol, " << Q << "[q*" << D << " + d]);\n"
      << "    }\n"
      << "    @fmuls(s_dsd, scale, s_dsd);\n"
      << "    var maxv: f32 = -3.0e38;\n"
-     << "    for (@range(i16, Tk)) |t| {\n"
-     << "      if (Srow[t] > maxv) { maxv = Srow[t]; }\n"
+     << "    for (@range(i16, " << Tk << ")) |t| {\n"
+     << "      if (" << Srow << "[t] > maxv) { maxv = " << Srow << "[t]; }\n"
      << "    }\n"
-     << "    // softmax: exp via 1/sig(-y)-1 (CSL <math> has no exp).\n"
      << "    var denom: f32 = 0.0;\n"
-     << "    for (@range(i16, Tk)) |t| {\n"
-     << "      const e: f32 = 1.0 / math.sig(-(Srow[t] - maxv)) - 1.0;\n"
-     << "      Srow[t] = e;\n"
+     << "    for (@range(i16, " << Tk << ")) |t| {\n"
+     << "      const e: f32 = 1.0 / math.sig(-(" << Srow
+     << "[t] - maxv)) - 1.0;\n"
+     << "      " << Srow << "[t] = e;\n"
      << "      denom += e;\n"
      << "    }\n"
-     << "    // P·V: O[q,:] = (sum_t Srow[t] * V[t,:]) / denom.\n"
      << "    var vrow = @get_dsd(mem1d_dsd, .{ .base_address = &" << V
-     << ", .extent = D });\n"
-     << "    @fmuls(o_dsd, Srow[0], vrow);\n"
+     << ", .extent = " << D << " });\n"
+     << "    @fmuls(o_dsd, " << Srow << "[0], vrow);\n"
      << "    var t: i16 = 1;\n"
-     << "    while (t < Tk) : (t += 1) {\n"
-     << "      vrow = @increment_dsd_offset(vrow, D, f32);\n"
-     << "      @fmacs(o_dsd, o_dsd, vrow, Srow[t]);\n"
+     << "    while (t < " << Tk << ") : (t += 1) {\n"
+     << "      vrow = @increment_dsd_offset(vrow, " << D << ", f32);\n"
+     << "      @fmacs(o_dsd, o_dsd, vrow, " << Srow << "[t]);\n"
      << "    }\n"
      << "    const invden: f32 = 1.0 / denom;\n"
      << "    @fmuls(o_dsd, invden, o_dsd);\n"
-     << "    o_dsd = @increment_dsd_offset(o_dsd, D, f32);\n"
+     << "    o_dsd = @increment_dsd_offset(o_dsd, " << D << ", f32);\n"
      << "  }\n"
      << "}\n";
 }
@@ -1273,7 +1270,7 @@ std::string buildComposedPipelinePeCsl(const PipePlan &p) {
   os << "var Y_ptr: [*]f32 = &Y;\n\n";
   // stage 0 writes Cout.
   if (attn)
-    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout");
+    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout", "Tq", "Tk", "D", "Srow");
   else
     emitGemmComputeFn(os, "stage0", "A", "B", "Cout", "M", "K", "N");
   os << "\n";
@@ -1572,7 +1569,7 @@ std::string buildFanoutPeCsl(const FanoutPlan &p) {
        << ";\n";
   os << "\n";
   if (p.attnRoot)
-    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout");
+    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout", "Tq", "Tk", "D", "Srow");
   else
     emitGemmComputeFn(os, "stage0", "A", "B", "Cout", "M", "K", "N");
   os << "\n";
@@ -2225,7 +2222,7 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
   }
   os << "var Y_ptr: [*]f32 = &Y;\n\n";
   if (p.attnRoot)
-    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout");
+    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout", "Tq", "Tk", "D", "Srow");
   else
     emitGemmComputeFn(os, "stage0", "A", "B", "Cout", "M", "K", "N");
   os << "\n";
@@ -2681,8 +2678,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       if (int j = routeOfVal(op); j >= 0)
         inR[i].push_back(j);
   for (int i = 0; i < n; ++i)
-    if (inR[i].size() > 2 || outR[i].size() > 2) {
-      Rects[i].emitOpError("graph composer supports at most 2 incoming and 2 "
+    if (inR[i].size() > 3 || outR[i].size() > 3) {
+      Rects[i].emitOpError("graph composer supports at most 3 incoming and 3 "
                            "outgoing routes per rectangle");
       return failure();
     }
@@ -2695,14 +2692,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     std::string dtype; // host dtype: "f32" or "bf16"
   };
   SmallVector<DistInfo> dists;
-  SmallVector<std::string> op0(n), op1(n);
-  SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0);
+  SmallVector<std::string> op0(n), op1(n), op2(n);
+  SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), attnTk(n, 0);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
     if (callee != "gemm" && callee != "rmsnorm" && callee != "add" &&
-        callee != "gelu") {
-      Ks[i].emitOpError(
-          "graph composer kernels must be @gemm/@rmsnorm/@add/@gelu");
+        callee != "gelu" && callee != "attention") {
+      Ks[i].emitOpError("graph composer kernels must be "
+                        "@gemm/@rmsnorm/@add/@gelu/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -2712,8 +2709,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     }
     outRows[i] = ot.getShape()[0];
     outCols[i] = ot.getShape()[1];
-    // gelu is unary (one operand); the rest take two.
-    unsigned arity = callee == "gelu" ? 1 : 2;
+    // gelu is unary; attention is ternary (Q,K,V); the rest are binary.
+    unsigned arity =
+        callee == "gelu" ? 1 : callee == "attention" ? 3 : 2;
     if (Ks[i].getInputs().size() != arity) {
       Ks[i].emitOpError("graph composer kernel arity mismatch");
       return failure();
@@ -2722,9 +2720,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       DTensorType a = dt(Ks[i].getInputs()[0]);
       gemmK[i] = a ? a.getShape()[1] : 0;
     }
-    // map each operand to a buffer: a route -> Cin_a/Cin_b (by incoming slot),
-    // a dist -> the dist's host buffer.
-    std::string *slot[2] = {&op0[i], &op1[i]};
+    if (callee == "attention") {
+      // O[Tq,D] = softmax(Q Kᵀ/√D) V — Tk is the K operand's row count.
+      DTensorType k = dt(Ks[i].getInputs()[1]);
+      attnTk[i] = k ? k.getShape()[0] : 0;
+    }
+    // map each operand to a buffer: a route -> Cin_a/Cin_b/Cin_c (by incoming
+    // slot), a dist -> the dist's host buffer.
+    std::string *slot[3] = {&op0[i], &op1[i], &op2[i]};
     for (int k = 0; k < (int)arity; ++k) {
       Value v = Ks[i].getInputs()[k];
       int j = routeOfVal(v);
@@ -2733,7 +2736,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         for (int q = 0; q < (int)inR[i].size(); ++q)
           if (inR[i][q] == j)
             p = q;
-        *slot[k] = p == 0 ? "Cin_a" : "Cin_b";
+        *slot[k] = p == 0 ? "Cin_a" : p == 1 ? "Cin_b" : "Cin_c";
       } else if (auto d = v.getDefiningOp<DistOp>()) {
         DTensorType t = dt(v);
         std::string dty = hostDtypeOf(t.getElementType());
@@ -2796,6 +2799,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     maxElems = std::max<int64_t>(maxElems, rElems[j]);
   for (int i = 0; i < n; ++i)
     maxElems = std::max<int64_t>(maxElems, outRows[i] * outCols[i]);
+  // The attention softmax scratch is sized to the widest key count.
+  int64_t maxTk = 1;
+  bool anyAttn = false;
+  for (int i = 0; i < n; ++i)
+    if (Ks[i].getCallee() == "attention") {
+      anyAttn = true;
+      maxTk = std::max<int64_t>(maxTk, attnTk[i]);
+    }
 
   // Each route's fabric color, from the color-allocation pass — routes whose
   // pipeline windows do not overlap share a color, so the color count is not
@@ -2863,23 +2874,27 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << W << ", .height = " << H << " });\n\n"
        << "layout {\n"
        << "  @set_rectangle(" << W << ", " << H << ");\n";
+    auto inC = [&](int i, int s) {
+      return (int)inR[i].size() > s ? colorName(inR[i][s]) : "c0";
+    };
+    auto outC = [&](int i, int s) {
+      return (int)outR[i].size() > s ? colorName(outR[i][s]) : "c0";
+    };
+    auto inE = [&](int i, int s) -> int64_t {
+      return (int)inR[i].size() > s ? rElems[inR[i][s]] : 1;
+    };
     for (int i = 0; i < n; ++i) {
-      std::string inca = inR[i].size() >= 1 ? colorName(inR[i][0]) : "c0";
-      std::string incb = inR[i].size() >= 2 ? colorName(inR[i][1]) : "c0";
-      std::string outca = outR[i].size() >= 1 ? colorName(outR[i][0]) : "c0";
-      std::string outcb = outR[i].size() >= 2 ? colorName(outR[i][1]) : "c0";
-      int64_t rea = inR[i].size() >= 1 ? rElems[inR[i][0]] : 1;
-      int64_t reb = inR[i].size() >= 2 ? rElems[inR[i][1]] : 1;
       os << "  @set_tile_code(" << gcol(i) << ", " << grow(i)
          << ", \"pe.csl\", .{\n"
          << "    .memcpy_params = memcpy.get_params(" << gcol(i) << "),\n"
          << "    .pe_id = " << i << ", .expected = " << inR[i].size()
          << ", .n_out = " << outR[i].size() << ",\n"
-         << "    .in_color_a = " << inca << ", .in_color_b = " << incb
-         << ",\n"
-         << "    .out_color_a = " << outca << ", .out_color_b = " << outcb
-         << ",\n"
-         << "    .recv_ext_a = " << rea << ", .recv_ext_b = " << reb
+         << "    .in_color_a = " << inC(i, 0) << ", .in_color_b = "
+         << inC(i, 1) << ", .in_color_c = " << inC(i, 2) << ",\n"
+         << "    .out_color_a = " << outC(i, 0) << ", .out_color_b = "
+         << outC(i, 1) << ", .out_color_c = " << outC(i, 2) << ",\n"
+         << "    .recv_ext_a = " << inE(i, 0) << ", .recv_ext_b = "
+         << inE(i, 1) << ", .recv_ext_c = " << inE(i, 2)
          << ", .send_ext = " << (outRows[i] * outCols[i]) << ",\n"
          << "  });\n";
     }
@@ -2890,9 +2905,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
          << ", \"pe.csl\", .{\n"
          << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n"
          << "    .pe_id = " << p << ", .expected = 0, .n_out = 0,\n"
-         << "    .in_color_a = c0, .in_color_b = c0, "
-            ".out_color_a = c0, .out_color_b = c0,\n"
-         << "    .recv_ext_a = 1, .recv_ext_b = 1, .send_ext = 1,\n"
+         << "    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,\n"
+         << "    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,\n"
+         << "    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, "
+            ".send_ext = 1,\n"
          << "  });\n";
     // Each route's color: sourced at its producer, forwarded along the snake
     // by the PEs in between, consumed at its destination.
@@ -2930,21 +2946,27 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "param n_out: i16;      // outgoing route count\n"
        << "param in_color_a: color;\n"
        << "param in_color_b: color;\n"
+       << "param in_color_c: color;\n"
        << "param out_color_a: color;\n"
        << "param out_color_b: color;\n"
+       << "param out_color_c: color;\n"
        << "param recv_ext_a: i16;\n"
        << "param recv_ext_b: i16;\n"
+       << "param recv_ext_c: i16;\n"
        << "param send_ext: i16;\n\n"
        << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
           "memcpy_params);\n"
        << "const math    = @import_module(\"<math>\");\n\n"
        << "const oq2 = @get_output_queue(2);\n"
        << "const oq3 = @get_output_queue(3);\n"
+       << "const oq4 = @get_output_queue(4);\n"
        << "const iq2 = @get_input_queue(2);\n"
        << "const iq3 = @get_input_queue(3);\n"
+       << "const iq4 = @get_input_queue(4);\n"
        << "const exit_task_id:   local_task_id = @get_local_task_id(9);\n"
        << "const recv_a_task_id: local_task_id = @get_local_task_id(10);\n"
        << "const recv_b_task_id: local_task_id = @get_local_task_id(11);\n"
+       << "const recv_c_task_id: local_task_id = @get_local_task_id(12);\n"
        << "const eps: f32 = 1.0e-5;\n\n";
     for (const DistInfo &d : uniqDists) {
       os << "var " << d.name << " = @zeros([";
@@ -2956,8 +2978,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     }
     os << "var Cin_a = @zeros([" << maxElems << "]f32);\n"
        << "var Cin_b = @zeros([" << maxElems << "]f32);\n"
-       << "var Cout  = @zeros([" << maxElems << "]f32);\n"
-       << "var arrived: i16 = 0;\n"
+       << "var Cin_c = @zeros([" << maxElems << "]f32);\n"
+       << "var Cout  = @zeros([" << maxElems << "]f32);\n";
+    if (anyAttn)
+      os << "var Srow = @zeros([" << maxTk << "]f32); // attention scratch\n";
+    os << "var arrived: i16 = 0;\n"
        << "var done: i16 = 0;\n\n";
     for (const DistInfo &d : uniqDists)
       os << "var " << d.name << "_ptr: [*]f32 = &" << d.name << ";\n";
@@ -2979,6 +3004,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitGeluComputeFn(os, fn, op0[i], "Cout",
                           std::to_string(outRows[i]),
                           std::to_string(outCols[i]));
+      else if (callee == "attention")
+        emitAttentionComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
+                               std::to_string(outRows[i]),
+                               std::to_string(attnTk[i]),
+                               std::to_string(outCols[i]), "Srow");
       else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),
@@ -2998,6 +3028,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "  const f = @get_dsd(fabin_dsd, "
           ".{ .extent = recv_ext_b, .input_queue = iq3 });\n"
        << "  @fmovs(m, f, .{ .async = true, .activate = recv_b_task_id });\n"
+       << "}\n\n"
+       << "fn recv_c() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &Cin_c, .extent = recv_ext_c });\n"
+       << "  const f = @get_dsd(fabin_dsd, "
+          ".{ .extent = recv_ext_c, .input_queue = iq4 });\n"
+       << "  @fmovs(m, f, .{ .async = true, .activate = recv_c_task_id });\n"
        << "}\n\n"
        << "fn send_a() void {\n"
        << "  const m = @get_dsd(mem1d_dsd, "
@@ -3021,6 +3058,17 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "            });\n"
        << "  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });\n"
        << "}\n\n"
+       << "fn send_c() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &Cout, .extent = send_ext });\n"
+       << "  const f = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+       << "              .extent = send_ext, .output_queue = oq4\n"
+       << "            } else .{\n"
+       << "              .fabric_color = out_color_c, .extent = send_ext,\n"
+       << "              .output_queue = oq4\n"
+       << "            });\n"
+       << "  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });\n"
+       << "}\n\n"
        << "fn fire() void {\n";
     for (int i = 0; i < n; ++i)
       os << (i == 0 ? "  if" : "  } else if") << " (pe_id == " << i
@@ -3030,7 +3078,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "    sys_mod.unblock_cmd_stream();\n"
        << "  } else {\n"
        << "    send_a();\n"
-       << "    if (n_out == 2) { send_b(); }\n"
+       << "    if (n_out >= 2) { send_b(); }\n"
+       << "    if (n_out == 3) { send_c(); }\n"
        << "  }\n"
        << "}\n\n"
        << "task recv_a_task() void {\n"
@@ -3038,6 +3087,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "  if (arrived == expected) { fire(); }\n"
        << "}\n\n"
        << "task recv_b_task() void {\n"
+       << "  arrived += 1;\n"
+       << "  if (arrived == expected) { fire(); }\n"
+       << "}\n\n"
+       << "task recv_c_task() void {\n"
        << "  arrived += 1;\n"
        << "  if (arrived == expected) { fire(); }\n"
        << "}\n\n"
@@ -3050,28 +3103,37 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "    fire();\n"
        << "  } else {\n"
        << "    recv_a();\n"
-       << "    if (expected == 2) { recv_b(); }\n"
+       << "    if (expected >= 2) { recv_b(); }\n"
+       << "    if (expected == 3) { recv_c(); }\n"
        << "  }\n"
        << "}\n\n"
        << "comptime {\n"
        << "  @bind_local_task(recv_a_task, recv_a_task_id);\n"
        << "  @bind_local_task(recv_b_task, recv_b_task_id);\n"
+       << "  @bind_local_task(recv_c_task, recv_c_task_id);\n"
        << "  @bind_local_task(exit_task, exit_task_id);\n"
        // Bind only the queues this PE uses — binding an unused queue to a
        // duplicate dummy color makes wavelet delivery ambiguous (a deadlock).
        << "  if (expected >= 1) {\n"
        << "    @initialize_queue(iq2, .{ .color = in_color_a });\n"
        << "  }\n"
-       << "  if (expected == 2) {\n"
+       << "  if (expected >= 2) {\n"
        << "    @initialize_queue(iq3, .{ .color = in_color_b });\n"
+       << "  }\n"
+       << "  if (expected == 3) {\n"
+       << "    @initialize_queue(iq4, .{ .color = in_color_c });\n"
        << "  }\n"
        << "  if (n_out >= 1) {\n"
        << "    @initialize_queue(oq2,\n"
        << "      if (@is_arch(\"wse3\")) .{ .color = out_color_a } else .{});\n"
        << "  }\n"
-       << "  if (n_out == 2) {\n"
+       << "  if (n_out >= 2) {\n"
        << "    @initialize_queue(oq3,\n"
        << "      if (@is_arch(\"wse3\")) .{ .color = out_color_b } else .{});\n"
+       << "  }\n"
+       << "  if (n_out == 3) {\n"
+       << "    @initialize_queue(oq4,\n"
+       << "      if (@is_arch(\"wse3\")) .{ .color = out_color_c } else .{});\n"
        << "  }\n";
     for (const DistInfo &d : uniqDists)
       os << "  @export_symbol(" << d.name << "_ptr, \"" << d.name << "\");\n";

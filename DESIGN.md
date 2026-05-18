@@ -492,8 +492,9 @@ yields one `fabric.dist` per consumer; the composer loads it onto each
 consuming PE and routes such a program to the generic graph composer. Examples:
 `p2_multiop` (a matmul→rmsnorm MLP-block fragment), `p2_shared`
 (`y = (A@B) + (A@C)`, with `A` shared), `p2_ffn` (a transformer FFN block
-`y = gelu(x @ W1) @ W2`), and `p2_ffn_bf16` (the same in bf16) run end to end
-from Xern MLIR. The front door preserves the tensor element type; a bf16
+`y = gelu(x @ W1) @ W2`), `p2_ffn_bf16` (the same in bf16), and
+`p2_transformer` (a full pre-norm transformer layer — attention and FFN
+sublayers with norms and residuals, 12 ops) run end to end from Xern MLIR. The front door preserves the tensor element type; a bf16
 dtensor routes the program to the generic composer, which records the
 per-tensor host dtype in the manifest while the device CSL stays f32 (§5.4 —
 bf16 is widened on-device, the runtime rounds at the host boundary). SDY
@@ -554,10 +555,13 @@ its incoming routes (a 2-way barrier when it has two), runs its kernel body,
 and sends its result on each outgoing route; a color is forwarded along the
 snake by the PEs between its endpoints (EAST/WEST within a row, SOUTH at a
 turn). Trailing grid cells get idle filler tiles. Kernels are
-`@gemm`/`@rmsnorm`/`@add` (binary) and `@gelu` (unary); each PE has ≤2 incoming
-and ≤2 outgoing routes.
+`@gemm`/`@rmsnorm`/`@add` (binary), `@gelu` (unary), and `@attention`
+(ternary — Q,K,V); each PE has ≤3 incoming and ≤3 outgoing routes.
 It handles arbitrary DAGs — e.g. `p5_graph`, two stacked residual blocks
-(5 rectangles, 6 routes), and `p2_ffn`, an FFN block from Xern MLIR. Any
+(5 rectangles, 6 routes), `p2_ffn`, an FFN block from Xern MLIR, and
+`p2_transformer`, a **full pre-norm transformer layer** (12 rectangles on a
+4×3 grid — attention and FFN sublayers, both norms and residuals; the norm
+fans out to three projection gemms, attention joins them 3-in/3-out). Any
 multi-rectangle program that the specialised composers below do not match
 falls through to it.
 
@@ -601,13 +605,14 @@ inclusive at the consumer endpoint — two routes that merely touch at one PE
 (one ends there, the next begins there) still conflict, since they share that
 PE's colour config. Example: `p5_graph`'s 6 routes compose with 4 colours.
 
-**Remaining.** The generic composer lays out on a 2-D boustrophedon grid but
-with a ≤2-in/≤2-out degree bound, and uses its own snake placement rather than
-the `fabric-placement` pass's. The refinements still open: consuming
+**Remaining.** The generic composer lays out on a 2-D boustrophedon grid with a
+≤3-in/≤3-out degree bound, and uses its own snake placement rather than the
+`fabric-placement` pass's. The refinements still open: consuming
 `fabric-placement`'s result (a real placement that minimises route length
-rather than the fixed snake); lifting the degree bound; and retiring the
+rather than the fixed snake); lifting the degree bound past 3; and retiring the
 specialised composers once the generic one matches their colour/queue economy.
-These are optimisations, not blockers — the general generator works today.
+These are optimisations, not blockers — the general generator works today, and
+composes a whole transformer layer from Xern MLIR end to end.
 
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most

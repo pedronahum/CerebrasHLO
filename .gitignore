@@ -80,3 +80,6 @@ examples/p2_ffn/*.fabric.mlir
 
 examples/p2_ffn_bf16/csl/
 examples/p2_ffn_bf16/*.fabric.mlir
+
+examples/p2_transformer/csl/
+examples/p2_transformer/*.fabric.mlir
