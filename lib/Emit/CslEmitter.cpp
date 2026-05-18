@@ -1353,36 +1353,411 @@ std::string buildPipelineManifest(const PipePlan &p) {
   return out;
 }
 
-/// Emit a composed on-fabric N-stage linear pipeline for an N-rectangle
-/// Fabric program (N >= 2). Stage 0 is @gemm or @attention; stages 1..N-1 are
-/// @gemm or @rmsnorm. The composer threads the tensor shape through the
-/// stages (a gemm re-projects the width, rmsnorm preserves it) and generates
-/// the composed CSL by splicing the stage bodies onto a 1xN PE row with N-1
-/// routed hop colors (DESIGN.md §12.6).
-FailureOr<EmitResult> emitPipeline(ProgramOp program) {
-  SmallVector<RectOp> rects;
-  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
-  int n = static_cast<int>(rects.size());
-  if (n < 2) {
-    program.emitOpError("pipeline emitter needs at least two rectangles");
-    return failure();
+/// A fan-out composition: a root stage (@gemm/@attention) whose result is
+/// broadcast to K independent leaf stages — a one-level route DAG, not a
+/// chain. The root sits on PE 0; each leaf on PE 1..K reads the same streamed
+/// intermediate and produces its own output. (DESIGN.md §12.6.)
+struct FanoutPlan {
+  bool attnRoot;
+  int64_t rows, k0, cols0; // the root output is [rows x cols0]
+  SmallVector<PipeStage> leaves; // leaves[j] runs on PE j+1
+};
+
+/// The 1-based index (= PE id) of leaf j.
+std::string fanLeafIdx(int j) { return std::to_string(j + 1); }
+/// The host-input symbol of leaf j (gemm weight W<i> / rmsnorm gamma G<i>).
+std::string fanHostIn(const FanoutPlan &p, int j) {
+  return (p.leaves[j].kind == PipeStage::Gemm ? "W" : "G") + fanLeafIdx(j);
+}
+/// Emit `param <dim>: i16;` for the root dims and each gemm leaf's P<i>.
+void emitFanoutParamDecls(llvm::raw_ostream &os, const FanoutPlan &p) {
+  os << "param " << (p.attnRoot ? "Tq" : "M") << ": i16;\n"
+     << "param " << (p.attnRoot ? "Tk" : "K") << ": i16;\n"
+     << "param " << (p.attnRoot ? "D" : "N") << ": i16;\n";
+  for (int j = 0; j < (int)p.leaves.size(); ++j)
+    if (p.leaves[j].kind == PipeStage::Gemm)
+      os << "param P" << fanLeafIdx(j) << ": i16;\n";
+}
+/// The `.M = M, ...` tile-param list passed to every set_tile_code.
+std::string fanoutTileParams(const FanoutPlan &p) {
+  std::string s = p.attnRoot ? ".Tq = Tq, .Tk = Tk, .D = D"
+                             : ".M = M, .K = K, .N = N";
+  for (int j = 0; j < (int)p.leaves.size(); ++j)
+    if (p.leaves[j].kind == PipeStage::Gemm) {
+      std::string pi = fanLeafIdx(j);
+      s += ", .P" + pi + " = P" + pi;
+    }
+  return s;
+}
+
+/// Fan-out layout: a 1x(K+1) PE row with a single *multicast* color — the
+/// root sends once, each intermediate leaf both consumes (RAMP) and forwards
+/// (EAST), so every leaf taps the same stream.
+std::string buildFanoutLayoutCsl(const FanoutPlan &p) {
+  int k = p.leaves.size();
+  std::string rows = p.attnRoot ? "Tq" : "M";
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO composed fan-out pipeline layout — generated.\n"
+     << "// 1 root + " << k << " leaves on a 1x" << (k + 1)
+     << " PE row, 1 multicast color.\n";
+  emitFanoutParamDecls(os, p);
+  os << "\nconst c0: color = @get_color(0);\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = "
+     << (k + 1) << ", .height = 1 });\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(" << (k + 1) << ", 1);\n";
+  std::string tile = fanoutTileParams(p);
+  for (int pe = 0; pe <= k; ++pe) {
+    os << "  @set_tile_code(" << pe << ", 0, \"pe.csl\", .{\n"
+       << "    .memcpy_params = memcpy.get_params(" << pe << "),\n"
+       << "    .pe_id = " << pe << ", " << tile << ",\n"
+       << "    .xfer_extent = " << rows << " * " << p.cols0 << ",\n"
+       << "  });\n";
   }
-  auto kernelOf = [](RectOp r) -> KernelOp {
-    KernelOp found;
-    for (Operation &op : r.getBody().front())
-      if (auto k = dyn_cast<KernelOp>(op))
-        found = k;
-    return found;
-  };
-  SmallVector<KernelOp> ks;
-  for (RectOp r : rects) {
-    KernelOp k = kernelOf(r);
-    if (!k) {
-      program.emitOpError("each rectangle of a pipeline must contain a kernel");
+  // The root drives c0 east; each leaf receives it, and every leaf but the
+  // last also forwards it so the stream reaches all K leaves.
+  os << "  @set_color_config(0, 0, c0, "
+        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n";
+  for (int pe = 1; pe <= k; ++pe)
+    os << "  @set_color_config(" << pe << ", 0, c0, .{ .routes = .{ "
+       << ".rx = .{ WEST }, .tx = .{ RAMP"
+       << (pe < k ? ", EAST" : "") << " } } });\n";
+  if (p.attnRoot)
+    os << "  @export_name(\"Q\", [*]f32, true);\n"
+       << "  @export_name(\"K\", [*]f32, true);\n"
+       << "  @export_name(\"V\", [*]f32, true);\n";
+  else
+    os << "  @export_name(\"A\", [*]f32, true);\n"
+       << "  @export_name(\"B\", [*]f32, true);\n";
+  for (int j = 0; j < k; ++j)
+    os << "  @export_name(\"" << fanHostIn(p, j) << "\", [*]f32, true);\n";
+  for (int j = 0; j < k; ++j)
+    os << "  @export_name(\"Y" << fanLeafIdx(j) << "\", [*]f32, true);\n";
+  os << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+/// Fan-out pe.csl: the root on PE 0 broadcasts its result; each leaf on
+/// PE 1..K reads the same Cin and produces its own Y<i> (leaves are terminal —
+/// they unblock rather than forward a stage result).
+std::string buildFanoutPeCsl(const FanoutPlan &p) {
+  int k = p.leaves.size();
+  std::string rows = p.attnRoot ? "Tq" : "M";
+  std::string col0 = p.attnRoot ? "D" : "N";
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO composed fan-out pipeline — generated, do not edit.\n"
+     << "// PE 0: " << (p.attnRoot ? "attention" : "gemm")
+     << " root;  PE 1.." << k << ": independent leaf stages.\n"
+     << "// The root's result is broadcast on one color; the intermediates\n"
+     << "// never return to the host (DESIGN.md §3, §12.6).\n\n"
+     << "param memcpy_params;\n"
+     << "param pe_id: i16;\n";
+  emitFanoutParamDecls(os, p);
+  os << "param xfer_extent: i16;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math    = @import_module(\"<math>\");\n\n"
+     << "const send_oq = @get_output_queue(2);\n"
+     << "const recv_iq = @get_input_queue(2);\n"
+     << "const exit_task_id:  local_task_id = @get_local_task_id(9);\n"
+     << "const stage_task_id: local_task_id = @get_local_task_id(10);\n"
+     << "const eps: f32 = 1.0e-5;\n"
+     << "const c0: color = @get_color(0);\n\n";
+  if (p.attnRoot)
+    os << "var Q = @zeros([Tq*D]f32);\n"
+       << "var K = @zeros([Tk*D]f32);\n"
+       << "var V = @zeros([Tk*D]f32);\n"
+       << "var Srow = @zeros([Tk]f32);\n";
+  else
+    os << "var A = @zeros([M*K]f32);\n"
+       << "var B = @zeros([K*N]f32);\n";
+  for (int j = 0; j < k; ++j) {
+    std::string idx = fanLeafIdx(j);
+    if (p.leaves[j].kind == PipeStage::Gemm)
+      os << "var W" << idx << " = @zeros([" << col0 << "*P" << idx
+         << "]f32);\n";
+    else
+      os << "var G" << idx << " = @zeros([" << col0 << "]f32);\n";
+  }
+  for (int j = 0; j < k; ++j) {
+    std::string idx = fanLeafIdx(j);
+    std::string w =
+        p.leaves[j].kind == PipeStage::Gemm ? "P" + idx : col0;
+    os << "var Y" << idx << " = @zeros([" << rows << "*" << w << "]f32);\n";
+  }
+  os << "var Cin  = @zeros([" << rows << "*" << col0
+     << "]f32); // broadcast intermediate\n"
+     << "var Cout = @zeros([" << rows << "*" << col0
+     << "]f32); // root output\n\n";
+  if (p.attnRoot)
+    os << "var Q_ptr: [*]f32 = &Q;\n"
+       << "var K_ptr: [*]f32 = &K;\n"
+       << "var V_ptr: [*]f32 = &V;\n";
+  else
+    os << "var A_ptr: [*]f32 = &A;\n"
+       << "var B_ptr: [*]f32 = &B;\n";
+  for (int j = 0; j < k; ++j) {
+    std::string h = fanHostIn(p, j);
+    os << "var " << h << "_ptr: [*]f32 = &" << h << ";\n";
+  }
+  for (int j = 0; j < k; ++j)
+    os << "var Y" << fanLeafIdx(j) << "_ptr: [*]f32 = &Y" << fanLeafIdx(j)
+       << ";\n";
+  os << "\n";
+  if (p.attnRoot)
+    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout");
+  else
+    emitGemmComputeFn(os, "stage0", "A", "B", "Cout", "M", "K", "N");
+  os << "\n";
+  for (int j = 0; j < k; ++j) {
+    std::string idx = fanLeafIdx(j), fn = "stage" + idx;
+    if (p.leaves[j].kind == PipeStage::Gemm)
+      emitGemmComputeFn(os, fn, "Cin", "W" + idx, "Y" + idx, rows, col0,
+                        "P" + idx);
+    else
+      emitRmsNormComputeFn(os, fn, "Cin", "G" + idx, "Y" + idx, rows, col0);
+    os << "\n";
+  }
+  os << "fn send_stage() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cout, .extent = xfer_extent });\n"
+     << "  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+     << "                    .extent = xfer_extent, .output_queue = send_oq\n"
+     << "                  } else .{\n"
+     << "                    .fabric_color = c0, .extent = xfer_extent,\n"
+     << "                    .output_queue = send_oq\n"
+     << "                  });\n"
+     << "  @fmovs(out_dsd, c_dsd, "
+        ".{ .async = true, .activate = exit_task_id });\n"
+     << "}\n\n"
+     << "fn recv_stage() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cin, .extent = xfer_extent });\n"
+     << "  const in_dsd = @get_dsd(fabin_dsd, "
+        ".{ .extent = xfer_extent, .input_queue = recv_iq });\n"
+     << "  @fmovs(c_dsd, in_dsd, "
+        ".{ .async = true, .activate = stage_task_id });\n"
+     << "}\n\n"
+     << "task stage_task() void {\n";
+  for (int j = 0; j < k; ++j)
+    os << (j == 0 ? "  if" : "  } else if") << " (pe_id == " << fanLeafIdx(j)
+       << ") {\n    stage" << fanLeafIdx(j) << "();\n";
+  os << "  }\n"
+     << "  sys_mod.unblock_cmd_stream(); // leaves are terminal\n"
+     << "}\n\n"
+     << "task exit_task() void {\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "fn main() void {\n"
+     << "  if (pe_id == 0) {\n"
+     << "    stage0();\n"
+     << "    send_stage();\n"
+     << "  } else {\n"
+     << "    recv_stage();\n"
+     << "  }\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @bind_local_task(exit_task, exit_task_id);\n"
+     << "  @bind_local_task(stage_task, stage_task_id);\n"
+     << "  @initialize_queue(send_oq,\n"
+     << "                    if (@is_arch(\"wse3\")) .{ .color = c0 } "
+        "else .{});\n"
+     << "  @initialize_queue(recv_iq, .{ .color = c0 });\n";
+  if (p.attnRoot)
+    os << "  @export_symbol(Q_ptr, \"Q\");\n"
+       << "  @export_symbol(K_ptr, \"K\");\n"
+       << "  @export_symbol(V_ptr, \"V\");\n";
+  else
+    os << "  @export_symbol(A_ptr, \"A\");\n"
+       << "  @export_symbol(B_ptr, \"B\");\n";
+  for (int j = 0; j < k; ++j) {
+    std::string h = fanHostIn(p, j);
+    os << "  @export_symbol(" << h << "_ptr, \"" << h << "\");\n";
+  }
+  for (int j = 0; j < k; ++j)
+    os << "  @export_symbol(Y" << fanLeafIdx(j) << "_ptr, \"Y"
+       << fanLeafIdx(j) << "\");\n";
+  os << "  @export_symbol(main);\n"
+     << "}\n";
+  return out;
+}
+
+/// The fan-out manifest: the root inputs on PE 0, each leaf's weight/gamma
+/// and output on its PE.
+std::string buildFanoutManifest(const FanoutPlan &p) {
+  int k = p.leaves.size();
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"pipeline\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"cslc_params\": \"";
+  if (p.attnRoot)
+    os << "Tq:" << p.rows << ",Tk:" << p.k0 << ",D:" << p.cols0;
+  else
+    os << "M:" << p.rows << ",K:" << p.k0 << ",N:" << p.cols0;
+  for (int j = 0; j < k; ++j)
+    if (p.leaves[j].kind == PipeStage::Gemm)
+      os << ",P" << fanLeafIdx(j) << ":" << p.leaves[j].outCols;
+  os << "\",\n"
+     << "  \"fabric_dims\": [" << (k + 10) << ", 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n";
+  if (p.attnRoot)
+    os << "    { \"name\": \"Q\", \"shape\": [" << p.rows << ", " << p.cols0
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+       << "    { \"name\": \"K\", \"shape\": [" << p.k0 << ", " << p.cols0
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+       << "    { \"name\": \"V\", \"shape\": [" << p.k0 << ", " << p.cols0
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
+  else
+    os << "    { \"name\": \"A\", \"shape\": [" << p.rows << ", " << p.k0
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+       << "    { \"name\": \"B\", \"shape\": [" << p.k0 << ", " << p.cols0
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
+  for (int j = 0; j < k; ++j) {
+    std::string h = fanHostIn(p, j);
+    if (p.leaves[j].kind == PipeStage::Gemm)
+      os << ",\n    { \"name\": \"" << h << "\", \"shape\": [" << p.cols0
+         << ", " << p.leaves[j].outCols << "], \"dtype\": \"f32\", \"pe\": ["
+         << (j + 1) << ", 0] }";
+    else
+      os << ",\n    { \"name\": \"" << h << "\", \"shape\": [" << p.cols0
+         << "], \"dtype\": \"f32\", \"pe\": [" << (j + 1) << ", 0] }";
+  }
+  os << "\n  ],\n"
+     << "  \"outputs\": [\n";
+  for (int j = 0; j < k; ++j) {
+    int64_t oc =
+        p.leaves[j].kind == PipeStage::Gemm ? p.leaves[j].outCols : p.cols0;
+    os << "    { \"name\": \"Y" << fanLeafIdx(j) << "\", \"shape\": ["
+       << p.rows << ", " << oc << "], \"dtype\": \"f32\", \"pe\": ["
+       << (j + 1) << ", 0] }" << (j + 1 < k ? "," : "") << "\n";
+  }
+  os << "  ]\n}\n";
+  return out;
+}
+
+/// Emit a composed fan-out pipeline: the root's result is broadcast to K
+/// independent leaf stages (a one-level route DAG).
+FailureOr<EmitResult> emitFanoutPipeline(ArrayRef<RectOp> rects,
+                                         ArrayRef<KernelOp> ks,
+                                         ProgramOp program) {
+  int k = static_cast<int>(rects.size()) - 1;
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+
+  FanoutPlan plan;
+  KernelOp k0 = ks[0];
+  if (k0.getCallee() == "gemm") {
+    if (k0.getInputs().size() != 2) {
+      k0.emitOpError("fan-out @gemm root expects 2 inputs");
       return failure();
     }
-    ks.push_back(k);
+    DTensorType a = dt(k0.getInputs()[0]), b = dt(k0.getInputs()[1]);
+    if (!a || !b || a.getShape().size() != 2 || b.getShape().size() != 2 ||
+        !a.getElementType().isF32() || !b.getElementType().isF32() ||
+        a.getShape()[1] != b.getShape()[0]) {
+      k0.emitOpError("fan-out @gemm root operands must be f32 2-D dtensors "
+                     "forming a valid A@B");
+      return failure();
+    }
+    plan.attnRoot = false;
+    plan.rows = a.getShape()[0];
+    plan.k0 = a.getShape()[1];
+    plan.cols0 = b.getShape()[1];
+  } else if (k0.getCallee() == "attention") {
+    if (k0.getInputs().size() != 3) {
+      k0.emitOpError("fan-out @attention root expects 3 inputs");
+      return failure();
+    }
+    DTensorType q = dt(k0.getInputs()[0]), kk = dt(k0.getInputs()[1]),
+                v = dt(k0.getInputs()[2]);
+    for (DTensorType t : {q, kk, v})
+      if (!t || t.getShape().size() != 2 || !t.getElementType().isF32()) {
+        k0.emitOpError("fan-out @attention operands must be f32 2-D dtensors");
+        return failure();
+      }
+    if (kk.getShape()[1] != q.getShape()[1] ||
+        v.getShape()[0] != kk.getShape()[0] ||
+        v.getShape()[1] != q.getShape()[1]) {
+      k0.emitOpError("fan-out @attention shapes must be Q[Tq,D] K[Tk,D] "
+                     "V[Tk,D]");
+      return failure();
+    }
+    plan.attnRoot = true;
+    plan.rows = q.getShape()[0];
+    plan.k0 = kk.getShape()[0];
+    plan.cols0 = q.getShape()[1];
+  } else {
+    program.emitOpError("fan-out root must be @gemm or @attention");
+    return failure();
   }
+
+  plan.leaves.resize(k);
+  for (int j = 0; j < k; ++j) {
+    KernelOp ki = ks[j + 1];
+    if (ki.getInputs().size() != 2) {
+      ki.emitOpError("fan-out leaf expects 2 inputs (the broadcast "
+                     "intermediate and a host parameter)");
+      return failure();
+    }
+    DTensorType streamed = dt(ki.getInputs()[0]);
+    DTensorType host = dt(ki.getInputs()[1]);
+    if (!streamed || streamed.getShape().size() != 2 ||
+        streamed.getShape()[0] != plan.rows ||
+        streamed.getShape()[1] != plan.cols0) {
+      ki.emitOpError("fan-out leaf input 0 must be the root's result");
+      return failure();
+    }
+    if (ki.getCallee() == "rmsnorm") {
+      if (!host || host.getShape().size() != 1 ||
+          host.getShape()[0] != plan.cols0) {
+        ki.emitOpError("fan-out @rmsnorm gamma must be a 1-D dtensor of the "
+                       "root width");
+        return failure();
+      }
+      plan.leaves[j] = {PipeStage::Rmsnorm, plan.cols0};
+    } else if (ki.getCallee() == "gemm") {
+      if (!host || host.getShape().size() != 2 ||
+          host.getShape()[0] != plan.cols0 || !host.getElementType().isF32()) {
+        ki.emitOpError("fan-out @gemm weight must be an f32 2-D dtensor "
+                       "[rootCols, newCols]");
+        return failure();
+      }
+      plan.leaves[j] = {PipeStage::Gemm, host.getShape()[1]};
+    } else {
+      ki.emitOpError("fan-out leaves must be @gemm or @rmsnorm");
+      return failure();
+    }
+  }
+
+  EmitResult result;
+  result.layoutCsl = buildFanoutLayoutCsl(plan);
+  result.peCsl = buildFanoutPeCsl(plan);
+  result.manifestJson = buildFanoutManifest(plan);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.program\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(program)) + "\", \"detail\": \"fan-out 1->" +
+      std::to_string(k) + "\" }\n  ]\n}\n";
+  return result;
+}
+
+/// Emit a composed on-fabric N-stage *linear* pipeline. Stage 0 is @gemm or
+/// @attention; stages 1..N-1 are @gemm or @rmsnorm. The composer threads the
+/// tensor shape through the stages (a gemm re-projects the width, rmsnorm
+/// preserves it) and generates the composed CSL onto a 1xN PE row with N-1
+/// routed hop colors (DESIGN.md §12.6).
+FailureOr<EmitResult> emitLinearPipeline(ArrayRef<RectOp> rects,
+                                         ArrayRef<KernelOp> ks,
+                                         ProgramOp program) {
+  int n = static_cast<int>(rects.size());
   auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
 
   PipePlan plan;
@@ -1497,6 +1872,65 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
       jsonEscape(locStr(program)) + "\", \"detail\": \"pipeline " + desc +
       "\" }\n  ]\n}\n";
   return result;
+}
+
+/// Dispatch a multi-rectangle Fabric program to the right composer by
+/// inspecting its route topology: a linear chain (rect i consumes rect i-1)
+/// or a one-level fan-out (rects 1..K all consume rect 0). DESIGN.md §12.6.
+FailureOr<EmitResult> emitPipeline(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  int n = static_cast<int>(rects.size());
+  if (n < 2) {
+    program.emitOpError("pipeline emitter needs at least two rectangles");
+    return failure();
+  }
+  auto kernelOf = [](RectOp r) -> KernelOp {
+    KernelOp found;
+    for (Operation &op : r.getBody().front())
+      if (auto k = dyn_cast<KernelOp>(op))
+        found = k;
+    return found;
+  };
+  SmallVector<KernelOp> ks;
+  for (RectOp r : rects) {
+    KernelOp k = kernelOf(r);
+    if (!k) {
+      program.emitOpError("each rectangle of a pipeline must contain a kernel");
+      return failure();
+    }
+    ks.push_back(k);
+  }
+  // Classify the topology from the dataflow: which value feeds each stage.
+  // Cross-rectangle uses pass through fabric.route ops (inserted before the
+  // emitter runs) — resolve a kernel input back to the producing rectangle.
+  auto resolve = [](Value v) -> Value {
+    if (auto r = v.getDefiningOp<RouteOp>())
+      return r.getSource();
+    return v;
+  };
+  auto rectResult = [](RectOp r) -> Value {
+    return r.getOperation()->getNumResults() ? r.getOperation()->getResult(0)
+                                             : Value();
+  };
+  bool allFromPrev = true, allFromRoot = true;
+  Value root = rectResult(rects[0]);
+  for (int i = 1; i < n; ++i) {
+    Value in0 = ks[i].getInputs().empty() ? Value()
+                                          : resolve(ks[i].getInputs()[0]);
+    if (in0 != rectResult(rects[i - 1]))
+      allFromPrev = false;
+    if (in0 != root)
+      allFromRoot = false;
+  }
+  if (allFromPrev)
+    return emitLinearPipeline(rects, ks, program);
+  if (allFromRoot)
+    return emitFanoutPipeline(rects, ks, program);
+  program.emitOpError("composed pipeline must be a linear chain or a "
+                      "one-level fan-out (mixed topologies are not yet "
+                      "supported)");
+  return failure();
 }
 
 } // namespace

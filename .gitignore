@@ -52,3 +52,6 @@ examples/p5_nstage/csl/
 
 # heterogeneous pipeline generated CSL
 examples/p5_hetero/csl/
+
+# fan-out pipeline generated CSL
+examples/p5_fanout/csl/
