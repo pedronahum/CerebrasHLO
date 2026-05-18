@@ -350,52 +350,107 @@ std::string buildSpatialSourcemap(const GemmSpec &g) {
   return out;
 }
 
-// Defined further down with the composer body emitters; declared here for the
-// row-tiled gemm, which reuses the gemm compute body.
+// Composer body emitters, defined further down; declared here for the
+// row-tiled kernels, which reuse the same compute bodies.
 void emitGemmComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef A,
                        StringRef B, StringRef C, StringRef M, StringRef K,
                        StringRef N);
+void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef G, StringRef Y, StringRef rows,
+                          StringRef dim);
+void emitGeluComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                       StringRef Y, StringRef rows, StringRef cols);
+void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                      StringRef Y, StringRef O, StringRef rows,
+                      StringRef cols);
 
-/// A row-tiled @gemm on a 1xT PE strip — the first tiling primitive
-/// (DESIGN.md §12.6). C[M,N] = A[M,K] @ B[K,N] with the M rows split T ways:
-/// PE t computes rows [t*M/T, (t+1)*M/T). A is distributed row-wise, B is
-/// replicated, C is gathered — every PE runs an independent gemm, so there is
-/// no inter-PE routing (the manifest's `tiling` fields drive host h2d/d2h).
-FailureOr<EmitResult> emitRowTiledGemm(ProgramOp program, RectOp rect,
-                                       KernelOp kernel, int T) {
+/// A row-tiled kernel on a 1xT PE strip — the tiling primitive (DESIGN.md
+/// §12.6). The output's M rows are split T ways: PE t computes rows
+/// [t*M/T, (t+1)*M/T). An input with M rows is distributed row-wise; any
+/// other input (a gemm weight, an rmsnorm gamma) is replicated. The output is
+/// gathered. Every PE runs an independent kernel — no inter-PE routing; the
+/// manifest's `tiling` fields drive the host h2d/d2h. Kernels: @gemm,
+/// @rmsnorm, @gelu (unary), @add.
+FailureOr<EmitResult> emitRowTiledKernel(ProgramOp program, RectOp rect,
+                                         KernelOp kernel, int T) {
+  StringRef callee = kernel.getCallee();
+  bool isGemm = callee == "gemm", isRms = callee == "rmsnorm",
+       isGelu = callee == "gelu", isAdd = callee == "add";
+  if (!isGemm && !isRms && !isGelu && !isAdd) {
+    kernel.emitOpError("row-tiling supports @gemm/@rmsnorm/@add/@gelu");
+    return failure();
+  }
   auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
-  if (kernel.getInputs().size() != 2 || kernel.getOutputs().size() != 1) {
-    kernel.emitOpError("row-tiled @gemm expects 2 inputs and 1 result");
+  unsigned arity = isGelu ? 1 : 2;
+  if (kernel.getInputs().size() != arity || kernel.getOutputs().size() != 1) {
+    kernel.emitOpError("row-tiled kernel arity mismatch");
     return failure();
   }
-  DTensorType a = dtOf(kernel.getInputs()[0]),
-              b = dtOf(kernel.getInputs()[1]),
-              c = dtOf(kernel.getOutputs()[0]);
-  if (!a || !b || !c || a.getShape().size() != 2 || b.getShape().size() != 2 ||
-      !a.getElementType().isF32() || !b.getElementType().isF32()) {
-    kernel.emitOpError("row-tiled @gemm operands must be f32 2-D dtensors");
+  DTensorType outT = dtOf(kernel.getOutputs()[0]);
+  if (!outT || outT.getShape().size() != 2 || !outT.getElementType().isF32()) {
+    kernel.emitOpError("row-tiled kernel output must be an f32 2-D dtensor");
     return failure();
   }
-  int64_t M = a.getShape()[0], K = a.getShape()[1], N = b.getShape()[1];
-  if (a.getShape()[1] != b.getShape()[0]) {
-    kernel.emitOpError("row-tiled @gemm operands are not a valid A@B");
-    return failure();
-  }
+  int64_t M = outT.getShape()[0], N = outT.getShape()[1];
   if (M % T != 0) {
-    rect.emitOpError("row-tiled @gemm: M (")
+    rect.emitOpError("row-tiled kernel: M (")
         << M << ") must be divisible by the tile count " << T;
     return failure();
   }
   int64_t Mt = M / T;
 
+  // Each input: its host name, shape, whether it is row-tiled (M rows) or
+  // replicated, and the CSL extent of its per-PE buffer.
+  struct In {
+    std::string name;
+    int64_t r, c; // c == 0 for a 1-D tensor
+    bool rows;
+    std::string ext;
+  };
+  SmallVector<In> ins;
+  int64_t K = 0;
+  for (unsigned i = 0; i < arity; ++i) {
+    auto d = kernel.getInputs()[i].getDefiningOp<DistOp>();
+    DTensorType t = dtOf(kernel.getInputs()[i]);
+    if (!d || !t || !t.getElementType().isF32()) {
+      kernel.emitOpError("row-tiled kernel inputs must be f32 fabric.dist "
+                         "tensors");
+      return failure();
+    }
+    int64_t r = t.getShape()[0];
+    int64_t c = t.getShape().size() == 2 ? t.getShape()[1] : 0;
+    bool rows = r == M;
+    std::string ext;
+    if (isGemm && i == 0)
+      ext = "Mt*K", K = c; // gemm A[M,K]
+    else if (isGemm)
+      ext = "K*N"; // gemm B[K,N]
+    else if (rows)
+      ext = "Mt*N"; // an [M,N] row-tiled operand
+    else
+      ext = "N"; // the rmsnorm gamma [N]
+    ins.push_back({d.getName().str(), r, c, rows, ext});
+  }
+  std::string outName = "Y";
+  program.getBody().walk([&](CollectOp c) { outName = c.getName().str(); });
+
+  bool needK = isGemm;
+  std::string pdecl = std::string("param Mt: i16;\n") +
+                      (needK ? "param K: i16;\n" : "") + "param N: i16;\n";
+  std::string tparams =
+      std::string(".Mt = Mt, ") + (needK ? ".K = K, " : "") + ".N = N,";
+  std::string cslcp = "Mt:" + std::to_string(Mt) +
+                      (needK ? ",K:" + std::to_string(K) : "") +
+                      ",N:" + std::to_string(N);
+
   EmitResult result;
   // ---- layout.csl: a 1xT strip, every PE identical ----
   {
     llvm::raw_string_ostream os(result.layoutCsl);
-    os << "// CerebrasHLO row-tiled gemm layout — generated.\n"
-       << "// C[" << M << "," << N << "] = A @ B, M split across " << T
+    os << "// CerebrasHLO row-tiled " << callee << " layout — generated.\n"
+       << "// output [" << M << "," << N << "], M split across " << T
        << " PEs.\n"
-       << "param Mt: i16;\nparam K: i16;\nparam N: i16;\n\n"
+       << pdecl << "\n"
        << "const memcpy = @import_module(\"<memcpy/get_params>\", "
           ".{ .width = "
        << T << ", .height = 1 });\n\n"
@@ -403,84 +458,84 @@ FailureOr<EmitResult> emitRowTiledGemm(ProgramOp program, RectOp rect,
     for (int t = 0; t < T; ++t)
       os << "  @set_tile_code(" << t << ", 0, \"pe.csl\", .{\n"
          << "    .memcpy_params = memcpy.get_params(" << t << "),\n"
-         << "    .Mt = Mt, .K = K, .N = N,\n  });\n";
-    os << "  @export_name(\"A\", [*]f32, true);\n"
-       << "  @export_name(\"B\", [*]f32, true);\n"
-       << "  @export_name(\"C\", [*]f32, true);\n"
+         << "    " << tparams << "\n  });\n";
+    for (const In &in : ins)
+      os << "  @export_name(\"" << in.name << "\", [*]f32, true);\n";
+    os << "  @export_name(\"" << outName << "\", [*]f32, true);\n"
        << "  @export_name(\"main\", fn()void);\n}\n";
   }
-  // ---- pe.csl: each PE runs the gemm body on its Mt rows ----
+  // ---- pe.csl: each PE runs the kernel body on its Mt rows ----
   {
     llvm::raw_string_ostream os(result.peCsl);
-    os << "// CerebrasHLO row-tiled gemm — generated, do not edit.\n"
-       << "// This PE computes Mt rows of C = A @ B (DESIGN.md §12.6).\n\n"
+    os << "// CerebrasHLO row-tiled " << callee
+       << " — generated, do not edit.\n"
+       << "// This PE computes Mt rows of the output (DESIGN.md §12.6).\n\n"
        << "param memcpy_params;\n"
-       << "param Mt: i16;\nparam K: i16;\nparam N: i16;\n\n"
+       << pdecl << "\n"
        << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
-          "memcpy_params);\n\n"
-       << "var A = @zeros([Mt*K]f32);\n"
-       << "var B = @zeros([K*N]f32);\n"
-       << "var C = @zeros([Mt*N]f32);\n"
-       << "var A_ptr: [*]f32 = &A;\n"
-       << "var B_ptr: [*]f32 = &B;\n"
-       << "var C_ptr: [*]f32 = &C;\n\n";
-    emitGemmComputeFn(os, "gemm", "A", "B", "C", "Mt", "K", "N");
-    os << "\nfn main() void {\n  gemm();\n"
+          "memcpy_params);\n"
+       << "const math    = @import_module(\"<math>\");\n"
+       << "const eps: f32 = 1.0e-5;\n\n";
+    for (const In &in : ins)
+      os << "var " << in.name << " = @zeros([" << in.ext << "]f32);\n";
+    os << "var " << outName << " = @zeros([Mt*N]f32);\n";
+    for (const In &in : ins)
+      os << "var " << in.name << "_ptr: [*]f32 = &" << in.name << ";\n";
+    os << "var " << outName << "_ptr: [*]f32 = &" << outName << ";\n\n";
+    if (isGemm)
+      emitGemmComputeFn(os, "compute", ins[0].name, ins[1].name, outName,
+                        "Mt", "K", "N");
+    else if (isRms)
+      emitRmsNormComputeFn(os, "compute", ins[0].name, ins[1].name, outName,
+                           "Mt", "N");
+    else if (isGelu)
+      emitGeluComputeFn(os, "compute", ins[0].name, outName, "Mt", "N");
+    else
+      emitAddComputeFn(os, "compute", ins[0].name, ins[1].name, outName,
+                       "Mt", "N");
+    os << "\nfn main() void {\n  compute();\n"
        << "  sys_mod.unblock_cmd_stream();\n}\n\n"
-       << "comptime {\n"
-       << "  @export_symbol(A_ptr, \"A\");\n"
-       << "  @export_symbol(B_ptr, \"B\");\n"
-       << "  @export_symbol(C_ptr, \"C\");\n"
+       << "comptime {\n";
+    for (const In &in : ins)
+      os << "  @export_symbol(" << in.name << "_ptr, \"" << in.name
+         << "\");\n";
+    os << "  @export_symbol(" << outName << "_ptr, \"" << outName << "\");\n"
        << "  @export_symbol(main);\n}\n";
   }
   // ---- manifest.json: `tiling` tells the host how to distribute/gather ----
   {
     llvm::raw_string_ostream os(result.manifestJson);
-    os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"row_tiled_gemm\",\n"
-       << "  \"launch\": \"main\",\n"
-       << "  \"cslc_params\": \"Mt:" << Mt << ",K:" << K << ",N:" << N
-       << "\",\n"
+    os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"row_tiled_" << callee
+       << "\",\n  \"launch\": \"main\",\n"
+       << "  \"cslc_params\": \"" << cslcp << "\",\n"
        << "  \"fabric_dims\": [" << (T + 9) << ", 3],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
-       << "  \"tiles\": " << T << ",\n"
-       << "  \"inputs\": [\n"
-       << "    { \"name\": \"A\", \"shape\": [" << M << ", " << K
-       << "], \"dtype\": \"f32\", \"tiling\": \"rows\" },\n"
-       << "    { \"name\": \"B\", \"shape\": [" << K << ", " << N
-       << "], \"dtype\": \"f32\", \"tiling\": \"replicated\" }\n"
-       << "  ],\n  \"outputs\": [\n"
-       << "    { \"name\": \"C\", \"shape\": [" << M << ", " << N
-       << "], \"dtype\": \"f32\", \"tiling\": \"rows\" }\n"
+       << "  \"tiles\": " << T << ",\n  \"inputs\": [\n";
+    for (size_t i = 0; i < ins.size(); ++i) {
+      const In &in = ins[i];
+      os << "    { \"name\": \"" << in.name << "\", \"shape\": [" << in.r;
+      if (in.c)
+        os << ", " << in.c;
+      os << "], \"dtype\": \"f32\", \"tiling\": \""
+         << (in.rows ? "rows" : "replicated") << "\" }"
+         << (i + 1 < ins.size() ? "," : "") << "\n";
+    }
+    os << "  ],\n  \"outputs\": [\n"
+       << "    { \"name\": \"" << outName << "\", \"shape\": [" << M << ", "
+       << N << "], \"dtype\": \"f32\", \"tiling\": \"rows\" }\n"
        << "  ]\n}\n";
   }
   result.sourcemapJson =
       std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
                   "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
                   "\"fabric_loc\": \"") +
-      jsonEscape(locStr(kernel)) + "\", \"detail\": \"row-tiled gemm 1x" +
-      std::to_string(T) + "\" }\n  ]\n}\n";
+      jsonEscape(locStr(kernel)) + "\", \"detail\": \"row-tiled " +
+      callee.str() + " 1x" + std::to_string(T) + "\" }\n  ]\n}\n";
   return result;
 }
 
 FailureOr<EmitResult> emitGemm(ProgramOp program) {
-  // A non-square 1xT rectangle selects the row-tiled gemm (DESIGN §12.6).
-  {
-    SmallVector<RectOp> rects;
-    program.getBody().walk([&](RectOp r) { rects.push_back(r); });
-    if (rects.size() == 1) {
-      ArrayRef<int64_t> rs = rects[0].getShape();
-      if (rs.size() == 2 && rs[0] > 1 && rs[1] == 1) {
-        KernelOp k;
-        for (Operation &op : rects[0].getBody().front())
-          if (auto kk = dyn_cast<KernelOp>(op))
-            k = kk;
-        if (k)
-          return emitRowTiledGemm(program, rects[0], k,
-                                  static_cast<int>(rs[0]));
-      }
-    }
-  }
   FailureOr<GemmSpec> spec = matchGemm(program);
   if (failed(spec))
     return failure();
@@ -3465,6 +3520,17 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     program.emitOpError("no fabric.kernel in the program");
     return failure();
   }
+  // A non-square 1xT rectangle selects the row-tiled emitter (DESIGN §12.6):
+  // the kernel's M rows are split across a strip of PEs.
+  RectOp theRect;
+  program.walk([&](RectOp r) { theRect = r; });
+  if (theRect) {
+    ArrayRef<int64_t> rs = theRect.getShape();
+    if (rs.size() == 2 && rs[0] > 1 && rs[1] == 1)
+      return emitRowTiledKernel(program, theRect, kernel,
+                                static_cast<int>(rs[0]));
+  }
+
   StringRef callee = kernel.getCallee();
   if (callee == "gemm")
     return emitGemm(program);

@@ -85,3 +85,5 @@ examples/p2_transformer/csl/
 examples/p2_transformer/*.fabric.mlir
 
 examples/p3_tiled_gemm/csl/
+
+examples/p3_tiled_rmsnorm/csl/
