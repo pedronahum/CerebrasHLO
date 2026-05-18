@@ -546,17 +546,21 @@ dispatches:
 - **Residual** — `emitResidualPipeline` composes a diamond DAG: `y = x + f(x)`
   — fan-out and fan-in in one program. The root produces `x`; `x` is multicast
   to the sublayer `f` and to the `@add`; the add barriers `x` and `f(x)` and
-  sums them — a true transformer residual. Example: `p5_residual`
-  (`y = x + rmsnorm(x)`).
+  sums them — a true transformer residual. The sublayer `f` is itself an
+  **S-stage chain** (`rmsnorm`/`gemm`, shape-preserving): a multi-level route
+  DAG, with `x` forwarded past the sublayer PEs to the add. Examples:
+  `p5_residual` (`y = x + rmsnorm(x)`), `p5_residual2`
+  (`y = x + gemm(rmsnorm(x))`).
 
 Adding a composable kernel is a body emitter + a branch.
 
 **Remaining.** The generator handles linear chains, fan-out, fan-in, and the
-residual diamond on a 1-D PE row. The endgame is the **fully-general
-arbitrary-topology** generator: multi-level DAGs (a residual whose sublayer is
-itself a multi-stage pipeline; stacked blocks), a 2-D PE layout, and taking the
-placement/colors from the P4 passes rather than the emitter's own 1×N
-assignment.
+residual diamond (with a multi-stage sublayer) on a 1-D PE row. The endgame is
+the **fully-general arbitrary-topology** generator: stacked blocks (a residual
+whose output feeds another), a 2-D PE layout, and taking the placement/colors
+from the P4 passes rather than the emitter's own 1×N assignment. The four
+topology composers (linear, fan-out, fan-in, residual) would ultimately be
+subsumed by a single generic graph composer that walks the route DAG directly.
 
 This is the single largest piece of remaining compiler work and is a
 prerequisite for P5 (whole transformer blocks). It is tracked here as a

@@ -2012,57 +2012,83 @@ FailureOr<EmitResult> emitFaninPipeline(ArrayRef<RectOp> rects,
   return result;
 }
 
-/// A residual composition: y = x + f(x). The root produces x; a sublayer f
-/// consumes x; an @add joins x and f(x). This is a diamond route DAG — it
-/// combines fan-out (x reaches both f and the add) with fan-in (the add joins
-/// two streams) in one program: a true transformer residual. DESIGN.md §12.6.
+/// A residual composition: y = x + f(x). The root produces x; a sublayer f —
+/// itself an S-stage chain — consumes x; an @add joins x and f(x). This is a
+/// diamond route DAG combining fan-out (x reaches both f and the add) with
+/// fan-in (the add joins two streams): a true transformer residual, with f a
+/// multi-level pipeline. DESIGN.md §12.6.
 struct ResidualPlan {
   bool attnRoot;
-  int64_t rows, cols, k0; // x is [rows x cols]; k0 = gemm K / attention Tk
-  PipeStage sublayer;     // f: Gemm or Rmsnorm — must preserve [rows x cols]
+  int64_t rows, cols, k0;        // x is [rows x cols]; k0 = gemm K / attn Tk
+  SmallVector<PipeStage> sublayer; // f: S shape-preserving stages (gemm/rmsnorm)
 };
 
-/// Residual layout: a 1x3 PE row — root on PE 0, sublayer f on PE 1, the @add
-/// on PE 2. Color cx carries x; it is multicast (PE 1 both consumes it and
-/// forwards it east to PE 2). Color cf carries f(x) from PE 1 to PE 2.
+/// The host-input symbol of sublayer stage i (1-based): gemm weight W<i> /
+/// rmsnorm gamma G<i>.
+std::string resSubHost(const ResidualPlan &p, int i) {
+  return (p.sublayer[i - 1].kind == PipeStage::Gemm ? "W" : "G") +
+         std::to_string(i);
+}
+
+/// Residual layout: a 1x(S+2) PE row — root (PE 0), the S sublayer stages
+/// (PE 1..S), the @add (PE S+1). Color c0 carries x and is multicast — PE 1
+/// consumes it, PE 1..S forward it east, PE S+1 consumes it. Colors c1..c(S-1)
+/// are the sublayer hops; cS carries f(x) from PE S to the add.
 std::string buildResidualLayoutCsl(const ResidualPlan &p) {
+  int s = p.sublayer.size();
+  int addPe = s + 1;
   std::string rows = p.attnRoot ? "Tq" : "M";
-  bool subGemm = p.sublayer.kind == PipeStage::Gemm;
   std::string out;
   llvm::raw_string_ostream os(out);
   os << "// CerebrasHLO composed residual pipeline layout — generated.\n"
-     << "// y = x + f(x): root (PE 0), sublayer f (PE 1), add (PE 2).\n"
+     << "// y = x + f(x): root (PE 0), " << s << "-stage sublayer f (PE 1.."
+     << s << "), add (PE " << addPe << ").\n"
      << "param " << (p.attnRoot ? "Tq" : "M") << ": i16;\n"
      << "param " << (p.attnRoot ? "Tk" : "K") << ": i16;\n"
-     << "param " << (p.attnRoot ? "D" : "N") << ": i16;\n\n"
-     << "const cx: color = @get_color(0);\n"
-     << "const cf: color = @get_color(1);\n\n"
-     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
-        ".{ .width = 3, .height = 1 });\n\n"
+     << "param " << (p.attnRoot ? "D" : "N") << ": i16;\n\n";
+  for (int c = 0; c <= s; ++c)
+    os << "const c" << c << ": color = @get_color(" << c << ");\n";
+  os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = "
+     << (s + 2) << ", .height = 1 });\n\n"
      << "layout {\n"
-     << "  @set_rectangle(3, 1);\n";
+     << "  @set_rectangle(" << (s + 2) << ", 1);\n";
   std::string tile = p.attnRoot ? ".Tq = Tq, .Tk = Tk, .D = D"
                                 : ".M = M, .K = K, .N = N";
-  for (int pe = 0; pe < 3; ++pe)
+  for (int pe = 0; pe <= addPe; ++pe) {
+    // send color: root drives c0; sublayer PE i drives ci; the add sends none.
+    int sendC = pe == 0 ? 0 : (pe <= s ? pe : 0);
+    // primary recv color: PE 1 and the add take c0 (x); PE i>1 takes c(i-1).
+    int recvC = pe <= 1 ? 0 : (pe <= s ? pe - 1 : 0);
     os << "  @set_tile_code(" << pe << ", 0, \"pe.csl\", .{\n"
        << "    .memcpy_params = memcpy.get_params(" << pe << "),\n"
        << "    .pe_id = " << pe << ", " << tile << ",\n"
-       << "    .send_color = " << (pe == 1 ? "cf" : "cx")
-       << ", .recv_color_x = cx, .recv_color_f = cf,\n"
+       << "    .send_color = c" << sendC << ", .recv_color = c" << recvC
+       << ", .recv_color_f = c" << s << ",\n"
        << "    .xfer_extent = " << rows << " * " << p.cols << ",\n"
        << "  });\n";
-  // cx: root -> {sublayer, add}, multicast through PE 1.
-  os << "  @set_color_config(0, 0, cx, "
-        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
-     << "  @set_color_config(1, 0, cx, "
-        ".{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP, EAST } } });\n"
-     << "  @set_color_config(2, 0, cx, "
-        ".{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n"
-     // cf: sublayer -> add.
-     << "  @set_color_config(1, 0, cf, "
-        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
-     << "  @set_color_config(2, 0, cf, "
+  }
+  // c0 (x): driven east by the root, consumed by PE 1, forwarded by PE 1..S,
+  // consumed by the add — a multicast down the row.
+  os << "  @set_color_config(0, 0, c0, "
+        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n";
+  for (int pe = 1; pe <= s; ++pe)
+    os << "  @set_color_config(" << pe << ", 0, c0, .{ .routes = .{ "
+       << ".rx = .{ WEST }, .tx = .{ "
+       << (pe == 1 ? "RAMP, EAST" : "EAST") << " } } });\n";
+  os << "  @set_color_config(" << addPe << ", 0, c0, "
         ".{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
+  // c1..c(S-1): the sublayer chain hops.
+  for (int c = 1; c < s; ++c)
+    os << "  @set_color_config(" << c << ", 0, c" << c
+       << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
+       << "  @set_color_config(" << (c + 1) << ", 0, c" << c
+       << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
+  // cS: f(x) from the last sublayer stage to the add.
+  os << "  @set_color_config(" << s << ", 0, c" << s
+     << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
+     << "  @set_color_config(" << addPe << ", 0, c" << s
+     << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
   if (p.attnRoot)
     os << "  @export_name(\"Q\", [*]f32, true);\n"
        << "  @export_name(\"K\", [*]f32, true);\n"
@@ -2070,28 +2096,27 @@ std::string buildResidualLayoutCsl(const ResidualPlan &p) {
   else
     os << "  @export_name(\"A\", [*]f32, true);\n"
        << "  @export_name(\"B\", [*]f32, true);\n";
-  os << "  @export_name(\"" << (subGemm ? "W" : "G")
-     << "\", [*]f32, true);\n"
-     << "  @export_name(\"Y\", [*]f32, true);\n"
+  for (int i = 1; i <= s; ++i)
+    os << "  @export_name(\"" << resSubHost(p, i) << "\", [*]f32, true);\n";
+  os << "  @export_name(\"Y\", [*]f32, true);\n"
      << "  @export_name(\"main\", fn()void);\n"
      << "}\n";
   return out;
 }
 
-/// Residual pe.csl: PE 0 produces x and broadcasts it; PE 1 receives x,
-/// computes f(x) and sends it on; PE 2 receives both x and f(x) (a 2-way
-/// barrier) and adds them.
+/// Residual pe.csl: PE 0 produces x and broadcasts it; PE 1..S form the
+/// sublayer chain (each receives, computes its stage, sends on); PE S+1
+/// receives both x and f(x) (a 2-way barrier) and adds them.
 std::string buildResidualPeCsl(const ResidualPlan &p) {
+  int s = p.sublayer.size();
   std::string rows = p.attnRoot ? "Tq" : "M";
   std::string cols = p.attnRoot ? "D" : "N";
-  bool subGemm = p.sublayer.kind == PipeStage::Gemm;
-  std::string host = subGemm ? "W" : "G";
   std::string out;
   llvm::raw_string_ostream os(out);
   os << "// CerebrasHLO composed residual pipeline — generated, do not edit.\n"
      << "// y = x + f(x).  PE 0: " << (p.attnRoot ? "attention" : "gemm")
-     << " root;  PE 1: " << (subGemm ? "gemm" : "rmsnorm")
-     << " sublayer f;  PE 2: @add join.\n"
+     << " root;  PE 1.." << s << ": sublayer f;  PE " << (s + 1)
+     << ": @add join.\n"
      << "// A diamond route DAG — x is multicast to f and to the add; the\n"
      << "// intermediates never return to the host (DESIGN.md §3, §12.6).\n\n"
      << "param memcpy_params;\n"
@@ -2100,18 +2125,19 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
      << "param " << (p.attnRoot ? "Tk" : "K") << ": i16;\n"
      << "param " << (p.attnRoot ? "D" : "N") << ": i16;\n"
      << "param send_color: color;\n"
-     << "param recv_color_x: color;\n"
+     << "param recv_color: color;\n"
      << "param recv_color_f: color;\n"
      << "param xfer_extent: i16;\n\n"
      << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
      << "const math    = @import_module(\"<math>\");\n\n"
      << "const send_oq   = @get_output_queue(2);\n"
-     << "const recv_iq_x = @get_input_queue(2);\n"
+     << "const recv_iq   = @get_input_queue(2);\n"
      << "const recv_iq_f = @get_input_queue(3);\n"
      << "const exit_task_id: local_task_id = @get_local_task_id(9);\n"
      << "const rx_task_id:   local_task_id = @get_local_task_id(10);\n"
      << "const rf_task_id:   local_task_id = @get_local_task_id(11);\n"
-     << "const eps: f32 = 1.0e-5;\n\n";
+     << "const eps: f32 = 1.0e-5;\n"
+     << "const ADD_PE: i16 = " << (s + 1) << ";\n\n";
   if (p.attnRoot)
     os << "var Q = @zeros([Tq*D]f32);\n"
        << "var K = @zeros([Tk*D]f32);\n"
@@ -2120,15 +2146,19 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
   else
     os << "var A = @zeros([M*K]f32);\n"
        << "var B = @zeros([K*N]f32);\n";
-  if (subGemm)
-    os << "var W = @zeros([" << cols << "*" << cols << "]f32);\n";
-  else
-    os << "var G = @zeros([" << cols << "]f32);\n";
-  os << "var Cx = @zeros([" << rows << "*" << cols
-     << "]f32); // x (root output / received)\n"
-     << "var Cf = @zeros([" << rows << "*" << cols
-     << "]f32); // f(x)\n"
-     << "var Y  = @zeros([" << rows << "*" << cols << "]f32);\n"
+  for (int i = 1; i <= s; ++i) {
+    if (p.sublayer[i - 1].kind == PipeStage::Gemm)
+      os << "var W" << i << " = @zeros([" << cols << "*" << cols << "]f32);\n";
+    else
+      os << "var G" << i << " = @zeros([" << cols << "]f32);\n";
+  }
+  os << "var Cin  = @zeros([" << rows << "*" << cols
+     << "]f32); // received intermediate (x at the add)\n"
+     << "var Cout = @zeros([" << rows << "*" << cols
+     << "]f32); // this stage's output\n"
+     << "var Cf   = @zeros([" << rows << "*" << cols
+     << "]f32); // f(x), at the add\n"
+     << "var Y    = @zeros([" << rows << "*" << cols << "]f32);\n"
      << "var arrived: i16 = 0;      // join barrier\n\n";
   if (p.attnRoot)
     os << "var Q_ptr: [*]f32 = &Q;\n"
@@ -2137,23 +2167,32 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
   else
     os << "var A_ptr: [*]f32 = &A;\n"
        << "var B_ptr: [*]f32 = &B;\n";
-  os << "var " << host << "_ptr: [*]f32 = &" << host << ";\n"
-     << "var Y_ptr: [*]f32 = &Y;\n\n";
+  for (int i = 1; i <= s; ++i) {
+    std::string h = resSubHost(p, i);
+    os << "var " << h << "_ptr: [*]f32 = &" << h << ";\n";
+  }
+  os << "var Y_ptr: [*]f32 = &Y;\n\n";
   if (p.attnRoot)
-    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cx");
+    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cout");
   else
-    emitGemmComputeFn(os, "stage0", "A", "B", "Cx", "M", "K", "N");
+    emitGemmComputeFn(os, "stage0", "A", "B", "Cout", "M", "K", "N");
   os << "\n";
-  if (subGemm)
-    emitGemmComputeFn(os, "sublayer", "Cx", "W", "Cf", rows, cols, cols);
-  else
-    emitRmsNormComputeFn(os, "sublayer", "Cx", "G", "Cf", rows, cols);
-  os << "\n";
-  emitAddComputeFn(os, "join", "Cx", "Cf", "Y", rows, cols);
+  // The sublayer stages: each reads Cin, writes Cout (shape-preserving).
+  for (int i = 1; i <= s; ++i) {
+    std::string fn = "stage" + std::to_string(i);
+    if (p.sublayer[i - 1].kind == PipeStage::Gemm)
+      emitGemmComputeFn(os, fn, "Cin", "W" + std::to_string(i), "Cout", rows,
+                        cols, cols);
+    else
+      emitRmsNormComputeFn(os, fn, "Cin", "G" + std::to_string(i), "Cout",
+                           rows, cols);
+    os << "\n";
+  }
+  emitAddComputeFn(os, "join", "Cin", "Cf", "Y", rows, cols);
   os << "\n"
-     << "fn send_x() void { // broadcast x\n"
+     << "fn send_stage() void {\n"
      << "  const c_dsd = @get_dsd(mem1d_dsd, "
-        ".{ .base_address = &Cx, .extent = xfer_extent });\n"
+        ".{ .base_address = &Cout, .extent = xfer_extent });\n"
      << "  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
      << "                    .extent = xfer_extent, .output_queue = send_oq\n"
      << "                  } else .{\n"
@@ -2164,24 +2203,11 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
      << "  @fmovs(out_dsd, c_dsd, "
         ".{ .async = true, .activate = exit_task_id });\n"
      << "}\n\n"
-     << "fn send_f() void { // forward f(x) to the add\n"
+     << "fn recv_main() void {\n"
      << "  const c_dsd = @get_dsd(mem1d_dsd, "
-        ".{ .base_address = &Cf, .extent = xfer_extent });\n"
-     << "  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
-     << "                    .extent = xfer_extent, .output_queue = send_oq\n"
-     << "                  } else .{\n"
-     << "                    .fabric_color = send_color, "
-        ".extent = xfer_extent,\n"
-     << "                    .output_queue = send_oq\n"
-     << "                  });\n"
-     << "  @fmovs(out_dsd, c_dsd, "
-        ".{ .async = true, .activate = exit_task_id });\n"
-     << "}\n\n"
-     << "fn recv_x() void {\n"
-     << "  const c_dsd = @get_dsd(mem1d_dsd, "
-        ".{ .base_address = &Cx, .extent = xfer_extent });\n"
+        ".{ .base_address = &Cin, .extent = xfer_extent });\n"
      << "  const in_dsd = @get_dsd(fabin_dsd, "
-        ".{ .extent = xfer_extent, .input_queue = recv_iq_x });\n"
+        ".{ .extent = xfer_extent, .input_queue = recv_iq });\n"
      << "  @fmovs(c_dsd, in_dsd, "
         ".{ .async = true, .activate = rx_task_id });\n"
      << "}\n\n"
@@ -2198,12 +2224,16 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
      << "  sys_mod.unblock_cmd_stream();\n"
      << "}\n\n"
      << "task rx_task() void {\n"
-     << "  if (pe_id == 1) {\n"
-     << "    sublayer();        // f(x) -> Cf\n"
-     << "    send_f();          // forward f(x) to the add\n"
-     << "  } else {\n"
+     << "  if (pe_id == ADD_PE) {\n"
      << "    arrived += 1;      // x arrived at the add\n"
      << "    if (arrived == 2) { finish_join(); }\n"
+     << "  } else {\n";
+  // A sublayer PE: run this PE's stage, then forward its result.
+  for (int i = 1; i <= s; ++i)
+    os << (i == 1 ? "    if" : "    } else if") << " (pe_id == " << i
+       << ") {\n      stage" << i << "();\n";
+  os << "    }\n"
+     << "    send_stage();\n"
      << "  }\n"
      << "}\n\n"
      << "task rf_task() void {\n"
@@ -2215,13 +2245,13 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
      << "}\n\n"
      << "fn main() void {\n"
      << "  if (pe_id == 0) {\n"
-     << "    stage0();          // x -> Cx\n"
-     << "    send_x();          // broadcast x\n"
-     << "  } else if (pe_id == 1) {\n"
-     << "    recv_x();\n"
+     << "    stage0();          // x -> Cout\n"
+     << "    send_stage();      // broadcast x\n"
+     << "  } else if (pe_id == ADD_PE) {\n"
+     << "    recv_main();       // x\n"
+     << "    recv_f();          // f(x)\n"
      << "  } else {\n"
-     << "    recv_x();\n"
-     << "    recv_f();\n"
+     << "    recv_main();       // a sublayer stage's input\n"
      << "  }\n"
      << "}\n\n"
      << "comptime {\n"
@@ -2231,7 +2261,7 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
      << "  @initialize_queue(send_oq,\n"
      << "                    if (@is_arch(\"wse3\")) .{ .color = send_color } "
         "else .{});\n"
-     << "  @initialize_queue(recv_iq_x, .{ .color = recv_color_x });\n"
+     << "  @initialize_queue(recv_iq, .{ .color = recv_color });\n"
      << "  @initialize_queue(recv_iq_f, .{ .color = recv_color_f });\n";
   if (p.attnRoot)
     os << "  @export_symbol(Q_ptr, \"Q\");\n"
@@ -2240,17 +2270,20 @@ std::string buildResidualPeCsl(const ResidualPlan &p) {
   else
     os << "  @export_symbol(A_ptr, \"A\");\n"
        << "  @export_symbol(B_ptr, \"B\");\n";
-  os << "  @export_symbol(" << host << "_ptr, \"" << host << "\");\n"
-     << "  @export_symbol(Y_ptr, \"Y\");\n"
+  for (int i = 1; i <= s; ++i) {
+    std::string h = resSubHost(p, i);
+    os << "  @export_symbol(" << h << "_ptr, \"" << h << "\");\n";
+  }
+  os << "  @export_symbol(Y_ptr, \"Y\");\n"
      << "  @export_symbol(main);\n"
      << "}\n";
   return out;
 }
 
-/// The residual manifest: root inputs on PE 0, the sublayer's host parameter
-/// on PE 1, the joined Y from PE 2.
+/// The residual manifest: root inputs on PE 0, each sublayer stage's host
+/// parameter on its PE, the joined Y from PE S+1.
 std::string buildResidualManifest(const ResidualPlan &p) {
-  bool subGemm = p.sublayer.kind == PipeStage::Gemm;
+  int s = p.sublayer.size();
   std::string out;
   llvm::raw_string_ostream os(out);
   os << "{\n"
@@ -2263,7 +2296,7 @@ std::string buildResidualManifest(const ResidualPlan &p) {
   else
     os << "M:" << p.rows << ",K:" << p.k0 << ",N:" << p.cols;
   os << "\",\n"
-     << "  \"fabric_dims\": [12, 3],\n"
+     << "  \"fabric_dims\": [" << (s + 11) << ", 3],\n"
      << "  \"fabric_offsets\": [4, 1],\n"
      << "  \"device_dtype\": \"f32\",\n"
      << "  \"inputs\": [\n";
@@ -2273,22 +2306,26 @@ std::string buildResidualManifest(const ResidualPlan &p) {
        << "    { \"name\": \"K\", \"shape\": [" << p.k0 << ", " << p.cols
        << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
        << "    { \"name\": \"V\", \"shape\": [" << p.k0 << ", " << p.cols
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n";
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
   else
     os << "    { \"name\": \"A\", \"shape\": [" << p.rows << ", " << p.k0
        << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
        << "    { \"name\": \"B\", \"shape\": [" << p.k0 << ", " << p.cols
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n";
-  if (subGemm)
-    os << "    { \"name\": \"W\", \"shape\": [" << p.cols << ", " << p.cols
-       << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n";
-  else
-    os << "    { \"name\": \"G\", \"shape\": [" << p.cols
-       << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n";
-  os << "  ],\n"
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
+  for (int i = 1; i <= s; ++i) {
+    std::string h = resSubHost(p, i);
+    if (p.sublayer[i - 1].kind == PipeStage::Gemm)
+      os << ",\n    { \"name\": \"" << h << "\", \"shape\": [" << p.cols
+         << ", " << p.cols << "], \"dtype\": \"f32\", \"pe\": [" << i
+         << ", 0] }";
+    else
+      os << ",\n    { \"name\": \"" << h << "\", \"shape\": [" << p.cols
+         << "], \"dtype\": \"f32\", \"pe\": [" << i << ", 0] }";
+  }
+  os << "\n  ],\n"
      << "  \"outputs\": [\n"
      << "    { \"name\": \"Y\", \"shape\": [" << p.rows << ", " << p.cols
-     << "], \"dtype\": \"f32\", \"pe\": [2, 0] }\n"
+     << "], \"dtype\": \"f32\", \"pe\": [" << (s + 1) << ", 0] }\n"
      << "  ]\n}\n";
   return out;
 }
@@ -2348,34 +2385,38 @@ FailureOr<EmitResult> emitResidualPipeline(ArrayRef<RectOp> rects,
     return failure();
   }
 
-  // The sublayer f must preserve [rows x cols] so x + f(x) is well-defined.
-  KernelOp sub = ks[1];
-  if (sub.getInputs().size() != 2) {
-    sub.emitOpError("residual sublayer expects 2 inputs (x and a host "
-                    "parameter)");
-    return failure();
-  }
-  DTensorType host = dt(sub.getInputs()[1]);
-  if (sub.getCallee() == "rmsnorm") {
-    if (!host || host.getShape().size() != 1 ||
-        host.getShape()[0] != plan.cols) {
-      sub.emitOpError("residual @rmsnorm gamma must be a 1-D dtensor of the "
-                      "tensor width");
+  // The sublayer f is a chain of S = n-2 stages, each shape-preserving so
+  // x + f(x) is well-defined. Each stage's input 1 is a host parameter.
+  int s = static_cast<int>(ks.size()) - 2;
+  for (int i = 1; i <= s; ++i) {
+    KernelOp sub = ks[i];
+    if (sub.getInputs().size() != 2) {
+      sub.emitOpError("residual sublayer stage expects 2 inputs (the "
+                      "intermediate and a host parameter)");
       return failure();
     }
-    plan.sublayer = {PipeStage::Rmsnorm, plan.cols};
-  } else if (sub.getCallee() == "gemm") {
-    if (!host || host.getShape().size() != 2 ||
-        host.getShape()[0] != plan.cols || host.getShape()[1] != plan.cols ||
-        !host.getElementType().isF32()) {
-      sub.emitOpError("residual @gemm sublayer weight must be a square f32 "
-                      "dtensor [cols, cols] (it must preserve the shape)");
+    DTensorType host = dt(sub.getInputs()[1]);
+    if (sub.getCallee() == "rmsnorm") {
+      if (!host || host.getShape().size() != 1 ||
+          host.getShape()[0] != plan.cols) {
+        sub.emitOpError("residual @rmsnorm gamma must be a 1-D dtensor of "
+                        "the tensor width");
+        return failure();
+      }
+      plan.sublayer.push_back({PipeStage::Rmsnorm, plan.cols});
+    } else if (sub.getCallee() == "gemm") {
+      if (!host || host.getShape().size() != 2 ||
+          host.getShape()[0] != plan.cols ||
+          host.getShape()[1] != plan.cols || !host.getElementType().isF32()) {
+        sub.emitOpError("residual @gemm sublayer weight must be a square f32 "
+                        "dtensor [cols, cols] (it must preserve the shape)");
+        return failure();
+      }
+      plan.sublayer.push_back({PipeStage::Gemm, plan.cols});
+    } else {
+      sub.emitOpError("residual sublayer stages must be @gemm or @rmsnorm");
       return failure();
     }
-    plan.sublayer = {PipeStage::Gemm, plan.cols};
-  } else {
-    sub.emitOpError("residual sublayer must be @gemm or @rmsnorm");
-    return failure();
   }
 
   EmitResult result;
@@ -2569,16 +2610,26 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
   // root-feeding `add` would otherwise read as a fan-out leaf). It is a
   // residual (y = x + f(x)) when one joined rectangle is the sublayer of the
   // other (rect 1 consumes rect 0), and a fan-in when the two are independent.
-  if (n == 3 && ks[2].getCallee() == "add" && ks[2].getInputs().size() == 2) {
-    Value j0 = resolve(ks[2].getInputs()[0]);
-    Value j1 = resolve(ks[2].getInputs()[1]);
-    Value p0 = rectResult(rects[0]), p1 = rectResult(rects[1]);
-    if ((j0 == p0 && j1 == p1) || (j0 == p1 && j1 == p0)) {
-      Value subIn = ks[1].getInputs().empty() ? Value()
-                                              : resolve(ks[1].getInputs()[0]);
-      if (subIn == p0)
+  if (n >= 3 && ks[n - 1].getCallee() == "add" &&
+      ks[n - 1].getInputs().size() == 2) {
+    Value j0 = resolve(ks[n - 1].getInputs()[0]);
+    Value j1 = resolve(ks[n - 1].getInputs()[1]);
+    Value p0 = rectResult(rects[0]), pl = rectResult(rects[n - 2]);
+    if ((j0 == p0 && j1 == pl) || (j0 == pl && j1 == p0)) {
+      // A residual when rects 1..n-2 form a sublayer chain rooted at rect 0;
+      // a fan-in when the two joined rectangles are independent producers.
+      bool chain = true;
+      for (int i = 1; i <= n - 2; ++i) {
+        Value in0 = ks[i].getInputs().empty()
+                        ? Value()
+                        : resolve(ks[i].getInputs()[0]);
+        if (in0 != rectResult(rects[i - 1]))
+          chain = false;
+      }
+      if (chain)
         return emitResidualPipeline(rects, ks, program);
-      return emitFaninPipeline(rects, ks, program);
+      if (n == 3)
+        return emitFaninPipeline(rects, ks, program);
     }
   }
   if (allFromPrev)
