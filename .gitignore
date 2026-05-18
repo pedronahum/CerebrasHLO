@@ -64,3 +64,6 @@ examples/p5_residual/csl/
 
 # multi-stage residual generated CSL
 examples/p5_residual2/csl/
+
+# generic graph pipeline generated CSL
+examples/p5_graph/csl/

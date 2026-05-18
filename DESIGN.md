@@ -12,11 +12,11 @@ explains, it cannot be a clone of it.
 > **v0.6 note.** P0–P4 are implemented: the Fabric dialect, `cerebras-hlo-opt`/
 > `-translate`, the CSL emitter (kernel library: GEMM, attention, flash
 > attention, RMSNorm), the routing/scheduling/color-allocation passes, the
-> cslc driver + runtime. Multi-kernel composition (B) is under way — the
-> emitter *generates* composed pipelines, dispatching on route topology:
-> N-stage heterogeneous linear chains, fan-out, fan-in, and the residual
-> diamond (`y = x + f(x)`). **§12.6 records progress and the remaining
-> follow-up: a fully-general arbitrary-topology composed-CSL generator.**
+> cslc driver + runtime. Multi-kernel composition (B) is done — the emitter
+> *generates* composed on-fabric CSL: a generic graph composer for an
+> arbitrary `fabric.route` DAG, plus topology-specialised fast paths (linear
+> chains, fan-out, fan-in, residual). **§12.6 describes the composer and its
+> remaining refinements (colour reuse, 2-D layout, P4-driven placement).**
 > Earlier decisions: D12 (Xern MLIR as textual interchange), D13 (color as an
 > allocator-set attribute). Review-response history is in §16.
 
@@ -517,17 +517,27 @@ small lift on top of inference.
 | **P5** | Scale-up + **training workstream** | Whole transformer blocks on the wafer; stateful Fabric IR + multi-step runtime (D10/§11); weight residency and host↔fabric sync |
 | **(out of v1)** | StableHLO + PJRT front door | **Deferred (D4).** Revisit only after the Xern MLIR path runs a real model on hardware |
 
-### 12.6 Required follow-up — the general composed-CSL generator
+### 12.6 The general composed-CSL generator
 
-The §3 "whole-program assembler" is **being built incrementally** toward a
-general, arbitrary-topology composed-CSL generator.
+The §3 "whole-program assembler" is **built**: a generic graph composer that
+turns an arbitrary `fabric.route` DAG into composed on-fabric CSL, plus four
+topology-specialised composers kept as fast paths for the common shapes.
 
-**Progress.** The emitter no longer selects hand-tuned composed templates; it
-*generates* composed CSL by splicing each kernel's *composable compute body*
-(`emitGemmComputeFn`, `emitRmsNormComputeFn`, `emitAttentionComputeFn`) onto a
-PE rectangle and wiring it to routed colors. `emitPipeline` inspects the route
-topology (resolving `fabric.route` ops back to producing rectangles) and
-dispatches:
+**The generic graph composer** (`emitGraphPipeline`) is the general case. It
+places rect *i* on PE *i* (program order, so every route flows east), assigns
+one color per `fabric.route`, and emits each PE's recv/kernel/send generically:
+a PE receives its incoming routes (a 2-way barrier when it has two), runs its
+kernel body, and sends its result on each outgoing route; a color is forwarded
+through the PEs between its endpoints. Kernels are `@gemm`/`@rmsnorm`/`@add`;
+each PE has ≤2 incoming and ≤2 outgoing routes. It handles arbitrary DAGs —
+e.g. `p5_graph`, two stacked residual blocks (5 rectangles, 6 routes). Any
+multi-rectangle program that the specialised composers below do not match
+falls through to it.
+
+**The specialised composers.** `emitPipeline` inspects the route topology
+(resolving `fabric.route` ops back to producing rectangles) and dispatches the
+common shapes to hand-tuned composers — same generated-CSL principle, fewer
+colors / queues:
 
 - **Linear chains** — `emitLinearPipeline` composes any N-stage heterogeneous
   chain (N ≥ 2): stage 0 is `@gemm`/`@attention`, stages 1..N−1 are
@@ -554,17 +564,15 @@ dispatches:
 
 Adding a composable kernel is a body emitter + a branch.
 
-**Remaining.** The generator handles linear chains, fan-out, fan-in, and the
-residual diamond (with a multi-stage sublayer) on a 1-D PE row. The endgame is
-the **fully-general arbitrary-topology** generator: stacked blocks (a residual
-whose output feeds another), a 2-D PE layout, and taking the placement/colors
-from the P4 passes rather than the emitter's own 1×N assignment. The four
-topology composers (linear, fan-out, fan-in, residual) would ultimately be
-subsumed by a single generic graph composer that walks the route DAG directly.
-
-This is the single largest piece of remaining compiler work and is a
-prerequisite for P5 (whole transformer blocks). It is tracked here as a
-first-class requirement, not an optional optimization.
+**Remaining.** The generic composer covers arbitrary DAGs but on a 1-D PE row
+with one color per route and a ≤2-in/≤2-out degree bound. The refinements
+still open: colour reuse (an interval-graph allocation, so route count is not
+bounded by the 24-colour budget — the `fabric-allocate-colors` pass already
+solves this and should feed the emitter); a 2-D PE layout; and taking the
+placement/colours from the P4 passes rather than the emitter's own program-
+order assignment. The specialised composers could eventually be retired once
+the generic one matches their colour/queue economy. These are optimisations,
+not blockers — the general generator works today.
 
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most

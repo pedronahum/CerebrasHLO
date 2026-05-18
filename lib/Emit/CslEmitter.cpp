@@ -2557,9 +2557,421 @@ FailureOr<EmitResult> emitLinearPipeline(ArrayRef<RectOp> rects,
   return result;
 }
 
+//===-- Generic graph composer -------------------------------------------===//
+
+/// A topology-agnostic composer. It places rect i on PE i (program order, so
+/// every fabric.route flows east), assigns one color per route, and emits each
+/// PE's recv/kernel/send generically — subsuming the special-case composers.
+/// Kernels are @gemm/@rmsnorm/@add; each PE has at most 2 incoming and 2
+/// outgoing routes. This is the general arbitrary-DAG composer of DESIGN §12.6.
+FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
+                                        ArrayRef<KernelOp> ks,
+                                        ProgramOp program) {
+  // Local non-const copies — Op accessors are not const-qualified.
+  SmallVector<RectOp> Rects(rects.begin(), rects.end());
+  SmallVector<KernelOp> Ks(ks.begin(), ks.end());
+  int n = static_cast<int>(Rects.size());
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  auto rectOf = [&](Operation *op) -> int {
+    for (int i = 0; i < n; ++i)
+      if (Rects[i].getOperation()->isProperAncestor(op))
+        return i;
+    return -1;
+  };
+  auto rectProducing = [&](Value v) -> int {
+    for (int i = 0; i < n; ++i)
+      if (Rects[i].getOperation()->getNumResults() &&
+          Rects[i].getOperation()->getResult(0) == v)
+        return i;
+    return -1;
+  };
+
+  // ---- routes: one color per fabric.route, all flowing east ----
+  SmallVector<RouteOp> routeOps;
+  program.getBody().walk([&](RouteOp r) { routeOps.push_back(r); });
+  int R = static_cast<int>(routeOps.size());
+  SmallVector<int> rSrc(R), rDst(R);
+  SmallVector<int64_t> rElems(R);
+  auto routeOfVal = [&](Value v) -> int {
+    Operation *d = v.getDefiningOp();
+    for (int j = 0; j < R; ++j)
+      if (routeOps[j].getOperation() == d)
+        return j;
+    return -1;
+  };
+  for (int j = 0; j < R; ++j) {
+    RouteOp rt = routeOps[j];
+    rSrc[j] = rectProducing(rt.getSource());
+    int dst = -1;
+    for (Operation *u : rt.getResult().getUsers())
+      if (int b = rectOf(u); b >= 0)
+        dst = b;
+    rDst[j] = dst;
+    DTensorType t = dt(rt.getSource());
+    if (!t || t.getShape().size() != 2) {
+      rt.emitOpError("graph composer routes must carry 2-D dtensors");
+      return failure();
+    }
+    rElems[j] = t.getShape()[0] * t.getShape()[1];
+    if (rSrc[j] < 0 || rDst[j] < 0 || rSrc[j] >= rDst[j]) {
+      rt.emitOpError("graph composer expects program-order (east-flowing) "
+                     "routes");
+      return failure();
+    }
+  }
+
+  // ---- per-rect: incoming (operand order) / outgoing route lists ----
+  SmallVector<SmallVector<int>> inR(n), outR(n);
+  for (int j = 0; j < R; ++j)
+    outR[rSrc[j]].push_back(j);
+  for (int i = 0; i < n; ++i)
+    for (Value op : Ks[i].getInputs())
+      if (int j = routeOfVal(op); j >= 0)
+        inR[i].push_back(j);
+  for (int i = 0; i < n; ++i)
+    if (inR[i].size() > 2 || outR[i].size() > 2) {
+      Rects[i].emitOpError("graph composer supports at most 2 incoming and 2 "
+                           "outgoing routes per rectangle");
+      return failure();
+    }
+
+  // ---- per-rect: kernel kind, shapes, operand buffers, host dists ----
+  struct DistInfo {
+    std::string name;
+    int64_t r, c; // c == 0 for a 1-D dtensor
+    int pe;
+  };
+  SmallVector<DistInfo> dists;
+  SmallVector<std::string> op0(n), op1(n);
+  SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0);
+  for (int i = 0; i < n; ++i) {
+    StringRef callee = Ks[i].getCallee();
+    if (callee != "gemm" && callee != "rmsnorm" && callee != "add") {
+      Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add");
+      return failure();
+    }
+    DTensorType ot = dt(Ks[i].getOutputs()[0]);
+    if (!ot || ot.getShape().size() != 2) {
+      Ks[i].emitOpError("graph composer kernel output must be a 2-D dtensor");
+      return failure();
+    }
+    outRows[i] = ot.getShape()[0];
+    outCols[i] = ot.getShape()[1];
+    if (Ks[i].getInputs().size() != 2) {
+      Ks[i].emitOpError("graph composer kernels expect 2 inputs");
+      return failure();
+    }
+    if (callee == "gemm") {
+      DTensorType a = dt(Ks[i].getInputs()[0]);
+      gemmK[i] = a ? a.getShape()[1] : 0;
+    }
+    // map each operand to a buffer: a route -> Cin_a/Cin_b (by incoming slot),
+    // a dist -> the dist's host buffer.
+    std::string *slot[2] = {&op0[i], &op1[i]};
+    for (int k = 0; k < 2; ++k) {
+      Value v = Ks[i].getInputs()[k];
+      int j = routeOfVal(v);
+      if (j >= 0) {
+        int p = 0;
+        for (int q = 0; q < (int)inR[i].size(); ++q)
+          if (inR[i][q] == j)
+            p = q;
+        *slot[k] = p == 0 ? "Cin_a" : "Cin_b";
+      } else if (auto d = v.getDefiningOp<DistOp>()) {
+        DTensorType t = dt(v);
+        DistInfo di{d.getName().str(),
+                    t.getShape()[0],
+                    t.getShape().size() == 2 ? t.getShape()[1] : 0, i};
+        bool seen = false;
+        for (DistInfo &e : dists)
+          if (e.name == di.name)
+            seen = true;
+        if (!seen)
+          dists.push_back(di);
+        *slot[k] = di.name;
+      } else {
+        Ks[i].emitOpError("graph composer operand must be a route or a dist");
+        return failure();
+      }
+    }
+  }
+
+  // ---- the single host output: the rectangle holding a fabric.collect ----
+  int outPe = -1;
+  std::string outName = "Y";
+  program.getBody().walk([&](CollectOp c) {
+    int b = rectOf(c.getOperation());
+    if (b >= 0) {
+      outPe = b;
+      outName = c.getName().str();
+    }
+  });
+  if (outPe < 0) {
+    program.emitOpError("graph composer needs a fabric.collect output");
+    return failure();
+  }
+
+  int64_t maxElems = 1;
+  for (int j = 0; j < R; ++j)
+    maxElems = std::max<int64_t>(maxElems, rElems[j]);
+  for (int i = 0; i < n; ++i)
+    maxElems = std::max<int64_t>(maxElems, outRows[i] * outCols[i]);
+
+  auto colorName = [](int j) { return "c" + std::to_string(j); };
+
+  // ================= layout.csl =================
+  std::string layout;
+  {
+    llvm::raw_string_ostream os(layout);
+    os << "// CerebrasHLO generic graph-composed pipeline layout — generated.\n"
+       << "// " << n << " rectangles on a 1x" << n << " PE row, " << R
+       << " routed color(s) (DESIGN.md §12.6).\n";
+    for (int j = 0; j < R; ++j)
+      os << "const c" << j << ": color = @get_color(" << j << ");\n";
+    os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
+          ".{ .width = "
+       << n << ", .height = 1 });\n\n"
+       << "layout {\n"
+       << "  @set_rectangle(" << n << ", 1);\n";
+    for (int i = 0; i < n; ++i) {
+      std::string inca = inR[i].size() >= 1 ? colorName(inR[i][0]) : "c0";
+      std::string incb = inR[i].size() >= 2 ? colorName(inR[i][1]) : "c0";
+      std::string outca = outR[i].size() >= 1 ? colorName(outR[i][0]) : "c0";
+      std::string outcb = outR[i].size() >= 2 ? colorName(outR[i][1]) : "c0";
+      int64_t rea = inR[i].size() >= 1 ? rElems[inR[i][0]] : 1;
+      int64_t reb = inR[i].size() >= 2 ? rElems[inR[i][1]] : 1;
+      os << "  @set_tile_code(" << i << ", 0, \"pe.csl\", .{\n"
+         << "    .memcpy_params = memcpy.get_params(" << i << "),\n"
+         << "    .pe_id = " << i << ", .expected = " << inR[i].size()
+         << ", .n_out = " << outR[i].size() << ",\n"
+         << "    .in_color_a = " << inca << ", .in_color_b = " << incb
+         << ",\n"
+         << "    .out_color_a = " << outca << ", .out_color_b = " << outcb
+         << ",\n"
+         << "    .recv_ext_a = " << rea << ", .recv_ext_b = " << reb
+         << ", .send_ext = " << (outRows[i] * outCols[i]) << ",\n"
+         << "  });\n";
+    }
+    // each route's color: driven east by its source, forwarded by the PEs in
+    // between, consumed at its destination.
+    for (int j = 0; j < R; ++j) {
+      os << "  @set_color_config(" << rSrc[j] << ", 0, c" << j
+         << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n";
+      for (int k = rSrc[j] + 1; k < rDst[j]; ++k)
+        os << "  @set_color_config(" << k << ", 0, c" << j
+           << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ EAST } } });\n";
+      os << "  @set_color_config(" << rDst[j] << ", 0, c" << j
+         << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
+    }
+    for (const DistInfo &d : dists)
+      os << "  @export_name(\"" << d.name << "\", [*]f32, true);\n";
+    os << "  @export_name(\"" << outName << "\", [*]f32, true);\n"
+       << "  @export_name(\"main\", fn()void);\n"
+       << "}\n";
+  }
+
+  // ================= pe.csl =================
+  std::string pe;
+  {
+    llvm::raw_string_ostream os(pe);
+    os << "// CerebrasHLO generic graph-composed pipeline — generated.\n"
+       << "// PE i runs rectangle i; routes flow east. Each PE receives its\n"
+       << "// inputs (a barrier when >1), runs its kernel, sends its result\n"
+       << "// on each outgoing route (DESIGN.md §12.6).\n\n"
+       << "param memcpy_params;\n"
+       << "param pe_id: i16;\n"
+       << "param expected: i16;   // incoming route count\n"
+       << "param n_out: i16;      // outgoing route count\n"
+       << "param in_color_a: color;\n"
+       << "param in_color_b: color;\n"
+       << "param out_color_a: color;\n"
+       << "param out_color_b: color;\n"
+       << "param recv_ext_a: i16;\n"
+       << "param recv_ext_b: i16;\n"
+       << "param send_ext: i16;\n\n"
+       << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+          "memcpy_params);\n"
+       << "const math    = @import_module(\"<math>\");\n\n"
+       << "const oq2 = @get_output_queue(2);\n"
+       << "const oq3 = @get_output_queue(3);\n"
+       << "const iq2 = @get_input_queue(2);\n"
+       << "const iq3 = @get_input_queue(3);\n"
+       << "const exit_task_id:   local_task_id = @get_local_task_id(9);\n"
+       << "const recv_a_task_id: local_task_id = @get_local_task_id(10);\n"
+       << "const recv_b_task_id: local_task_id = @get_local_task_id(11);\n"
+       << "const eps: f32 = 1.0e-5;\n\n";
+    for (const DistInfo &d : dists) {
+      os << "var " << d.name << " = @zeros([";
+      if (d.c)
+        os << (d.r * d.c);
+      else
+        os << d.r;
+      os << "]f32);\n";
+    }
+    os << "var Cin_a = @zeros([" << maxElems << "]f32);\n"
+       << "var Cin_b = @zeros([" << maxElems << "]f32);\n"
+       << "var Cout  = @zeros([" << maxElems << "]f32);\n"
+       << "var arrived: i16 = 0;\n"
+       << "var done: i16 = 0;\n\n";
+    for (const DistInfo &d : dists)
+      os << "var " << d.name << "_ptr: [*]f32 = &" << d.name << ";\n";
+    os << "var Cout_ptr: [*]f32 = &Cout;\n\n";
+    // one stage fn per rectangle.
+    for (int i = 0; i < n; ++i) {
+      std::string fn = "stage" + std::to_string(i);
+      StringRef callee = Ks[i].getCallee();
+      if (callee == "gemm")
+        emitGemmComputeFn(os, fn, op0[i], op1[i], "Cout",
+                          std::to_string(outRows[i]),
+                          std::to_string(gemmK[i]),
+                          std::to_string(outCols[i]));
+      else if (callee == "rmsnorm")
+        emitRmsNormComputeFn(os, fn, op0[i], op1[i], "Cout",
+                             std::to_string(outRows[i]),
+                             std::to_string(outCols[i]));
+      else
+        emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
+                         std::to_string(outRows[i]),
+                         std::to_string(outCols[i]));
+      os << "\n";
+    }
+    os << "fn recv_a() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &Cin_a, .extent = recv_ext_a });\n"
+       << "  const f = @get_dsd(fabin_dsd, "
+          ".{ .extent = recv_ext_a, .input_queue = iq2 });\n"
+       << "  @fmovs(m, f, .{ .async = true, .activate = recv_a_task_id });\n"
+       << "}\n\n"
+       << "fn recv_b() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &Cin_b, .extent = recv_ext_b });\n"
+       << "  const f = @get_dsd(fabin_dsd, "
+          ".{ .extent = recv_ext_b, .input_queue = iq3 });\n"
+       << "  @fmovs(m, f, .{ .async = true, .activate = recv_b_task_id });\n"
+       << "}\n\n"
+       << "fn send_a() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &Cout, .extent = send_ext });\n"
+       << "  const f = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+       << "              .extent = send_ext, .output_queue = oq2\n"
+       << "            } else .{\n"
+       << "              .fabric_color = out_color_a, .extent = send_ext,\n"
+       << "              .output_queue = oq2\n"
+       << "            });\n"
+       << "  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });\n"
+       << "}\n\n"
+       << "fn send_b() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &Cout, .extent = send_ext });\n"
+       << "  const f = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+       << "              .extent = send_ext, .output_queue = oq3\n"
+       << "            } else .{\n"
+       << "              .fabric_color = out_color_b, .extent = send_ext,\n"
+       << "              .output_queue = oq3\n"
+       << "            });\n"
+       << "  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });\n"
+       << "}\n\n"
+       << "fn fire() void {\n";
+    for (int i = 0; i < n; ++i)
+      os << (i == 0 ? "  if" : "  } else if") << " (pe_id == " << i
+         << ") {\n    stage" << i << "();\n";
+    os << "  }\n"
+       << "  if (n_out == 0) {\n"
+       << "    sys_mod.unblock_cmd_stream();\n"
+       << "  } else {\n"
+       << "    send_a();\n"
+       << "    if (n_out == 2) { send_b(); }\n"
+       << "  }\n"
+       << "}\n\n"
+       << "task recv_a_task() void {\n"
+       << "  arrived += 1;\n"
+       << "  if (arrived == expected) { fire(); }\n"
+       << "}\n\n"
+       << "task recv_b_task() void {\n"
+       << "  arrived += 1;\n"
+       << "  if (arrived == expected) { fire(); }\n"
+       << "}\n\n"
+       << "task exit_task() void {\n"
+       << "  done += 1;\n"
+       << "  if (done == n_out) { sys_mod.unblock_cmd_stream(); }\n"
+       << "}\n\n"
+       << "fn main() void {\n"
+       << "  if (expected == 0) {\n"
+       << "    fire();\n"
+       << "  } else {\n"
+       << "    recv_a();\n"
+       << "    if (expected == 2) { recv_b(); }\n"
+       << "  }\n"
+       << "}\n\n"
+       << "comptime {\n"
+       << "  @bind_local_task(recv_a_task, recv_a_task_id);\n"
+       << "  @bind_local_task(recv_b_task, recv_b_task_id);\n"
+       << "  @bind_local_task(exit_task, exit_task_id);\n"
+       // Bind only the queues this PE uses — binding an unused queue to a
+       // duplicate dummy color makes wavelet delivery ambiguous (a deadlock).
+       << "  if (expected >= 1) {\n"
+       << "    @initialize_queue(iq2, .{ .color = in_color_a });\n"
+       << "  }\n"
+       << "  if (expected == 2) {\n"
+       << "    @initialize_queue(iq3, .{ .color = in_color_b });\n"
+       << "  }\n"
+       << "  if (n_out >= 1) {\n"
+       << "    @initialize_queue(oq2,\n"
+       << "      if (@is_arch(\"wse3\")) .{ .color = out_color_a } else .{});\n"
+       << "  }\n"
+       << "  if (n_out == 2) {\n"
+       << "    @initialize_queue(oq3,\n"
+       << "      if (@is_arch(\"wse3\")) .{ .color = out_color_b } else .{});\n"
+       << "  }\n";
+    for (const DistInfo &d : dists)
+      os << "  @export_symbol(" << d.name << "_ptr, \"" << d.name << "\");\n";
+    os << "  @export_symbol(Cout_ptr, \"" << outName << "\");\n"
+       << "  @export_symbol(main);\n"
+       << "}\n";
+  }
+
+  // ================= manifest.json =================
+  std::string manifest;
+  {
+    llvm::raw_string_ostream os(manifest);
+    os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"pipeline\",\n"
+       << "  \"launch\": \"main\",\n  \"cslc_params\": \"\",\n"
+       << "  \"fabric_dims\": [" << (n + 9) << ", 3],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n  \"inputs\": [\n";
+    for (size_t d = 0; d < dists.size(); ++d) {
+      const DistInfo &di = dists[d];
+      os << "    { \"name\": \"" << di.name << "\", \"shape\": [" << di.r;
+      if (di.c)
+        os << ", " << di.c;
+      os << "], \"dtype\": \"f32\", \"pe\": [" << di.pe << ", 0] }"
+         << (d + 1 < dists.size() ? "," : "") << "\n";
+    }
+    os << "  ],\n  \"outputs\": [\n"
+       << "    { \"name\": \"" << outName << "\", \"shape\": ["
+       << outRows[outPe] << ", " << outCols[outPe]
+       << "], \"dtype\": \"f32\", \"pe\": [" << outPe << ", 0] }\n"
+       << "  ]\n}\n";
+  }
+
+  EmitResult result;
+  result.layoutCsl = layout;
+  result.peCsl = pe;
+  result.manifestJson = manifest;
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.program\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(program)) + "\", \"detail\": \"graph " +
+      std::to_string(n) + " rects, " + std::to_string(R) +
+      " routes\" }\n  ]\n}\n";
+  return result;
+}
+
 /// Dispatch a multi-rectangle Fabric program to the right composer by
-/// inspecting its route topology: a linear chain (rect i consumes rect i-1)
-/// or a one-level fan-out (rects 1..K all consume rect 0). DESIGN.md §12.6.
+/// inspecting its route topology: a linear chain, fan-out, fan-in, or a
+/// residual diamond — anything else falls through to the generic graph
+/// composer. DESIGN.md §12.6.
 FailureOr<EmitResult> emitPipeline(ProgramOp program) {
   SmallVector<RectOp> rects;
   program.getBody().walk([&](RectOp r) { rects.push_back(r); });
@@ -2636,10 +3048,8 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     return emitLinearPipeline(rects, ks, program);
   if (allFromRoot)
     return emitFanoutPipeline(rects, ks, program);
-  program.emitOpError("composed pipeline must be a linear chain, a one-level "
-                      "fan-out, a two-producer fan-in, or a residual (other "
-                      "topologies are not yet supported)");
-  return failure();
+  // Anything else — arbitrary route DAG — goes to the generic graph composer.
+  return emitGraphPipeline(rects, ks, program);
 }
 
 } // namespace
