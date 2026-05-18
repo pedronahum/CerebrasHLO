@@ -40,3 +40,6 @@ examples/p3_rmsnorm/csl/
 
 # cslc place-and-route temp dirs
 wio_flows_tmpdir.*/
+
+# B-2 pipeline generated CSL
+examples/p5_pipeline/csl/

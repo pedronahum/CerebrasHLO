@@ -53,8 +53,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Place every rectangle before emitting.
+  // Legalize cross-rectangle dataflow into routes, then place.
   PassManager pm(&context);
+  pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
+      cerebrashlo::fabric::createFabricRouteInsertion());
   pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
       cerebrashlo::fabric::createFabricPlacement());
   if (failed(pm.run(*module))) {

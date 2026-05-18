@@ -15,6 +15,7 @@
 #include "cerebrashlo/Emit/CslEmitter.h"
 
 #include "FlashAttention.h" // generated: kernels/flash_attention/ embedded
+#include "Pipeline.h"       // generated: kernels/pipeline/ embedded
 #include "SpatialGemm.h"    // generated: kernels/spatial_gemm/ embedded
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/SmallVector.h"
@@ -928,10 +929,105 @@ FailureOr<EmitResult> emitRmsNorm(ProgramOp program) {
   return result;
 }
 
+//===----------------------------------------------------------------------===//
+// Composed pipeline — a multi-rectangle program (B-2, DESIGN.md §3).
+//===----------------------------------------------------------------------===//
+
+std::string buildPipelineManifest(int64_t M, int64_t K, int64_t N) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"pipeline\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"cslc_params\": \"M:" << M << ",K:" << K << ",N:" << N << "\",\n"
+     << "  \"fabric_dims\": [11, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n"
+     << "    { \"name\": \"A\", \"shape\": [" << M << ", " << K
+     << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+     << "    { \"name\": \"B\", \"shape\": [" << K << ", " << N
+     << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+     << "    { \"name\": \"G\", \"shape\": [" << N
+     << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n"
+     << "  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"Y\", \"shape\": [" << M << ", " << N
+     << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n"
+     << "  ]\n}\n";
+  return out;
+}
+
+/// Emit a composed on-fabric pipeline for a two-rectangle Fabric program.
+/// B-2 v1 supports rect-0 @gemm -> rect-1 @rmsnorm; the gemm result streams
+/// across the fabric directly into rmsnorm (the kernels/pipeline template).
+FailureOr<EmitResult> emitPipeline(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 2) {
+    program.emitOpError("pipeline emitter supports exactly two rectangles");
+    return failure();
+  }
+  auto kernelOf = [](RectOp r) -> KernelOp {
+    KernelOp found;
+    for (Operation &op : r.getBody().front())
+      if (auto k = dyn_cast<KernelOp>(op))
+        found = k;
+    return found;
+  };
+  KernelOp k0 = kernelOf(rects[0]), k1 = kernelOf(rects[1]);
+  if (!k0 || !k1) {
+    program.emitOpError("each rectangle of a pipeline must contain a kernel");
+    return failure();
+  }
+  if (k0.getCallee() != "gemm" || k1.getCallee() != "rmsnorm") {
+    program.emitOpError("B-2 pipeline emitter supports only "
+                        "@gemm -> @rmsnorm");
+    return failure();
+  }
+  if (k0.getInputs().size() != 2) {
+    k0.emitOpError("pipeline @gemm expects 2 inputs");
+    return failure();
+  }
+  auto a = dyn_cast<DTensorType>(k0.getInputs()[0].getType());
+  auto b = dyn_cast<DTensorType>(k0.getInputs()[1].getType());
+  if (!a || !b || a.getShape().size() != 2 || b.getShape().size() != 2 ||
+      !a.getElementType().isF32() || !b.getElementType().isF32()) {
+    k0.emitOpError("pipeline @gemm operands must be f32 2-D dtensors");
+    return failure();
+  }
+  if (a.getShape()[1] != b.getShape()[0]) {
+    k0.emitOpError("pipeline @gemm operand shapes are not a valid A@B");
+    return failure();
+  }
+  int64_t M = a.getShape()[0], K = a.getShape()[1], N = b.getShape()[1];
+
+  EmitResult result;
+  // The pipeline CSL is the embedded composed template, parameterised by
+  // cslc --params (D5 — composed kernel as a library template).
+  result.layoutCsl = kPipelineLayoutCsl;
+  result.peCsl = kPipelinePeCsl;
+  result.manifestJson = buildPipelineManifest(M, K, N);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.program\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(program)) +
+      "\", \"detail\": \"pipeline gemm->rmsnorm\" }\n  ]\n}\n";
+  return result;
+}
+
 } // namespace
 
 FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
-  // Dispatch on the kernel template named by the fabric.kernel op.
+  // A multi-rectangle program is a composed pipeline (B-2).
+  int rectCount = 0;
+  program.walk([&](RectOp) { ++rectCount; });
+  if (rectCount >= 2)
+    return emitPipeline(program);
+
+  // Single rectangle: dispatch on the kernel template named by fabric.kernel.
   KernelOp kernel;
   program.walk([&](KernelOp k) { kernel = k; });
   if (!kernel) {
