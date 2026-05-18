@@ -107,4 +107,24 @@ def Fabric_RouteOp : Fabric_Op<"route", []> {
   let hasVerifier = 1;
 }
 
+def Fabric_RelayoutOp : Fabric_Op<"relayout", [Pure]> {
+  let summary = "Re-shard a dtensor on-fabric to a different layout.";
+  let description = [{
+    A *spatial* re-layout (DESIGN.md §17.3): moves the elements of `source`
+    between PEs so the result carries the same logical tensor — same element
+    type and shape — under a different shard `layout`. This is on-fabric
+    routing, never a host gather.
+
+    The redist-legalisation pass inserts a `relayout` wherever a producer's
+    layout and a consumer's required layout genuinely disagree, and drops any
+    `relayout` whose source and result layouts are identical (a no-op). The
+    composer lowers a surviving `relayout` to spatial routing (§17.5 step 5).
+  }];
+  let arguments = (ins Fabric_DTensorType:$source);
+  let results = (outs Fabric_DTensorType:$result);
+  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let hasVerifier = 1;
+  let hasFolder = 1;
+}
+
 #endif // CEREBRASHLO_FABRIC_OPS_TD

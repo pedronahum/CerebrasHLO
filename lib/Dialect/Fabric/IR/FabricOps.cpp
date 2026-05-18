@@ -83,3 +83,20 @@ LogicalResult RouteOp::verify() {
     return emitOpError("route must preserve the dtensor type");
   return success();
 }
+
+LogicalResult RelayoutOp::verify() {
+  auto src = cast<DTensorType>(getSource().getType());
+  auto res = cast<DTensorType>(getResult().getType());
+  if (src.getElementType() != res.getElementType())
+    return emitOpError("relayout must preserve the element type");
+  if (src.getShape() != res.getShape())
+    return emitOpError("relayout must preserve the logical shape");
+  return success();
+}
+
+OpFoldResult RelayoutOp::fold(FoldAdaptor) {
+  // A relayout whose source already has the result layout is a no-op.
+  if (getSource().getType() == getResult().getType())
+    return getSource();
+  return {};
+}

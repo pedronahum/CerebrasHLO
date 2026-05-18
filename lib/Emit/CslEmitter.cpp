@@ -3507,6 +3507,20 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
 } // namespace
 
 FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
+  // A surviving non-identity fabric.relayout is an on-fabric re-shard; the
+  // composer lowers it to spatial routing at §17.5 step 5. Identity relayouts
+  // are dropped by --fabric-redist-legalize, so any relayout reaching the
+  // emitter changes the layout and is not yet lowerable — fail typed, never
+  // emit silently wrong CSL.
+  LogicalResult relayoutCheck = success();
+  program.walk([&](RelayoutOp r) {
+    r.emitOpError("CSL emitter: fabric.relayout lowering arrives at "
+                  "DESIGN.md §17.5 step 5");
+    relayoutCheck = failure();
+  });
+  if (failed(relayoutCheck))
+    return failure();
+
   // A multi-rectangle program is a composed pipeline (B-2).
   int rectCount = 0;
   program.walk([&](RectOp) { ++rectCount; });

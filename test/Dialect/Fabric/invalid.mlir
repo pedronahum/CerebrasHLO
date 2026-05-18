@@ -17,3 +17,17 @@ fabric.program dims [8, 8] {
   // expected-error @+1 {{must be inside a fabric.rect}}
   %a = fabric.dist "A" : !fabric.dtensor<f32, [4, 4]>
 }
+
+// -----
+
+// A fabric.relayout may only change the layout — never the logical shape.
+fabric.program dims [8, 8] {
+  fabric.rect shape [1, 1] {
+    %a = fabric.dist "A" : !fabric.dtensor<f32, [4, 4]>
+    // expected-error @+1 {{relayout must preserve the logical shape}}
+    %r = fabric.relayout %a
+       : !fabric.dtensor<f32, [4, 4]> -> !fabric.dtensor<f32, [8, 8]>
+    fabric.collect "Y", %r : !fabric.dtensor<f32, [8, 8]>
+    fabric.yield
+  }
+}

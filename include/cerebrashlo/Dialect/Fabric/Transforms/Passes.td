@@ -26,6 +26,19 @@ def FabricRouteInsertion
   }];
 }
 
+def FabricRedistLegalize
+    : Pass<"fabric-redist-legalize", "::cerebrashlo::fabric::ProgramOp"> {
+  let summary = "Legalise dtensor re-layouts (DESIGN.md §17.3).";
+  let description = [{
+    Canonicalises `fabric.relayout` ops ahead of the composer: a relayout
+    whose source already carries the result layout is a no-op and is dropped,
+    its uses rewired to the source. A relayout that genuinely changes the
+    shard layout is left for the composer to lower to spatial routing
+    (§17.5 step 5). On an all-unsharded program the pass is a structural
+    no-op — there are no relayouts to legalise.
+  }];
+}
+
 def FabricSchedule
     : Pass<"fabric-schedule", "::cerebrashlo::fabric::ProgramOp"> {
   let summary = "Assign pipeline timing windows to routes.";
