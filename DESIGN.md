@@ -14,8 +14,8 @@ explains, it cannot be a clone of it.
 > attention, RMSNorm), the routing/scheduling/color-allocation passes, the
 > cslc driver + runtime. Multi-kernel composition (B) is under way — the
 > emitter *generates* composed pipelines, dispatching on route topology:
-> N-stage heterogeneous linear chains (shape threaded through the stages) and
-> one-level fan-out (a root broadcast to K leaves). **§12.6 records progress
+> N-stage heterogeneous linear chains, one-level fan-out (a root broadcast to
+> K leaves), and two-producer fan-in (an `@add` join). **§12.6 records progress
 > and the remaining follow-up: a fully-general arbitrary-topology composed-CSL
 > generator.**
 > Earlier decisions: D12 (Xern MLIR as textual interchange), D13 (color as an
@@ -536,18 +536,23 @@ dispatches:
   the tensor shape* through the stages — a gemm re-projects the column width,
   rmsnorm preserves it — onto a 1×N PE row with N−1 routed hop colors.
   Examples: `p5_pipeline`, `p5_attn_pipeline`, `p5_nstage`, `p5_hetero`.
-- **Fan-out** — `emitFanoutPipeline` composes a one-level route DAG: a root
-  whose result is broadcast to K independent leaf stages, via a single
+- **Fan-out** — `emitFanoutPipeline` composes a diverging one-level route DAG:
+  a root whose result is broadcast to K independent leaf stages, via a single
   *multicast* color (each intermediate leaf both consumes and forwards the
   stream). K outputs. Example: `p5_fanout` (`gemm → {rmsnorm, gemm}`).
+- **Fan-in** — `emitFaninPipeline` composes a converging route DAG: two
+  producers joined by an `@add`. The join sits between the producers on the
+  PE row, with two colors converging on it; it receives both streams behind a
+  2-way barrier, then adds. Example: `p5_fanin` (`{gemm, gemm} → add`).
 
 Adding a composable kernel is a body emitter + a branch.
 
-**Remaining.** The generator handles linear chains and one-level fan-out on a
-1-D PE row. The endgame is the **fully-general arbitrary-topology** generator:
-fan-in (a stage consuming several streams — residual adds), multi-level DAGs,
-a 2-D PE layout, and taking the placement/colors from the P4 passes rather
-than the emitter's own 1×N assignment.
+**Remaining.** The generator handles linear chains, one-level fan-out, and
+two-producer fan-in on a 1-D PE row. The endgame is the **fully-general
+arbitrary-topology** generator: combined fan-out + fan-in in one program (a
+true residual block — `y = x + f(x)`), multi-level DAGs, a 2-D PE layout, and
+taking the placement/colors from the P4 passes rather than the emitter's own
+1×N assignment.
 
 This is the single largest piece of remaining compiler work and is a
 prerequisite for P5 (whole transformer blocks). It is tracked here as a

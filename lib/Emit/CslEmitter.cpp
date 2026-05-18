@@ -1022,6 +1022,18 @@ void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
      << "}\n";
 }
 
+/// add: O[rows,cols] = X + Y, elementwise — the join body of a fan-in.
+void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                      StringRef Y, StringRef O, StringRef rows,
+                      StringRef cols) {
+  os << "// stage body: add — " << O << " = " << X << " + " << Y << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << "*" << cols << ")) |i| {\n"
+     << "    " << O << "[i] = " << X << "[i] + " << Y << "[i];\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -1749,6 +1761,257 @@ FailureOr<EmitResult> emitFanoutPipeline(ArrayRef<RectOp> rects,
   return result;
 }
 
+/// A fan-in composition: two producer rectangles (@gemm) whose results are
+/// joined by an @add. The join sits in the middle of the PE row with a
+/// producer on each side, so each producer is adjacent to the join — a
+/// one-level converging route DAG (the residual-add arity). DESIGN.md §12.6.
+struct FaninPlan {
+  int64_t rows, cols; // both producers yield [rows x cols]
+  int64_t ka, kb;     // producer A's / producer B's contraction dim
+};
+
+/// Fan-in layout: a 1x3 PE row — producer A on PE 0, the join on PE 1,
+/// producer B on PE 2 — with c0 carrying A's result east into the join and
+/// c1 carrying B's result west into the join.
+std::string buildFaninLayoutCsl(const FaninPlan &p) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO composed fan-in pipeline layout — generated.\n"
+     << "// 2 producers + 1 join on a 1x3 PE row, 2 converging colors.\n"
+     << "param M: i16;\nparam Ka: i16;\nparam Kb: i16;\nparam N: i16;\n\n"
+     << "const c0: color = @get_color(0);\n"
+     << "const c1: color = @get_color(1);\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = 3, .height = 1 });\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(3, 1);\n";
+  for (int pe = 0; pe < 3; ++pe)
+    os << "  @set_tile_code(" << pe << ", 0, \"pe.csl\", .{\n"
+       << "    .memcpy_params = memcpy.get_params(" << pe << "),\n"
+       << "    .pe_id = " << pe << ", .M = M, .Ka = Ka, .Kb = Kb, .N = N,\n"
+       << "    .send_color = " << (pe == 2 ? "c1" : "c0")
+       << ", .recv_color_a = c0, .recv_color_b = c1,\n"
+       << "    .xfer_extent = M * N,\n"
+       << "  });\n";
+  // c0: producer A (PE 0) -> join (PE 1).  c1: producer B (PE 2) -> join.
+  os << "  @set_color_config(0, 0, c0, "
+        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
+     << "  @set_color_config(1, 0, c0, "
+        ".{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n"
+     << "  @set_color_config(2, 0, c1, "
+        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });\n"
+     << "  @set_color_config(1, 0, c1, "
+        ".{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });\n"
+     << "  @export_name(\"A0\", [*]f32, true);\n"
+     << "  @export_name(\"B0\", [*]f32, true);\n"
+     << "  @export_name(\"A1\", [*]f32, true);\n"
+     << "  @export_name(\"B1\", [*]f32, true);\n"
+     << "  @export_name(\"Y\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+/// Fan-in pe.csl: producers on PE 0 / PE 2 each compute a gemm and send;
+/// the join on PE 1 receives both streams (a 2-way barrier on `arrived`) and
+/// adds them.
+std::string buildFaninPeCsl(const FaninPlan &) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO composed fan-in pipeline — generated, do not edit.\n"
+     << "// PE 0 / PE 2: @gemm producers;  PE 1: @add join (2-way barrier).\n"
+     << "// The producer results stream in and are added; the intermediates\n"
+     << "// never return to the host (DESIGN.md §3, §12.6).\n\n"
+     << "param memcpy_params;\n"
+     << "param pe_id: i16;\n"
+     << "param M: i16;\nparam Ka: i16;\nparam Kb: i16;\nparam N: i16;\n"
+     << "param send_color: color;\n"
+     << "param recv_color_a: color;\n"
+     << "param recv_color_b: color;\n"
+     << "param xfer_extent: i16;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math    = @import_module(\"<math>\");\n\n"
+     << "const send_oq   = @get_output_queue(2);\n"
+     << "const recv_iq_a = @get_input_queue(2);\n"
+     << "const recv_iq_b = @get_input_queue(3);\n"
+     << "const exit_task_id:   local_task_id = @get_local_task_id(9);\n"
+     << "const join_a_task_id: local_task_id = @get_local_task_id(10);\n"
+     << "const join_b_task_id: local_task_id = @get_local_task_id(11);\n\n"
+     << "var A0 = @zeros([M*Ka]f32);\n"
+     << "var B0 = @zeros([Ka*N]f32);\n"
+     << "var A1 = @zeros([M*Kb]f32);\n"
+     << "var B1 = @zeros([Kb*N]f32);\n"
+     << "var Cout = @zeros([M*N]f32); // this producer's gemm result\n"
+     << "var Cin0 = @zeros([M*N]f32); // producer A's result, at the join\n"
+     << "var Cin1 = @zeros([M*N]f32); // producer B's result, at the join\n"
+     << "var Y    = @zeros([M*N]f32);\n"
+     << "var arrived: i16 = 0;        // join barrier\n\n"
+     << "var A0_ptr: [*]f32 = &A0;\n"
+     << "var B0_ptr: [*]f32 = &B0;\n"
+     << "var A1_ptr: [*]f32 = &A1;\n"
+     << "var B1_ptr: [*]f32 = &B1;\n"
+     << "var Y_ptr:  [*]f32 = &Y;\n\n";
+  emitGemmComputeFn(os, "producerA", "A0", "B0", "Cout", "M", "Ka", "N");
+  os << "\n";
+  emitGemmComputeFn(os, "producerB", "A1", "B1", "Cout", "M", "Kb", "N");
+  os << "\n";
+  emitAddComputeFn(os, "join", "Cin0", "Cin1", "Y", "M", "N");
+  os << "\n"
+     << "fn send_stage() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cout, .extent = xfer_extent });\n"
+     << "  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+     << "                    .extent = xfer_extent, .output_queue = send_oq\n"
+     << "                  } else .{\n"
+     << "                    .fabric_color = send_color, "
+        ".extent = xfer_extent,\n"
+     << "                    .output_queue = send_oq\n"
+     << "                  });\n"
+     << "  @fmovs(out_dsd, c_dsd, "
+        ".{ .async = true, .activate = exit_task_id });\n"
+     << "}\n\n"
+     << "fn recv_a() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cin0, .extent = xfer_extent });\n"
+     << "  const in_dsd = @get_dsd(fabin_dsd, "
+        ".{ .extent = xfer_extent, .input_queue = recv_iq_a });\n"
+     << "  @fmovs(c_dsd, in_dsd, "
+        ".{ .async = true, .activate = join_a_task_id });\n"
+     << "}\n\n"
+     << "fn recv_b() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cin1, .extent = xfer_extent });\n"
+     << "  const in_dsd = @get_dsd(fabin_dsd, "
+        ".{ .extent = xfer_extent, .input_queue = recv_iq_b });\n"
+     << "  @fmovs(c_dsd, in_dsd, "
+        ".{ .async = true, .activate = join_b_task_id });\n"
+     << "}\n\n"
+     << "fn finish_join() void {\n"
+     << "  join();\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "task join_a_task() void {\n"
+     << "  arrived += 1;\n"
+     << "  if (arrived == 2) { finish_join(); }\n"
+     << "}\n\n"
+     << "task join_b_task() void {\n"
+     << "  arrived += 1;\n"
+     << "  if (arrived == 2) { finish_join(); }\n"
+     << "}\n\n"
+     << "task exit_task() void {\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "fn main() void {\n"
+     << "  if (pe_id == 0) {\n"
+     << "    producerA();\n"
+     << "    send_stage();\n"
+     << "  } else if (pe_id == 2) {\n"
+     << "    producerB();\n"
+     << "    send_stage();\n"
+     << "  } else {\n"
+     << "    recv_a();\n"
+     << "    recv_b();\n"
+     << "  }\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @bind_local_task(exit_task, exit_task_id);\n"
+     << "  @bind_local_task(join_a_task, join_a_task_id);\n"
+     << "  @bind_local_task(join_b_task, join_b_task_id);\n"
+     << "  @initialize_queue(send_oq,\n"
+     << "                    if (@is_arch(\"wse3\")) .{ .color = send_color } "
+        "else .{});\n"
+     << "  @initialize_queue(recv_iq_a, .{ .color = recv_color_a });\n"
+     << "  @initialize_queue(recv_iq_b, .{ .color = recv_color_b });\n"
+     << "  @export_symbol(A0_ptr, \"A0\");\n"
+     << "  @export_symbol(B0_ptr, \"B0\");\n"
+     << "  @export_symbol(A1_ptr, \"A1\");\n"
+     << "  @export_symbol(B1_ptr, \"B1\");\n"
+     << "  @export_symbol(Y_ptr, \"Y\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  return out;
+}
+
+/// The fan-in manifest: producer A's inputs on PE 0, producer B's on PE 2,
+/// the joined Y from PE 1.
+std::string buildFaninManifest(const FaninPlan &p) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"pipeline\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"cslc_params\": \"M:" << p.rows << ",Ka:" << p.ka
+     << ",Kb:" << p.kb << ",N:" << p.cols << "\",\n"
+     << "  \"fabric_dims\": [12, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n"
+     << "    { \"name\": \"A0\", \"shape\": [" << p.rows << ", " << p.ka
+     << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+     << "    { \"name\": \"B0\", \"shape\": [" << p.ka << ", " << p.cols
+     << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+     << "    { \"name\": \"A1\", \"shape\": [" << p.rows << ", " << p.kb
+     << "], \"dtype\": \"f32\", \"pe\": [2, 0] },\n"
+     << "    { \"name\": \"B1\", \"shape\": [" << p.kb << ", " << p.cols
+     << "], \"dtype\": \"f32\", \"pe\": [2, 0] }\n"
+     << "  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"Y\", \"shape\": [" << p.rows << ", " << p.cols
+     << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n"
+     << "  ]\n}\n";
+  return out;
+}
+
+/// Emit a composed fan-in pipeline: two @gemm producers joined by an @add.
+FailureOr<EmitResult> emitFaninPipeline(ArrayRef<RectOp> rects,
+                                        ArrayRef<KernelOp> ks,
+                                        ProgramOp program) {
+  (void)rects;
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  auto readGemm = [&](KernelOp k, int64_t &rows, int64_t &kk,
+                      int64_t &cols) -> LogicalResult {
+    if (k.getCallee() != "gemm")
+      return k.emitOpError("fan-in producers must be @gemm");
+    if (k.getInputs().size() != 2)
+      return k.emitOpError("fan-in @gemm producer expects 2 inputs");
+    DTensorType a = dt(k.getInputs()[0]), b = dt(k.getInputs()[1]);
+    if (!a || !b || a.getShape().size() != 2 || b.getShape().size() != 2 ||
+        !a.getElementType().isF32() || !b.getElementType().isF32() ||
+        a.getShape()[1] != b.getShape()[0])
+      return k.emitOpError("fan-in @gemm operands must be f32 2-D dtensors "
+                           "forming a valid A@B");
+    rows = a.getShape()[0];
+    kk = a.getShape()[1];
+    cols = b.getShape()[1];
+    return success();
+  };
+  FaninPlan plan;
+  int64_t r0, c0v, r1, c1v;
+  if (failed(readGemm(ks[0], r0, plan.ka, c0v)) ||
+      failed(readGemm(ks[1], r1, plan.kb, c1v)))
+    return failure();
+  if (r0 != r1 || c0v != c1v) {
+    KernelOp join = ks[2];
+    join.emitOpError("fan-in producers must yield the same shape");
+    return failure();
+  }
+  plan.rows = r0;
+  plan.cols = c0v;
+
+  EmitResult result;
+  result.layoutCsl = buildFaninLayoutCsl(plan);
+  result.peCsl = buildFaninPeCsl(plan);
+  result.manifestJson = buildFaninManifest(plan);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.program\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(program)) +
+      "\", \"detail\": \"fan-in 2->1\" }\n  ]\n}\n";
+  return result;
+}
+
 /// Emit a composed on-fabric N-stage *linear* pipeline. Stage 0 is @gemm or
 /// @attention; stages 1..N-1 are @gemm or @rmsnorm. The composer threads the
 /// tensor shape through the stages (a gemm re-projects the width, rmsnorm
@@ -1927,9 +2190,17 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     return emitLinearPipeline(rects, ks, program);
   if (allFromRoot)
     return emitFanoutPipeline(rects, ks, program);
-  program.emitOpError("composed pipeline must be a linear chain or a "
-                      "one-level fan-out (mixed topologies are not yet "
-                      "supported)");
+  // Fan-in: the last rectangle joins two producer rectangles via @add.
+  if (n == 3 && ks[2].getCallee() == "add" && ks[2].getInputs().size() == 2) {
+    Value j0 = resolve(ks[2].getInputs()[0]);
+    Value j1 = resolve(ks[2].getInputs()[1]);
+    Value p0 = rectResult(rects[0]), p1 = rectResult(rects[1]);
+    if ((j0 == p0 && j1 == p1) || (j0 == p1 && j1 == p0))
+      return emitFaninPipeline(rects, ks, program);
+  }
+  program.emitOpError("composed pipeline must be a linear chain, a one-level "
+                      "fan-out, or a two-producer fan-in (other topologies "
+                      "are not yet supported)");
   return failure();
 }
 
