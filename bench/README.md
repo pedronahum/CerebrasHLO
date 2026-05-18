@@ -22,11 +22,18 @@ snapshot.
 | `flash_attention_16pe` (64×32, on-fabric two-pass) | 894,645 | 44 | 11×6 |
 | `rmsnorm_single_pe` (16×32) | 61,679 | 14 | 8×3 |
 | `pipeline_gemm_rmsnorm` (16×16, composed) | 43,221 | 17 | 11×3 |
+| `pipeline_attention_rmsnorm` (16×16×32, composed) | 161,008 | 17 | 11×3 |
 
-The composed `pipeline_gemm_rmsnorm` was **144,029 cycles** when the composer's
-kernel bodies were scalar triple-loops; rewriting them to DSD tensor-engine ops
-(the contraction is a chain of whole-row `@fmacs`) brought it to **43,221** —
-a **3.3× speedup** at this size, and the gap widens with the tensor width.
+The composer's kernel bodies were scalar triple-loops; rewriting them to DSD
+tensor-engine ops sped up the composed pipelines markedly:
+
+- `pipeline_gemm_rmsnorm`: **144,029 → 43,221** cycles (**3.3×**) — the gemm
+  contraction is a chain of whole-row `@fmacs`.
+- `pipeline_attention_rmsnorm`: **589,192 → 161,008** cycles (**3.7×**) — the
+  QKᵀ scores and the P·V product are `@fmacs` chains; the row max and the
+  softmax `exp` (via `1/sig(-y)-1`) stay scalar.
+
+The gap widens with the tensor width.
 
 ## Honest caveats
 

@@ -42,7 +42,8 @@ run_one attention_single_pe   examples/p3_attention/p3_attn.sh
 run_one attention_spatial_16pe examples/p3_spatial_attention/p3_spatial_attn.sh
 run_one flash_attention_16pe  examples/p3_flash_attention/p3_flash.sh
 run_one rmsnorm_single_pe     examples/p3_rmsnorm/p3_rmsnorm.sh
-run_one pipeline_gemm_rmsnorm examples/p5_pipeline/p5_pipeline.sh
+run_one pipeline_gemm_rmsnorm      examples/p5_pipeline/p5_pipeline.sh
+run_one pipeline_attention_rmsnorm examples/p5_attn_pipeline/run.sh
 
 echo
 echo "[bench] ===== cycle-count summary ====="

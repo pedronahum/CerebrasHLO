@@ -1004,35 +1004,51 @@ void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 /// scratch. softmax exp via 1/sig(-y)-1 (CSL <math> has no exp).
 void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
                             StringRef K, StringRef V, StringRef O) {
+  // Per query row q: the scores (Q[q,:] · Kᵀ, over all Tk keys) and the
+  // P·V product (over all D channels) are whole-vector DSD fmac chains; the
+  // row max and the softmax (exp via 1/sig(-y)-1) stay scalar.
   os << "// stage body: attention — " << O << " = softmax(" << Q << " " << K
-     << "ᵀ/√D) " << V << "\n"
+     << "ᵀ/√D) " << V << "  (DSD scores + PV)\n"
      << "fn " << fn << "() void {\n"
      << "  var scale: f32 = math.invsqrt_f32(@as(f32, D));\n"
+     << "  var s_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Srow, .extent = Tk });\n"
+     << "  var o_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << O
+     << ", .extent = D });\n"
      << "  for (@range(i16, Tq)) |q| {\n"
+     << "    // scores: Srow[:] = scale * (Q[q,:] dot Kᵀ), over all Tk keys.\n"
+     << "    var kcol = @get_dsd(mem1d_dsd, .{ .base_address = &" << K
+     << ", .extent = Tk, .stride = D });\n"
+     << "    @fmuls(s_dsd, " << Q << "[q*D], kcol);\n"
+     << "    var d: i16 = 1;\n"
+     << "    while (d < D) : (d += 1) {\n"
+     << "      kcol = @increment_dsd_offset(kcol, 1, f32);\n"
+     << "      @fmacs(s_dsd, s_dsd, kcol, " << Q << "[q*D + d]);\n"
+     << "    }\n"
+     << "    @fmuls(s_dsd, scale, s_dsd);\n"
      << "    var maxv: f32 = -3.0e38;\n"
      << "    for (@range(i16, Tk)) |t| {\n"
-     << "      var acc: f32 = 0.0;\n"
-     << "      for (@range(i16, D)) |d| {\n"
-     << "        acc += " << Q << "[q*D + d] * " << K << "[t*D + d];\n"
-     << "      }\n"
-     << "      acc *= scale;\n"
-     << "      Srow[t] = acc;\n"
-     << "      if (acc > maxv) { maxv = acc; }\n"
+     << "      if (Srow[t] > maxv) { maxv = Srow[t]; }\n"
      << "    }\n"
+     << "    // softmax: exp via 1/sig(-y)-1 (CSL <math> has no exp).\n"
      << "    var denom: f32 = 0.0;\n"
      << "    for (@range(i16, Tk)) |t| {\n"
-     << "      const y: f32 = Srow[t] - maxv;\n"
-     << "      const e: f32 = 1.0 / math.sig(-y) - 1.0;\n"
+     << "      const e: f32 = 1.0 / math.sig(-(Srow[t] - maxv)) - 1.0;\n"
      << "      Srow[t] = e;\n"
      << "      denom += e;\n"
      << "    }\n"
-     << "    for (@range(i16, D)) |d| {\n"
-     << "      var acc: f32 = 0.0;\n"
-     << "      for (@range(i16, Tk)) |t| {\n"
-     << "        acc += Srow[t] * " << V << "[t*D + d];\n"
-     << "      }\n"
-     << "      " << O << "[q*D + d] = acc / denom;\n"
+     << "    // P·V: O[q,:] = (sum_t Srow[t] * V[t,:]) / denom.\n"
+     << "    var vrow = @get_dsd(mem1d_dsd, .{ .base_address = &" << V
+     << ", .extent = D });\n"
+     << "    @fmuls(o_dsd, Srow[0], vrow);\n"
+     << "    var t: i16 = 1;\n"
+     << "    while (t < Tk) : (t += 1) {\n"
+     << "      vrow = @increment_dsd_offset(vrow, D, f32);\n"
+     << "      @fmacs(o_dsd, o_dsd, vrow, Srow[t]);\n"
      << "    }\n"
+     << "    const invden: f32 = 1.0 / denom;\n"
+     << "    @fmuls(o_dsd, invden, o_dsd);\n"
+     << "    o_dsd = @increment_dsd_offset(o_dsd, D, f32);\n"
      << "  }\n"
      << "}\n";
 }
