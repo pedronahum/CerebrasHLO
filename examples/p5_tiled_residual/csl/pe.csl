@@ -1,0 +1,222 @@
+// CerebrasHLO generic graph-composed pipeline — generated.
+// PE i runs rectangle i; routes flow east. Each PE receives its
+// inputs (a barrier when >1), runs its kernel, sends its result
+// on each outgoing route (DESIGN.md §12.6).
+
+param memcpy_params;
+param pe_id: i16;
+param expected: i16;   // incoming route count
+param n_out: i16;      // outgoing route count
+param in_color_a: color;
+param in_color_b: color;
+param in_color_c: color;
+param out_color_a: color;
+param out_color_b: color;
+param out_color_c: color;
+param recv_ext_a: i16;
+param recv_ext_b: i16;
+param recv_ext_c: i16;
+param send_ext: i16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+const oq2 = @get_output_queue(2);
+const oq3 = @get_output_queue(3);
+const oq4 = @get_output_queue(4);
+const iq2 = @get_input_queue(2);
+const iq3 = @get_input_queue(3);
+const iq4 = @get_input_queue(4);
+const exit_task_id:   local_task_id = @get_local_task_id(9);
+const recv_a_task_id: local_task_id = @get_local_task_id(10);
+const recv_b_task_id: local_task_id = @get_local_task_id(11);
+const recv_c_task_id: local_task_id = @get_local_task_id(12);
+const eps: f32 = 1.0e-5;
+
+var A = @zeros([384]f32);
+var B = @zeros([384]f32);
+var G = @zeros([16]f32);
+var Cin_a = @zeros([256]f32);
+var Cin_b = @zeros([256]f32);
+var Cin_c = @zeros([256]f32);
+var Cout  = @zeros([256]f32);
+var arrived: i16 = 0;
+var done: i16 = 0;
+
+var A_ptr: [*]f32 = &A;
+var B_ptr: [*]f32 = &B;
+var G_ptr: [*]f32 = &G;
+var Cout_ptr: [*]f32 = &Cout;
+
+// stage body: gemm — Cout = A @ B  (DSD fmac over the row)
+fn stage0() void {
+  var c_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &Cout, .extent = 16 });
+  for (@range(i16, 16)) |m| {
+    var b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &B, .extent = 16 });
+    @fmuls(c_dsd, A[m*24], b_dsd);
+    var k: i16 = 1;
+    while (k < 24) : (k += 1) {
+      b_dsd = @increment_dsd_offset(b_dsd, 16, f32);
+      @fmacs(c_dsd, c_dsd, b_dsd, A[m*24 + k]);
+    }
+    c_dsd = @increment_dsd_offset(c_dsd, 16, f32);
+  }
+}
+
+// stage body: rmsnorm — Cout = rmsnorm(Cin_a, G)  (DSD rescale)
+fn stage1() void {
+  var x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &Cin_a, .extent = 16 });
+  var y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &Cout, .extent = 16 });
+  const g_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &G, .extent = 16 });
+  for (@range(i16, 16)) |r| {
+    var ss: f32 = 0.0;
+    for (@range(i16, 16)) |d| {
+      const x: f32 = Cin_a[r*16 + d];
+      ss += x * x;
+    }
+    const inv: f32 = math.invsqrt_f32(ss / @as(f32, 16) + eps);
+    @fmuls(y_dsd, inv, x_dsd);   // Y[r,:] = inv * X[r,:]
+    @fmuls(y_dsd, y_dsd, g_dsd); // Y[r,:] *= gamma
+    x_dsd = @increment_dsd_offset(x_dsd, 16, f32);
+    y_dsd = @increment_dsd_offset(y_dsd, 16, f32);
+  }
+}
+
+// stage body: add — Cout = Cin_a + Cin_b  (DSD)
+fn stage2() void {
+  const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &Cin_a, .extent = 16*16 });
+  const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &Cin_b, .extent = 16*16 });
+  const o_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &Cout, .extent = 16*16 });
+  @fadds(o_dsd, x_dsd, y_dsd);
+}
+
+fn recv_a() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &Cin_a, .extent = recv_ext_a });
+  const f = @get_dsd(fabin_dsd, .{ .extent = recv_ext_a, .input_queue = iq2 });
+  @fmovs(m, f, .{ .async = true, .activate = recv_a_task_id });
+}
+
+fn recv_b() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &Cin_b, .extent = recv_ext_b });
+  const f = @get_dsd(fabin_dsd, .{ .extent = recv_ext_b, .input_queue = iq3 });
+  @fmovs(m, f, .{ .async = true, .activate = recv_b_task_id });
+}
+
+fn recv_c() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &Cin_c, .extent = recv_ext_c });
+  const f = @get_dsd(fabin_dsd, .{ .extent = recv_ext_c, .input_queue = iq4 });
+  @fmovs(m, f, .{ .async = true, .activate = recv_c_task_id });
+}
+
+fn send_a() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &Cout, .extent = send_ext });
+  const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+              .extent = send_ext, .output_queue = oq2
+            } else .{
+              .fabric_color = out_color_a, .extent = send_ext,
+              .output_queue = oq2
+            });
+  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });
+}
+
+fn send_b() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &Cout, .extent = send_ext });
+  const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+              .extent = send_ext, .output_queue = oq3
+            } else .{
+              .fabric_color = out_color_b, .extent = send_ext,
+              .output_queue = oq3
+            });
+  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });
+}
+
+fn send_c() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &Cout, .extent = send_ext });
+  const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+              .extent = send_ext, .output_queue = oq4
+            } else .{
+              .fabric_color = out_color_c, .extent = send_ext,
+              .output_queue = oq4
+            });
+  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });
+}
+
+fn fire() void {
+  if (pe_id == 0) {
+    stage0();
+  } else if (pe_id == 1) {
+    stage1();
+  } else if (pe_id == 2) {
+    stage2();
+  }
+  if (n_out == 0) {
+    sys_mod.unblock_cmd_stream();
+  } else {
+    send_a();
+    if (n_out >= 2) { send_b(); }
+    if (n_out == 3) { send_c(); }
+  }
+}
+
+task recv_a_task() void {
+  arrived += 1;
+  if (arrived == expected) { fire(); }
+}
+
+task recv_b_task() void {
+  arrived += 1;
+  if (arrived == expected) { fire(); }
+}
+
+task recv_c_task() void {
+  arrived += 1;
+  if (arrived == expected) { fire(); }
+}
+
+task exit_task() void {
+  done += 1;
+  if (done == n_out) { sys_mod.unblock_cmd_stream(); }
+}
+
+fn main() void {
+  if (expected == 0) {
+    fire();
+  } else {
+    recv_a();
+    if (expected >= 2) { recv_b(); }
+    if (expected == 3) { recv_c(); }
+  }
+}
+
+comptime {
+  @bind_local_task(recv_a_task, recv_a_task_id);
+  @bind_local_task(recv_b_task, recv_b_task_id);
+  @bind_local_task(recv_c_task, recv_c_task_id);
+  @bind_local_task(exit_task, exit_task_id);
+  if (expected >= 1) {
+    @initialize_queue(iq2, .{ .color = in_color_a });
+  }
+  if (expected >= 2) {
+    @initialize_queue(iq3, .{ .color = in_color_b });
+  }
+  if (expected == 3) {
+    @initialize_queue(iq4, .{ .color = in_color_c });
+  }
+  if (n_out >= 1) {
+    @initialize_queue(oq2,
+      if (@is_arch("wse3")) .{ .color = out_color_a } else .{});
+  }
+  if (n_out >= 2) {
+    @initialize_queue(oq3,
+      if (@is_arch("wse3")) .{ .color = out_color_b } else .{});
+  }
+  if (n_out == 3) {
+    @initialize_queue(oq4,
+      if (@is_arch("wse3")) .{ .color = out_color_c } else .{});
+  }
+  @export_symbol(A_ptr, "A");
+  @export_symbol(B_ptr, "B");
+  @export_symbol(G_ptr, "G");
+  @export_symbol(Cout_ptr, "Y");
+  @export_symbol(main);
+}

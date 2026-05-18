@@ -1,0 +1,5 @@
+{
+  "entries": [
+    { "file": "pe.csl", "line": 1, "fabric_op": "fabric.program", "fabric_loc": "loc(\"examples/p5_tiled_residual/tiled_residual.mlir\":9:1)", "detail": "graph 3 rects, 3 routes" }
+  ]
+}

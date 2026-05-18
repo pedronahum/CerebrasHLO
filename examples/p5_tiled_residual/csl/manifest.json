@@ -1,0 +1,19 @@
+{
+  "arch": "wse3",
+  "kernel": "pipeline",
+  "launch": "main",
+  "cslc_params": "",
+  "fabric_dims": [11, 10],
+  "fabric_offsets": [4, 1],
+  "device_dtype": "f32",
+  "tiles": 4,
+  "band_height": 2,
+  "inputs": [
+    { "name": "A", "shape": [64, 24], "dtype": "f32", "tiling": "rows", "col": 0, "row": 0 },
+    { "name": "B", "shape": [24, 16], "dtype": "f32", "tiling": "replicated", "col": 0, "row": 0 },
+    { "name": "G", "shape": [16], "dtype": "f32", "tiling": "replicated", "col": 1, "row": 0 }
+  ],
+  "outputs": [
+    { "name": "Y", "shape": [64, 16], "dtype": "f32", "tiling": "rows", "col": 1, "row": 1 }
+  ]
+}

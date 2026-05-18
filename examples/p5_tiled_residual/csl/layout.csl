@@ -1,0 +1,156 @@
+// CerebrasHLO generic graph-composed pipeline layout — generated.
+// 3 rectangles on a 2x2 PE grid (boustrophedon), row-replicated across 4 bands — 3 route(s), 3 fabric color(s) per band (DESIGN.md §5.3, §12.6, §17.5).
+const c0: color = @get_color(0);
+const c1: color = @get_color(1);
+const c2: color = @get_color(2);
+
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 2, .height = 8 });
+
+layout {
+  @set_rectangle(2, 8);
+  @set_tile_code(0, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 0, .expected = 0, .n_out = 2,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c1, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 1, .expected = 1, .n_out = 1,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c2, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 1, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 2, .expected = 2, .n_out = 0,
+    .in_color_a = c1, .in_color_b = c2, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 256, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(0, 1, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 3, .expected = 0, .n_out = 0,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 1,
+  });
+  @set_tile_code(0, 2, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 0, .expected = 0, .n_out = 2,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c1, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 2, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 1, .expected = 1, .n_out = 1,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c2, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 3, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 2, .expected = 2, .n_out = 0,
+    .in_color_a = c1, .in_color_b = c2, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 256, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(0, 3, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 3, .expected = 0, .n_out = 0,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 1,
+  });
+  @set_tile_code(0, 4, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 0, .expected = 0, .n_out = 2,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c1, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 4, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 1, .expected = 1, .n_out = 1,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c2, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 5, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 2, .expected = 2, .n_out = 0,
+    .in_color_a = c1, .in_color_b = c2, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 256, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(0, 5, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 3, .expected = 0, .n_out = 0,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 1,
+  });
+  @set_tile_code(0, 6, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 0, .expected = 0, .n_out = 2,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c1, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 6, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 1, .expected = 1, .n_out = 1,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c2, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(1, 7, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 2, .expected = 2, .n_out = 0,
+    .in_color_a = c1, .in_color_b = c2, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 256, .recv_ext_b = 256, .recv_ext_c = 1, .send_ext = 256,
+  });
+  @set_tile_code(0, 7, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 3, .expected = 0, .n_out = 0,
+    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,
+    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,
+    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, .send_ext = 1,
+  });
+  @set_color_config(0, 0, c0, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 0, c0, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+  @set_color_config(0, 0, c1, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 0, c1, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 1, c1, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @set_color_config(1, 0, c2, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 1, c2, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @set_color_config(0, 2, c0, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 2, c0, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+  @set_color_config(0, 2, c1, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 2, c1, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 3, c1, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @set_color_config(1, 2, c2, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 3, c2, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @set_color_config(0, 4, c0, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 4, c0, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+  @set_color_config(0, 4, c1, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 4, c1, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 5, c1, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @set_color_config(1, 4, c2, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 5, c2, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @set_color_config(0, 6, c0, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 6, c0, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+  @set_color_config(0, 6, c1, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+  @set_color_config(1, 6, c1, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 7, c1, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @set_color_config(1, 6, c2, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ SOUTH } } });
+  @set_color_config(1, 7, c2, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+  @export_name("A", [*]f32, true);
+  @export_name("B", [*]f32, true);
+  @export_name("G", [*]f32, true);
+  @export_name("Y", [*]f32, true);
+  @export_name("main", fn()void);
+}

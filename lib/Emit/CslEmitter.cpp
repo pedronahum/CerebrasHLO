@@ -2872,12 +2872,38 @@ FailureOr<EmitResult> emitLinearPipeline(ArrayRef<RectOp> rects,
 /// outgoing routes. This is the general arbitrary-DAG composer of DESIGN §12.6.
 FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                                         ArrayRef<KernelOp> ks,
-                                        ProgramOp program) {
+                                        ProgramOp program, int tiles = 1) {
   // Local non-const copies — Op accessors are not const-qualified.
   SmallVector<RectOp> Rects(rects.begin(), rects.end());
   SmallVector<KernelOp> Ks(ks.begin(), ks.end());
   int n = static_cast<int>(Rects.size());
   auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+
+  // Row replication (DESIGN.md §17.5 step 5): when the program is uniformly
+  // `shard [T,1]`, the whole rectangle graph runs on T independent PE bands,
+  // each handling rows/T rows. `rowsOf` is a dtensor's per-band leading
+  // extent — divided by T when the dtensor is row-sharded, unchanged
+  // otherwise (a weight, a 1-D gamma, a replicated K/V).
+  int T = tiles;
+  auto rowsOf = [&](DTensorType t) -> int64_t {
+    int64_t r = t.getShape()[0];
+    return rowShardFactor(t) > 0 ? r / T : r;
+  };
+  if (T > 1) {
+    LogicalResult divok = success();
+    program.walk([&](Operation *op) {
+      for (Value v : op->getResults())
+        if (auto d = dyn_cast<DTensorType>(v.getType()))
+          if (rowShardFactor(d) > 0 && d.getShape()[0] % T != 0) {
+            op->emitOpError("row-replicated graph: row count ")
+                << d.getShape()[0] << " is not divisible by the tile count "
+                << T;
+            divok = failure();
+          }
+    });
+    if (failed(divok))
+      return failure();
+  }
   auto rectOf = [&](Operation *op) -> int {
     for (int i = 0; i < n; ++i)
       if (Rects[i].getOperation()->isProperAncestor(op))
@@ -2918,7 +2944,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       rt.emitOpError("graph composer routes must carry 2-D dtensors");
       return failure();
     }
-    rElems[j] = t.getShape()[0] * t.getShape()[1];
+    rElems[j] = rowsOf(t) * t.getShape()[1];
     if (rSrc[j] < 0 || rDst[j] < 0 || rSrc[j] >= rDst[j]) {
       rt.emitOpError("graph composer expects program-order (east-flowing) "
                      "routes");
@@ -2944,13 +2970,15 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   // ---- per-rect: kernel kind, shapes, operand buffers, host dists ----
   struct DistInfo {
     std::string name;
-    int64_t r, c; // c == 0 for a 1-D dtensor
+    int64_t r, c; // c == 0 for a 1-D dtensor — the per-band extents
     int pe;
     std::string dtype; // host dtype: "f32" or "bf16"
+    bool rowTiled;     // its leading dim is split across the T replica bands
   };
   SmallVector<DistInfo> dists;
   SmallVector<std::string> op0(n), op1(n), op2(n);
   SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), attnTk(n, 0);
+  SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
     if (callee != "gemm" && callee != "rmsnorm" && callee != "add" &&
@@ -2964,8 +2992,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       Ks[i].emitOpError("graph composer kernel output must be a 2-D dtensor");
       return failure();
     }
-    outRows[i] = ot.getShape()[0];
+    outRows[i] = rowsOf(ot); // per-band row count
     outCols[i] = ot.getShape()[1];
+    outSharded[i] = rowShardFactor(ot) > 0;
     // gelu is unary; attention is ternary (Q,K,V); the rest are binary.
     unsigned arity =
         callee == "gelu" ? 1 : callee == "attention" ? 3 : 2;
@@ -2998,9 +3027,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         DTensorType t = dt(v);
         std::string dty = hostDtypeOf(t.getElementType());
         DistInfo di{d.getName().str(),
-                    t.getShape()[0],
+                    rowsOf(t),
                     t.getShape().size() == 2 ? t.getShape()[1] : 0, i,
-                    dty.empty() ? "f32" : dty};
+                    dty.empty() ? "f32" : dty,
+                    rowShardFactor(t) > 0};
         // One record per (name, PE): a graph input shared by ops on different
         // PEs is loaded onto each of them (host h2d targets each PE).
         bool seen = false;
@@ -3099,6 +3129,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     return (row % 2 == 0) ? within : (W - 1 - within);
   };
   auto grow = [&](int p) { return p / W; };
+  // The grid row of snake position p in replica band r — each replica is a
+  // full WxH boustrophedon copy, stacked H rows below the one before it.
+  auto growR = [&](int p, int r) { return r * H + grow(p); };
   // Direction from PE i to PE i+1 along the snake.
   auto fwd = [&](int i) -> std::string {
     if ((i + 1) / W == i / W)
@@ -3119,18 +3152,24 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   std::string layout;
   {
     llvm::raw_string_ostream os(layout);
-    os << "// CerebrasHLO generic graph-composed pipeline layout — generated.\n"
-       << "// " << n << " rectangles on a " << W << "x" << H
-       << " PE grid (boustrophedon), " << R << " route(s), "
-       << distinctColors.size()
-       << " fabric color(s) (DESIGN.md §5.3, §12.6).\n";
+    os << "// CerebrasHLO generic graph-composed pipeline layout — generated.\n";
+    if (T > 1)
+      os << "// " << n << " rectangles on a " << W << "x" << H
+         << " PE grid (boustrophedon), row-replicated across " << T
+         << " bands — " << R << " route(s), " << distinctColors.size()
+         << " fabric color(s) per band (DESIGN.md §5.3, §12.6, §17.5).\n";
+    else
+      os << "// " << n << " rectangles on a " << W << "x" << H
+         << " PE grid (boustrophedon), " << R << " route(s), "
+         << distinctColors.size()
+         << " fabric color(s) (DESIGN.md §5.3, §12.6).\n";
     for (int v : distinctColors)
       os << "const c" << v << ": color = @get_color(" << v << ");\n";
     os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
           ".{ .width = "
-       << W << ", .height = " << H << " });\n\n"
+       << W << ", .height = " << (H * T) << " });\n\n"
        << "layout {\n"
-       << "  @set_rectangle(" << W << ", " << H << ");\n";
+       << "  @set_rectangle(" << W << ", " << (H * T) << ");\n";
     auto inC = [&](int i, int s) {
       return (int)inR[i].size() > s ? colorName(inR[i][s]) : "c0";
     };
@@ -3140,48 +3179,55 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     auto inE = [&](int i, int s) -> int64_t {
       return (int)inR[i].size() > s ? rElems[inR[i][s]] : 1;
     };
-    for (int i = 0; i < n; ++i) {
-      os << "  @set_tile_code(" << gcol(i) << ", " << grow(i)
-         << ", \"pe.csl\", .{\n"
-         << "    .memcpy_params = memcpy.get_params(" << gcol(i) << "),\n"
-         << "    .pe_id = " << i << ", .expected = " << inR[i].size()
-         << ", .n_out = " << outR[i].size() << ",\n"
-         << "    .in_color_a = " << inC(i, 0) << ", .in_color_b = "
-         << inC(i, 1) << ", .in_color_c = " << inC(i, 2) << ",\n"
-         << "    .out_color_a = " << outC(i, 0) << ", .out_color_b = "
-         << outC(i, 1) << ", .out_color_c = " << outC(i, 2) << ",\n"
-         << "    .recv_ext_a = " << inE(i, 0) << ", .recv_ext_b = "
-         << inE(i, 1) << ", .recv_ext_c = " << inE(i, 2)
-         << ", .send_ext = " << (outRows[i] * outCols[i]) << ",\n"
-         << "  });\n";
+    // Each replica band r holds one full copy of the rectangle graph; the
+    // hop colors are reused band to band (every @set_color_config is per-PE).
+    for (int r = 0; r < T; ++r) {
+      for (int i = 0; i < n; ++i) {
+        os << "  @set_tile_code(" << gcol(i) << ", " << growR(i, r)
+           << ", \"pe.csl\", .{\n"
+           << "    .memcpy_params = memcpy.get_params(" << gcol(i) << "),\n"
+           << "    .pe_id = " << i << ", .expected = " << inR[i].size()
+           << ", .n_out = " << outR[i].size() << ",\n"
+           << "    .in_color_a = " << inC(i, 0) << ", .in_color_b = "
+           << inC(i, 1) << ", .in_color_c = " << inC(i, 2) << ",\n"
+           << "    .out_color_a = " << outC(i, 0) << ", .out_color_b = "
+           << outC(i, 1) << ", .out_color_c = " << outC(i, 2) << ",\n"
+           << "    .recv_ext_a = " << inE(i, 0) << ", .recv_ext_b = "
+           << inE(i, 1) << ", .recv_ext_c = " << inE(i, 2)
+           << ", .send_ext = " << (outRows[i] * outCols[i]) << ",\n"
+           << "  });\n";
+      }
+      // Trailing grid cells (the grid is WxH ≥ n) get an idle filler tile so
+      // every PE in the rectangle is programmed; a filler has no routes.
+      for (int p = n; p < W * H; ++p)
+        os << "  @set_tile_code(" << gcol(p) << ", " << growR(p, r)
+           << ", \"pe.csl\", .{\n"
+           << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n"
+           << "    .pe_id = " << p << ", .expected = 0, .n_out = 0,\n"
+           << "    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,\n"
+           << "    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,\n"
+           << "    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, "
+              ".send_ext = 1,\n"
+           << "  });\n";
     }
-    // Trailing grid cells (the grid is WxH ≥ n) get an idle filler tile so
-    // every PE in the rectangle is programmed; a filler has no routes.
-    for (int p = n; p < W * H; ++p)
-      os << "  @set_tile_code(" << gcol(p) << ", " << grow(p)
-         << ", \"pe.csl\", .{\n"
-         << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n"
-         << "    .pe_id = " << p << ", .expected = 0, .n_out = 0,\n"
-         << "    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,\n"
-         << "    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,\n"
-         << "    .recv_ext_a = 1, .recv_ext_b = 1, .recv_ext_c = 1, "
-            ".send_ext = 1,\n"
-         << "  });\n";
     // Each route's color: sourced at its producer, forwarded along the snake
-    // by the PEs in between, consumed at its destination.
-    for (int j = 0; j < R; ++j) {
-      std::string c = colorName(j);
-      os << "  @set_color_config(" << gcol(rSrc[j]) << ", " << grow(rSrc[j])
-         << ", " << c << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ "
-         << fwd(rSrc[j]) << " } } });\n";
-      for (int k = rSrc[j] + 1; k < rDst[j]; ++k)
-        os << "  @set_color_config(" << gcol(k) << ", " << grow(k) << ", "
-           << c << ", .{ .routes = .{ .rx = .{ " << bwd(k)
-           << " }, .tx = .{ " << fwd(k) << " } } });\n";
-      os << "  @set_color_config(" << gcol(rDst[j]) << ", " << grow(rDst[j])
-         << ", " << c << ", .{ .routes = .{ .rx = .{ " << bwd(rDst[j])
-         << " }, .tx = .{ RAMP } } });\n";
-    }
+    // by the PEs in between, consumed at its destination — on every band.
+    for (int r = 0; r < T; ++r)
+      for (int j = 0; j < R; ++j) {
+        std::string c = colorName(j);
+        os << "  @set_color_config(" << gcol(rSrc[j]) << ", "
+           << growR(rSrc[j], r)
+           << ", " << c << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ "
+           << fwd(rSrc[j]) << " } } });\n";
+        for (int k = rSrc[j] + 1; k < rDst[j]; ++k)
+          os << "  @set_color_config(" << gcol(k) << ", " << growR(k, r)
+             << ", " << c << ", .{ .routes = .{ .rx = .{ " << bwd(k)
+             << " }, .tx = .{ " << fwd(k) << " } } });\n";
+        os << "  @set_color_config(" << gcol(rDst[j]) << ", "
+           << growR(rDst[j], r)
+           << ", " << c << ", .{ .routes = .{ .rx = .{ " << bwd(rDst[j])
+           << " }, .tx = .{ RAMP } } });\n";
+      }
     for (const DistInfo &d : uniqDists)
       os << "  @export_name(\"" << d.name << "\", [*]f32, true);\n";
     os << "  @export_name(\"" << outName << "\", [*]f32, true);\n"
@@ -3403,25 +3449,40 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   std::string manifest;
   {
     llvm::raw_string_ostream os(manifest);
+    bool tiled = T > 1;
     os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"pipeline\",\n"
        << "  \"launch\": \"main\",\n  \"cslc_params\": \"\",\n"
-       << "  \"fabric_dims\": [" << (W + 9) << ", " << (H + 2) << "],\n"
+       << "  \"fabric_dims\": [" << (W + 9) << ", " << (H * T + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
-       << "  \"device_dtype\": \"f32\",\n  \"inputs\": [\n";
+       << "  \"device_dtype\": \"f32\",\n";
+    if (tiled)
+      os << "  \"tiles\": " << T << ",\n  \"band_height\": " << H << ",\n";
+    os << "  \"inputs\": [\n";
+    // An untiled program pins a tensor to PE [col,row]; a row-replicated one
+    // gives its band-relative [col,row] — the host expands over the T bands.
+    auto place = [&](int pe, bool rowTiled) {
+      if (tiled)
+        os << "\"tiling\": \"" << (rowTiled ? "rows" : "replicated")
+           << "\", \"col\": " << gcol(pe) << ", \"row\": " << grow(pe) << " }";
+      else
+        os << "\"pe\": [" << gcol(pe) << ", " << grow(pe) << "] }";
+    };
     for (size_t d = 0; d < dists.size(); ++d) {
       const DistInfo &di = dists[d];
-      os << "    { \"name\": \"" << di.name << "\", \"shape\": [" << di.r;
+      int64_t fullR = di.rowTiled ? di.r * T : di.r;
+      os << "    { \"name\": \"" << di.name << "\", \"shape\": [" << fullR;
       if (di.c)
         os << ", " << di.c;
-      os << "], \"dtype\": \"" << di.dtype << "\", \"pe\": [" << gcol(di.pe)
-         << ", " << grow(di.pe) << "] }"
-         << (d + 1 < dists.size() ? "," : "") << "\n";
+      os << "], \"dtype\": \"" << di.dtype << "\", ";
+      place(di.pe, di.rowTiled);
+      os << (d + 1 < dists.size() ? "," : "") << "\n";
     }
     os << "  ],\n  \"outputs\": [\n"
        << "    { \"name\": \"" << outName << "\", \"shape\": ["
-       << outRows[outPe] << ", " << outCols[outPe] << "], \"dtype\": \""
-       << outDtype << "\", \"pe\": [" << gcol(outPe) << ", " << grow(outPe)
-       << "] }\n  ]\n}\n";
+       << (outSharded[outPe] ? outRows[outPe] * T : outRows[outPe]) << ", "
+       << outCols[outPe] << "], \"dtype\": \"" << outDtype << "\", ";
+    place(outPe, outSharded[outPe]);
+    os << "\n  ]\n}\n";
   }
 
   EmitResult result;
@@ -3511,6 +3572,10 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     return failure();
   }
   if (tiles >= 2) {
+    // A uniformly row-sharded program composes onto T replica bands. A linear
+    // chain takes the streamlined linear composer; any other topology —
+    // fan-out, fan-in, residual, an arbitrary DAG — takes the generic graph
+    // composer, which row-replicates its boustrophedon placement.
     auto resolveR = [](Value v) -> Value {
       if (auto r = v.getDefiningOp<RouteOp>())
         return r.getSource();
@@ -3527,13 +3592,9 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
       if (in0 != rectRes(rects[i - 1]))
         linear = false;
     }
-    if (!linear) {
-      program.emitOpError("composer: row-sharded composition currently "
-                          "supports linear pipelines only (DESIGN.md §17.5 "
-                          "step 5)");
-      return failure();
-    }
-    return emitLinearPipeline(rects, ks, program, tiles);
+    if (linear)
+      return emitLinearPipeline(rects, ks, program, tiles);
+    return emitGraphPipeline(rects, ks, program, tiles);
   }
   // @gelu (a unary kernel) is handled only by the generic composer — the
   // specialised composers' stage models assume binary kernels.
