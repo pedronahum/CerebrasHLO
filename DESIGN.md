@@ -491,10 +491,14 @@ Xern graph becomes composed on-fabric CSL. A graph input shared by several ops
 yields one `fabric.dist` per consumer; the composer loads it onto each
 consuming PE and routes such a program to the generic graph composer. Examples:
 `p2_multiop` (a matmul→rmsnorm MLP-block fragment), `p2_shared`
-(`y = (A@B) + (A@C)`, with `A` shared), and `p2_ffn` (a transformer FFN block
-`y = gelu(x @ W1) @ W2`) run end to end from Xern MLIR. SDY sharding attributes
-are
-still ignored (spatial sharding is a later workstream). Remaining P2 item: the
+(`y = (A@B) + (A@C)`, with `A` shared), `p2_ffn` (a transformer FFN block
+`y = gelu(x @ W1) @ W2`), and `p2_ffn_bf16` (the same in bf16) run end to end
+from Xern MLIR. The front door preserves the tensor element type; a bf16
+dtensor routes the program to the generic composer, which records the
+per-tensor host dtype in the manifest while the device CSL stays f32 (§5.4 —
+bf16 is widened on-device, the runtime rounds at the host boundary). SDY
+sharding attributes are still ignored (spatial sharding is a later
+workstream). Remaining P2 item: the
 XERN-side dump hook above (a change in the `XERN/` repo, not this one).
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the

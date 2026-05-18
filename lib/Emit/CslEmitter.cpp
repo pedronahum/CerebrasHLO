@@ -2692,6 +2692,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     std::string name;
     int64_t r, c; // c == 0 for a 1-D dtensor
     int pe;
+    std::string dtype; // host dtype: "f32" or "bf16"
   };
   SmallVector<DistInfo> dists;
   SmallVector<std::string> op0(n), op1(n);
@@ -2735,9 +2736,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         *slot[k] = p == 0 ? "Cin_a" : "Cin_b";
       } else if (auto d = v.getDefiningOp<DistOp>()) {
         DTensorType t = dt(v);
+        std::string dty = hostDtypeOf(t.getElementType());
         DistInfo di{d.getName().str(),
                     t.getShape()[0],
-                    t.getShape().size() == 2 ? t.getShape()[1] : 0, i};
+                    t.getShape().size() == 2 ? t.getShape()[1] : 0, i,
+                    dty.empty() ? "f32" : dty};
         // One record per (name, PE): a graph input shared by ops on different
         // PEs is loaded onto each of them (host h2d targets each PE).
         bool seen = false;
@@ -2757,11 +2760,17 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   // ---- the single host output: the rectangle holding a fabric.collect ----
   int outPe = -1;
   std::string outName = "Y";
+  std::string outDtype = "f32";
   program.getBody().walk([&](CollectOp c) {
     int b = rectOf(c.getOperation());
     if (b >= 0) {
       outPe = b;
       outName = c.getName().str();
+      if (DTensorType t = dt(c.getValue())) {
+        std::string dty = hostDtypeOf(t.getElementType());
+        if (!dty.empty())
+          outDtype = dty;
+      }
     }
   });
   if (outPe < 0) {
@@ -3039,13 +3048,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       os << "    { \"name\": \"" << di.name << "\", \"shape\": [" << di.r;
       if (di.c)
         os << ", " << di.c;
-      os << "], \"dtype\": \"f32\", \"pe\": [" << di.pe << ", 0] }"
-         << (d + 1 < dists.size() ? "," : "") << "\n";
+      os << "], \"dtype\": \"" << di.dtype << "\", \"pe\": [" << di.pe
+         << ", 0] }" << (d + 1 < dists.size() ? "," : "") << "\n";
     }
     os << "  ],\n  \"outputs\": [\n"
        << "    { \"name\": \"" << outName << "\", \"shape\": ["
-       << outRows[outPe] << ", " << outCols[outPe]
-       << "], \"dtype\": \"f32\", \"pe\": [" << outPe << ", 0] }\n"
+       << outRows[outPe] << ", " << outCols[outPe] << "], \"dtype\": \""
+       << outDtype << "\", \"pe\": [" << outPe << ", 0] }\n"
        << "  ]\n}\n";
   }
 
@@ -3096,6 +3105,20 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
   for (KernelOp k : ks)
     if (k.getCallee() == "gelu")
       return emitGraphPipeline(rects, ks, program);
+  // A bf16 tensor anywhere routes the program to the generic composer — the
+  // specialised composers validate f32-only operands. (The device computes
+  // f32 regardless; bf16 is a host-boundary dtype, DESIGN §5.4.)
+  {
+    bool bf16 = false;
+    program.walk([&](Operation *op) {
+      for (Type t : op->getResultTypes())
+        if (auto d = dyn_cast<DTensorType>(t))
+          if (d.getElementType().isBF16())
+            bf16 = true;
+    });
+    if (bf16)
+      return emitGraphPipeline(rects, ks, program);
+  }
   // A graph input shared by ops on different rectangles (the same dist name
   // appearing in more than one rectangle) is handled only by the generic
   // composer — the specialised composers assume each rectangle's host inputs
