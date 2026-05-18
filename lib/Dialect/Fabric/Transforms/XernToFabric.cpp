@@ -138,7 +138,10 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     }
 
     auto dtensor = [&](xern::TensorType t) {
-      return DTensorType::get(ctx, t.getElementType(), staticShape(t));
+      // An unsharded dtensor (empty layout) — sharding is assigned later
+      // by the layout-aware passes (DESIGN.md §17).
+      return DTensorType::get(ctx, t.getElementType(), staticShape(t),
+                              /*layout=*/{});
     };
 
     OpBuilder b(ctx);

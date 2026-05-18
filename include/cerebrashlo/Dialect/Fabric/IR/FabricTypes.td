@@ -8,17 +8,25 @@ include "FabricDialect.td"
 //===----------------------------------------------------------------------===//
 
 def Fabric_DTensorType : Fabric_Type<"DTensor", "dtensor"> {
-  let summary = "A tensor resident on a PE rectangle.";
+  let summary = "A tensor distributed over a PE rectangle.";
   let description = [{
-    A logical tensor living on the wafer. The §5.1 strawman parameterises a
-    dtensor by element type, static shape, and a per-axis distribution
-    `layout`. P1 targets a single PE rectangle, where every axis is resident
-    in per-PE memory; the explicit `layout` attribute is introduced at P3 when
-    tensors span multiple PEs.
+    A logical tensor living on the wafer, parameterised by element type,
+    static shape, and a per-dimension shard `layout` (DESIGN.md §17, D14):
+    `layout[i]` is how many ways dimension `i` is split across the PE grid.
+    An empty layout — the assembly default — means **unsharded**: the tensor
+    is resident on a single PE (the P1 behaviour). A non-empty layout has the
+    same rank as the shape.
+
+    Examples: `!fabric.dtensor<f32, [64, 16]>` is unsharded;
+    `!fabric.dtensor<f32, [64, 16], shard [4, 1]>` splits the 64 rows across
+    four PEs.
   }];
   let parameters = (ins "::mlir::Type":$elementType,
-                        ArrayRefParameter<"int64_t">:$shape);
-  let assemblyFormat = "`<` $elementType `,` `[` $shape `]` `>`";
+                        ArrayRefParameter<"int64_t">:$shape,
+                        OptionalArrayRefParameter<"int64_t">:$layout);
+  let assemblyFormat =
+      "`<` $elementType `,` `[` $shape `]` "
+      "(`,` `shard` `[` $layout^ `]`)? `>`";
 }
 
 def Fabric_ColorType : Fabric_Type<"Color", "color"> {
