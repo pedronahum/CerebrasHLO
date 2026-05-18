@@ -14,7 +14,6 @@ endfunction()
 
 embed_csl_template(SpatialGemm ${PROJECT_SOURCE_DIR}/kernels/spatial_gemm)
 embed_csl_template(FlashAttention ${PROJECT_SOURCE_DIR}/kernels/flash_attention)
-embed_csl_template(Pipeline ${PROJECT_SOURCE_DIR}/kernels/pipeline)
 
 add_mlir_library(CerebrasHLOEmit
   CslEmitter.cpp

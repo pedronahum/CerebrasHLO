@@ -15,7 +15,6 @@
 #include "cerebrashlo/Emit/CslEmitter.h"
 
 #include "FlashAttention.h" // generated: kernels/flash_attention/ embedded
-#include "Pipeline.h"       // generated: kernels/pipeline/ embedded
 #include "SpatialGemm.h"    // generated: kernels/spatial_gemm/ embedded
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/SmallVector.h"
@@ -933,6 +932,172 @@ FailureOr<EmitResult> emitRmsNorm(ProgramOp program) {
 // Composed pipeline — a multi-rectangle program (B-2, DESIGN.md §3).
 //===----------------------------------------------------------------------===//
 
+//===----------------------------------------------------------------------===//
+// Composable kernel-body emitters (DESIGN.md §12.6 — the composed-CSL
+// generator). Each emits a `fn` computing one kernel over named buffers,
+// reusable by the composer to splice a kernel onto any PE rectangle.
+//===----------------------------------------------------------------------===//
+
+/// gemm: C = A @ B, over the program's `const M, K, N`.
+void emitGemmComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef A,
+                       StringRef B, StringRef C) {
+  os << "// stage body: gemm — " << C << " = " << A << " @ " << B << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, M)) |m| {\n"
+     << "    for (@range(i16, N)) |n| {\n"
+     << "      var acc: f32 = 0.0;\n"
+     << "      for (@range(i16, K)) |k| {\n"
+     << "        acc += " << A << "[m*K + k] * " << B << "[k*N + n];\n"
+     << "      }\n"
+     << "      " << C << "[m*N + n] = acc;\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// rmsnorm: Y = rmsnorm(X, gamma), with `rows` rows of `dim` elements.
+void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef G, StringRef Y, StringRef rows,
+                          StringRef dim) {
+  os << "// stage body: rmsnorm — " << Y << " = rmsnorm(" << X << ", " << G
+     << ")\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << ")) |r| {\n"
+     << "    var ss: f32 = 0.0;\n"
+     << "    for (@range(i16, " << dim << ")) |d| {\n"
+     << "      const x: f32 = " << X << "[r*" << dim << " + d];\n"
+     << "      ss += x * x;\n"
+     << "    }\n"
+     << "    const inv: f32 = math.invsqrt_f32(ss / @as(f32, " << dim
+     << ") + eps);\n"
+     << "    for (@range(i16, " << dim << ")) |d| {\n"
+     << "      " << Y << "[r*" << dim << " + d] = " << X << "[r*" << dim
+     << " + d] * inv * " << G << "[d];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// Generate the composed pipeline layout (a 2x1 grid with the stage-0 ->
+/// stage-1 routing color). Fixed structure; the kernels vary in pe.csl.
+std::string buildComposedPipelineLayoutCsl() {
+  return
+      "// CerebrasHLO composed pipeline layout — generated, do not edit.\n"
+      "param M: i16;\nparam K: i16;\nparam N: i16;\n\n"
+      "const send_color: color = @get_color(0);\n\n"
+      "const memcpy = @import_module(\"<memcpy/get_params>\", "
+      ".{ .width = 2, .height = 1 });\n\n"
+      "layout {\n"
+      "  @set_rectangle(2, 1);\n"
+      "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+      "    .memcpy_params = memcpy.get_params(0),\n"
+      "    .pe_id = 0, .M = M, .K = K, .N = N, .send_color = send_color,\n"
+      "  });\n"
+      "  @set_color_config(0, 0, send_color,\n"
+      "                    .{ .routes = .{ .rx = .{ RAMP }, "
+      ".tx = .{ EAST } } });\n"
+      "  @set_tile_code(1, 0, \"pe.csl\", .{\n"
+      "    .memcpy_params = memcpy.get_params(1),\n"
+      "    .pe_id = 1, .M = M, .K = K, .N = N, .send_color = send_color,\n"
+      "  });\n"
+      "  @set_color_config(1, 0, send_color,\n"
+      "                    .{ .routes = .{ .rx = .{ WEST }, "
+      ".tx = .{ RAMP } } });\n"
+      "  @export_name(\"A\", [*]f32, true);\n"
+      "  @export_name(\"B\", [*]f32, true);\n"
+      "  @export_name(\"G\", [*]f32, true);\n"
+      "  @export_name(\"Y\", [*]f32, true);\n"
+      "  @export_name(\"main\", fn()void);\n"
+      "}\n";
+}
+
+/// Generate the composed pipeline pe.csl: stage 0 (gemm) on PE 0 streams its
+/// result to stage 1 (rmsnorm) on PE 1. The route glue is fixed; the two
+/// stage bodies are spliced from the composable body emitters.
+std::string buildComposedPipelinePeCsl(int64_t, int64_t, int64_t) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO composed pipeline — generated, do not edit.\n"
+     << "// stage 0 (PE 0): gemm.  stage 1 (PE 1): rmsnorm.\n"
+     << "// The stage-0 result streams across the fabric into stage 1; it\n"
+     << "// never returns to the host (DESIGN.md §3, §12.6).\n\n"
+     << "param memcpy_params;\n"
+     << "param pe_id: i16;\n"
+     << "param M: i16;\n"
+     << "param K: i16;\n"
+     << "param N: i16;\n"
+     << "param send_color: color;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math    = @import_module(\"<math>\");\n\n"
+     << "const send_oq = @get_output_queue(2);\n"
+     << "const send_iq = @get_input_queue(2);\n"
+     << "const exit_task_id:   local_task_id = @get_local_task_id(9);\n"
+     << "const stage1_task_id: local_task_id = @get_local_task_id(10);\n"
+     << "const eps: f32 = 1.0e-5;\n\n"
+     << "var A = @zeros([M*K]f32);\n"
+     << "var B = @zeros([K*N]f32);\n"
+     << "var G = @zeros([N]f32);\n"
+     << "var Y = @zeros([M*N]f32);\n"
+     << "var C = @zeros([M*N]f32); // intermediate (stage-0 out / stage-1 in)\n\n"
+     << "var A_ptr: [*]f32 = &A;\n"
+     << "var B_ptr: [*]f32 = &B;\n"
+     << "var G_ptr: [*]f32 = &G;\n"
+     << "var Y_ptr: [*]f32 = &Y;\n\n";
+  emitGemmComputeFn(os, "stage0", "A", "B", "C");
+  os << "\n";
+  emitRmsNormComputeFn(os, "stage1", "C", "G", "Y", "M", "N");
+  os << "\n"
+     << "fn send_stage() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &C, .extent = M*N });\n"
+     << "  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+     << "                    .extent = M*N, .output_queue = send_oq\n"
+     << "                  } else .{\n"
+     << "                    .fabric_color = send_color, .extent = M*N,\n"
+     << "                    .output_queue = send_oq\n"
+     << "                  });\n"
+     << "  @fmovs(out_dsd, c_dsd, "
+        ".{ .async = true, .activate = exit_task_id });\n"
+     << "}\n\n"
+     << "fn recv_stage() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &C, .extent = M*N });\n"
+     << "  const in_dsd = @get_dsd(fabin_dsd, "
+        ".{ .extent = M*N, .input_queue = send_iq });\n"
+     << "  @fmovs(c_dsd, in_dsd, "
+        ".{ .async = true, .activate = stage1_task_id });\n"
+     << "}\n\n"
+     << "task stage1_task() void {\n"
+     << "  stage1();\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "task exit_task() void {\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "fn main() void {\n"
+     << "  if (pe_id == 0) {\n"
+     << "    stage0();\n"
+     << "    send_stage();\n"
+     << "  } else {\n"
+     << "    recv_stage();\n"
+     << "  }\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @bind_local_task(exit_task, exit_task_id);\n"
+     << "  @bind_local_task(stage1_task, stage1_task_id);\n"
+     << "  @initialize_queue(send_oq,\n"
+     << "                    if (@is_arch(\"wse3\")) .{ .color = send_color } "
+        "else .{});\n"
+     << "  @initialize_queue(send_iq, .{ .color = send_color });\n"
+     << "  @export_symbol(A_ptr, \"A\");\n"
+     << "  @export_symbol(B_ptr, \"B\");\n"
+     << "  @export_symbol(G_ptr, \"G\");\n"
+     << "  @export_symbol(Y_ptr, \"Y\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  return out;
+}
+
 std::string buildPipelineManifest(int64_t M, int64_t K, int64_t N) {
   std::string out;
   llvm::raw_string_ostream os(out);
@@ -1004,10 +1169,10 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
   int64_t M = a.getShape()[0], K = a.getShape()[1], N = b.getShape()[1];
 
   EmitResult result;
-  // The pipeline CSL is the embedded composed template, parameterised by
-  // cslc --params (D5 — composed kernel as a library template).
-  result.layoutCsl = kPipelineLayoutCsl;
-  result.peCsl = kPipelinePeCsl;
+  // Generate the composed CSL by splicing each stage's kernel body into the
+  // composed-program skeleton (DESIGN.md §12.6) — not a fixed template.
+  result.layoutCsl = buildComposedPipelineLayoutCsl();
+  result.peCsl = buildComposedPipelinePeCsl(M, K, N);
   result.manifestJson = buildPipelineManifest(M, K, N);
   result.sourcemapJson =
       std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
