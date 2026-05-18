@@ -3426,6 +3426,35 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     }
     ks.push_back(k);
   }
+  // The composer places each stage on one PE. A stage whose dtensors carry a
+  // non-trivial shard layout would need a PE *tile* the layout's size — and
+  // routes carrying the tensor in its distributed layout (DESIGN.md §17.5
+  // step 5). Multi-PE-tile composed stages are the remaining step-5
+  // increment; until then reject a sharded composed stage with a typed,
+  // source-mapped error rather than silently emitting an under-tiled program
+  // that ignores the layout the user (or layout-assignment) asked for.
+  {
+    LogicalResult layoutCheck = success();
+    program.walk([&](Operation *op) {
+      for (Value v : op->getResults()) {
+        auto d = dyn_cast<DTensorType>(v.getType());
+        if (!d)
+          continue;
+        int64_t tilePEs = 1;
+        for (int64_t s : d.getLayout())
+          tilePEs *= s;
+        if (tilePEs > 1) {
+          op->emitOpError("composer: a sharded stage layout needs a ")
+              << tilePEs
+              << "-PE tile — multi-PE-tile composed stages arrive at "
+                 "DESIGN.md §17.5 step 5";
+          layoutCheck = failure();
+        }
+      }
+    });
+    if (failed(layoutCheck))
+      return failure();
+  }
   // @gelu (a unary kernel) is handled only by the generic composer — the
   // specialised composers' stage models assume binary kernels.
   for (KernelOp k : ks)

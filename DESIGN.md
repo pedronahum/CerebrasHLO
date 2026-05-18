@@ -828,17 +828,29 @@ boundary.
 The redesign is staged so every step keeps the 17 examples and the fuzzer
 passing:
 
-1. **`dtensor` gains the layout parameter** (optional in the assembly; absent
-   = unsharded). No behaviour change — every existing program is unsharded.
-2. **`fabric.relayout`** op + a redist-legalisation pass; the emitter lowers a
-   `relayout` to spatial routing.
-3. **Layout-aware kernel emitters** — the row-tiled emitter generalises to
-   "emit kernel K for the layout on its operands"; `[1,1]` stays the scalar
-   single-PE path.
-4. **SDY → layout** in `--xern-to-fabric`; a layout-assignment pass fills the
-   rest and inserts `relayout`s.
-5. **The composer consumes layouts** — a stage occupies the PE tile its
-   layout implies; routes carry distributed tensors.
+1. **`dtensor` gains the layout parameter** — *done*. A third type parameter,
+   an `OptionalArrayRefParameter` shard `layout`; an empty layout is the
+   assembly default and means unsharded. No behaviour change.
+2. **`fabric.relayout`** op + a redist-legalisation pass — *done*. `relayout`
+   re-shards a dtensor on-fabric (verifier + identity folder);
+   `fabric-redist-legalize` drops identity relayouts and keeps real ones; the
+   emitter fails typed on a surviving relayout (spatial lowering = step 5).
+3. **Layout-aware kernel emitters** — *done*. The emitter selects the
+   row-tiled path from the `shard [T,1]` layout on the kernel's output
+   dtensor; a non-square `[T,1]` rect is the legacy selector; `[1,1]` /
+   unsharded stays the scalar single-PE path.
+4. **Layout assignment** — *done* (the CerebrasHLO half). `fabric-assign-layouts`
+   infers a `[T,1]` layout for a kernel on a `[T,1]` PE strip and makes it
+   explicit in the IR for step 3 to consume. **SDY → layout** in
+   `--xern-to-fabric` is the front-door half, gated on the XERN dump hook
+   (remaining P2 work).
+5. **The composer consumes layouts** — *in progress*. The composer is
+   layout-aware: a composed program with a sharded stage is a typed,
+   source-mapped error rather than a silent under-tiled compile. The
+   remaining increment is multi-PE-tile composed-stage codegen — a stage
+   occupies the PE tile its layout implies and routes carry distributed
+   tensors (the first concrete case: a linear pipeline whose stages share a
+   `[T,1]` layout becomes T independent rows, no inter-row relayout).
 
 Steps 1–2 are foundational and self-contained; 3–5 are where the two worlds
 merge. The current single-PE composer remains the fallback for `[1,1]`

@@ -13,5 +13,5 @@ config.test_exec_root = os.path.join(config.cerebras_hlo_obj_root, "test")
 llvm_config.use_default_substitutions()
 
 tool_dirs = [config.cerebras_hlo_tools_dir, config.llvm_tools_dir]
-tools = ["cerebras-hlo-opt", "cerebras-hlo-translate", "FileCheck"]
+tools = ["cerebras-hlo-opt", "cerebras-hlo-translate", "FileCheck", "not"]
 llvm_config.add_tool_substitutions(tools, tool_dirs)
