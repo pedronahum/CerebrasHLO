@@ -13,8 +13,10 @@ explains, it cannot be a clone of it.
 > `-translate`, the CSL emitter (kernel library: GEMM, attention, flash
 > attention, RMSNorm), the routing/scheduling/color-allocation passes, the
 > cslc driver + runtime. Multi-kernel composition (B) is under way — the
-> emitter composes a 2-rectangle `gemm→rmsnorm` pipeline. **§12.6 records the
-> required follow-up: a general arbitrary-topology composed-CSL generator.**
+> emitter *generates* composed N-stage linear pipelines (`@gemm|@attention →
+> @rmsnorm → …`, N ≥ 2, on a 1×N PE row). **§12.6 records progress and the
+> remaining follow-up: a fully-general arbitrary-topology composed-CSL
+> generator.**
 > Earlier decisions: D12 (Xern MLIR as textual interchange), D13 (color as an
 > allocator-set attribute). Review-response history is in §16.
 
@@ -517,21 +519,26 @@ small lift on top of inference.
 
 ### 12.6 Required follow-up — the general composed-CSL generator
 
-The §3 "whole-program assembler" is **only partially built**. Today the emitter
-composes a multi-rectangle program by *selecting a hand-tuned composed
-template* — currently the single `@gemm → @rmsnorm` pipeline
-(`kernels/pipeline`). This is the D5 kernel-library-anchored stance applied to
-*composed* kernels, and it does not scale: a template per kernel pair is
-combinatorial.
+The §3 "whole-program assembler" is **being built incrementally** toward a
+general, arbitrary-topology composed-CSL generator.
 
-**CerebrasHLO needs a general, arbitrary-topology composed-CSL generator** — an
-emitter pass that, given any multi-rectangle Fabric program (N kernels, an
-arbitrary route DAG, the placement/colors from P4), *generates* the composed
-multi-PE CSL: per-rectangle PE code spliced from each kernel's compute body,
-the `fabric.route`s lowered to colored fabric streams, the host↔PE I/O mapped.
-This requires refactoring each kernel emitter to produce a *composable compute
-body* (separate from its standalone-program wrapper) that the assembler can
-place on any PE rectangle and wire to routed colors.
+**Progress.** The emitter no longer selects hand-tuned composed templates; it
+*generates* composed CSL by splicing each kernel's *composable compute body*
+(`emitGemmComputeFn`, `emitRmsNormComputeFn`, `emitAttentionComputeFn`) onto a
+PE rectangle and wiring it to routed colors. As of the **N-stage linear
+pipeline** increment, `emitPipeline` composes any linear chain of
+`@gemm|@attention → @rmsnorm → … → @rmsnorm` (N ≥ 2 stages) onto a 1×N PE row
+with N−1 routed hop colors — one generated `pe.csl` whose `pe_id` selects the
+stage, an event-driven recv→stage→send chain, and per-PE host I/O. Examples:
+`p5_pipeline` (2-stage gemm), `p5_attn_pipeline` (2-stage attention),
+`p5_nstage` (3-stage). Adding a composable kernel is a body emitter + a branch.
+
+**Remaining.** The generator is still restricted to a *linear* chain (stage 0
+sets the shape; stages 1..N−1 are shape-preserving norms). The endgame is the
+**fully-general arbitrary-topology** generator: any multi-rectangle Fabric
+program (N kernels, an arbitrary route DAG, the placement/colors from P4),
+lowering each `fabric.route` to a colored fabric stream over a 2-D PE layout,
+with shape-threading across heterogeneous stages.
 
 This is the single largest piece of remaining compiler work and is a
 prerequisite for P5 (whole transformer blocks). It is tracked here as a

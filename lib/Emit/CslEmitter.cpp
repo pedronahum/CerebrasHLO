@@ -1019,29 +1019,39 @@ void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
 
 /// Generate the composed pipeline layout — a 2x1 grid with the stage-0 ->
 /// stage-1 routing color. `attn` selects the stage-0 kernel (gemm/attention).
-std::string buildComposedPipelineLayoutCsl(bool attn) {
+std::string buildComposedPipelineLayoutCsl(bool attn, int n) {
   std::string out;
   llvm::raw_string_ostream os(out);
-  os << "// CerebrasHLO composed pipeline layout — generated, do not edit.\n";
+  os << "// CerebrasHLO composed N-stage pipeline layout — generated.\n"
+     << "// " << n << " stages on a 1x" << n << " PE row, " << (n - 1)
+     << " routed hop color(s).\n";
   os << (attn ? "param Tq: i16;\nparam Tk: i16;\nparam D: i16;\n\n"
               : "param M: i16;\nparam K: i16;\nparam N: i16;\n\n");
   const char *tileParams =
       attn ? ".Tq = Tq, .Tk = Tk, .D = D" : ".M = M, .K = K, .N = N";
-  os << "const send_color: color = @get_color(0);\n\n"
-     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
-        ".{ .width = 2, .height = 1 });\n\n"
+  for (int j = 0; j < n - 1; ++j)
+    os << "const c" << j << ": color = @get_color(" << j << ");\n";
+  os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = "
+     << n << ", .height = 1 });\n\n"
      << "layout {\n"
-     << "  @set_rectangle(2, 1);\n";
-  for (int pe = 0; pe < 2; ++pe) {
+     << "  @set_rectangle(" << n << ", 1);\n";
+  for (int pe = 0; pe < n; ++pe) {
+    int recvC = pe > 0 ? pe - 1 : 0;
+    int sendC = pe < n - 1 ? pe : n - 2;
     os << "  @set_tile_code(" << pe << ", 0, \"pe.csl\", .{\n"
        << "    .memcpy_params = memcpy.get_params(" << pe << "),\n"
-       << "    .pe_id = " << pe << ", " << tileParams
-       << ", .send_color = send_color,\n"
+       << "    .pe_id = " << pe << ", " << tileParams << ",\n"
+       << "    .recv_color = c" << recvC << ", .send_color = c" << sendC
+       << ",\n"
        << "  });\n";
-    os << "  @set_color_config(" << pe << ", 0, send_color, .{ .routes = .{ "
-       << (pe == 0 ? ".rx = .{ RAMP }, .tx = .{ EAST }"
-                   : ".rx = .{ WEST }, .tx = .{ RAMP }")
-       << " } });\n";
+  }
+  // Each hop color is configured on its sender PE j and receiver PE j+1.
+  for (int j = 0; j < n - 1; ++j) {
+    os << "  @set_color_config(" << j << ", 0, c" << j
+       << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
+       << "  @set_color_config(" << (j + 1) << ", 0, c" << j
+       << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
   }
   if (attn)
     os << "  @export_name(\"Q\", [*]f32, true);\n"
@@ -1050,41 +1060,47 @@ std::string buildComposedPipelineLayoutCsl(bool attn) {
   else
     os << "  @export_name(\"A\", [*]f32, true);\n"
        << "  @export_name(\"B\", [*]f32, true);\n";
-  os << "  @export_name(\"G\", [*]f32, true);\n"
-     << "  @export_name(\"Y\", [*]f32, true);\n"
+  for (int i = 1; i < n; ++i)
+    os << "  @export_name(\"G" << i << "\", [*]f32, true);\n";
+  os << "  @export_name(\"Y\", [*]f32, true);\n"
      << "  @export_name(\"main\", fn()void);\n"
      << "}\n";
   return out;
 }
 
-/// Generate the composed pipeline pe.csl: stage 0 on PE 0 streams its result
-/// to stage 1 (rmsnorm) on PE 1. The route glue is fixed; the stage bodies
-/// are spliced from the composable body emitters. `attn` selects stage 0.
-std::string buildComposedPipelinePeCsl(bool attn) {
-  // The intermediate is [rows x dim]: gemm M x N, attention Tq x D.
+/// Generate the composed N-stage pipeline pe.csl: stage 0 (gemm/attention) on
+/// PE 0, rmsnorm stages 1..n-1 on PE 1..n-1, each stage's result streaming
+/// across the fabric to the next. One pe.csl for all PEs — `pe_id` selects the
+/// stage. The stage bodies are spliced from the composable body emitters.
+std::string buildComposedPipelinePeCsl(bool attn, int n) {
+  // The intermediate is [rows x dim]: gemm M x N, attention Tq x D; rmsnorm
+  // preserves it, so every stage 1..n-1 operates on [rows x dim].
   std::string rows = attn ? "Tq" : "M";
   std::string dim = attn ? "D" : "N";
   std::string inter = rows + "*" + dim;
 
   std::string out;
   llvm::raw_string_ostream os(out);
-  os << "// CerebrasHLO composed pipeline — generated, do not edit.\n"
+  os << "// CerebrasHLO composed N-stage pipeline — generated, do not edit.\n"
      << "// stage 0 (PE 0): " << (attn ? "attention" : "gemm")
-     << ".  stage 1 (PE 1): rmsnorm.\n"
-     << "// The stage-0 result streams across the fabric into stage 1; it\n"
-     << "// never returns to the host (DESIGN.md §3, §12.6).\n\n"
+     << ";  stages 1.." << (n - 1) << " (PE 1.." << (n - 1)
+     << "): rmsnorm.\n"
+     << "// Each stage's result streams across the fabric to the next; the\n"
+     << "// intermediates never return to the host (DESIGN.md §3, §12.6).\n\n"
      << "param memcpy_params;\n"
      << "param pe_id: i16;\n";
   os << (attn ? "param Tq: i16;\nparam Tk: i16;\nparam D: i16;\n"
               : "param M: i16;\nparam K: i16;\nparam N: i16;\n");
-  os << "param send_color: color;\n\n"
+  os << "param recv_color: color;\n"
+     << "param send_color: color;\n\n"
      << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
      << "const math    = @import_module(\"<math>\");\n\n"
      << "const send_oq = @get_output_queue(2);\n"
-     << "const send_iq = @get_input_queue(2);\n"
-     << "const exit_task_id:   local_task_id = @get_local_task_id(9);\n"
-     << "const stage1_task_id: local_task_id = @get_local_task_id(10);\n"
-     << "const eps: f32 = 1.0e-5;\n\n";
+     << "const recv_iq = @get_input_queue(2);\n"
+     << "const exit_task_id:  local_task_id = @get_local_task_id(9);\n"
+     << "const stage_task_id: local_task_id = @get_local_task_id(10);\n"
+     << "const eps: f32 = 1.0e-5;\n"
+     << "const LAST: i16 = " << (n - 1) << ";\n\n";
   if (attn)
     os << "var Q = @zeros([Tq*D]f32);\n"
        << "var K = @zeros([Tk*D]f32);\n"
@@ -1093,10 +1109,11 @@ std::string buildComposedPipelinePeCsl(bool attn) {
   else
     os << "var A = @zeros([M*K]f32);\n"
        << "var B = @zeros([K*N]f32);\n";
-  os << "var G = @zeros([" << dim << "]f32);\n"
-     << "var Y = @zeros([" << inter << "]f32);\n"
+  for (int i = 1; i < n; ++i)
+    os << "var G" << i << " = @zeros([" << dim << "]f32);\n";
+  os << "var Y = @zeros([" << inter << "]f32);\n"
      << "var C = @zeros([" << inter
-     << "]f32); // intermediate (stage-0 out / stage-1 in)\n\n";
+     << "]f32); // streamed intermediate (stage out / next stage in)\n\n";
   if (attn)
     os << "var Q_ptr: [*]f32 = &Q;\n"
        << "var K_ptr: [*]f32 = &K;\n"
@@ -1104,16 +1121,23 @@ std::string buildComposedPipelinePeCsl(bool attn) {
   else
     os << "var A_ptr: [*]f32 = &A;\n"
        << "var B_ptr: [*]f32 = &B;\n";
-  os << "var G_ptr: [*]f32 = &G;\n"
-     << "var Y_ptr: [*]f32 = &Y;\n\n";
+  for (int i = 1; i < n; ++i)
+    os << "var G" << i << "_ptr: [*]f32 = &G" << i << ";\n";
+  os << "var Y_ptr: [*]f32 = &Y;\n\n";
   if (attn)
     emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "C");
   else
     emitGemmComputeFn(os, "stage0", "A", "B", "C");
   os << "\n";
-  emitRmsNormComputeFn(os, "stage1", "C", "G", "Y", rows, dim);
-  os << "\n"
-     << "fn send_stage() void {\n"
+  // rmsnorm stages: middle stages normalise C in place; the last writes Y.
+  for (int i = 1; i < n; ++i) {
+    std::string g = "G" + std::to_string(i);
+    std::string outBuf = (i == n - 1) ? "Y" : "C";
+    emitRmsNormComputeFn(os, "stage" + std::to_string(i), "C", g, outBuf, rows,
+                         dim);
+    os << "\n";
+  }
+  os << "fn send_stage() void {\n"
      << "  const c_dsd = @get_dsd(mem1d_dsd, "
         ".{ .base_address = &C, .extent = "
      << inter << " });\n"
@@ -1133,13 +1157,21 @@ std::string buildComposedPipelinePeCsl(bool attn) {
         ".{ .base_address = &C, .extent = "
      << inter << " });\n"
      << "  const in_dsd = @get_dsd(fabin_dsd, .{ .extent = " << inter
-     << ", .input_queue = send_iq });\n"
+     << ", .input_queue = recv_iq });\n"
      << "  @fmovs(c_dsd, in_dsd, "
-        ".{ .async = true, .activate = stage1_task_id });\n"
+        ".{ .async = true, .activate = stage_task_id });\n"
      << "}\n\n"
-     << "task stage1_task() void {\n"
-     << "  stage1();\n"
-     << "  sys_mod.unblock_cmd_stream();\n"
+     << "task stage_task() void {\n";
+  // Dispatch: run this PE's rmsnorm stage, then forward or finish.
+  for (int i = 1; i < n; ++i)
+    os << (i == 1 ? "  if" : "  } else if") << " (pe_id == " << i << ") {\n"
+       << "    stage" << i << "();\n";
+  os << "  }\n"
+     << "  if (pe_id == LAST) {\n"
+     << "    sys_mod.unblock_cmd_stream();\n"
+     << "  } else {\n"
+     << "    send_stage();\n"
+     << "  }\n"
      << "}\n\n"
      << "task exit_task() void {\n"
      << "  sys_mod.unblock_cmd_stream();\n"
@@ -1154,11 +1186,11 @@ std::string buildComposedPipelinePeCsl(bool attn) {
      << "}\n\n"
      << "comptime {\n"
      << "  @bind_local_task(exit_task, exit_task_id);\n"
-     << "  @bind_local_task(stage1_task, stage1_task_id);\n"
+     << "  @bind_local_task(stage_task, stage_task_id);\n"
      << "  @initialize_queue(send_oq,\n"
      << "                    if (@is_arch(\"wse3\")) .{ .color = send_color } "
         "else .{});\n"
-     << "  @initialize_queue(send_iq, .{ .color = send_color });\n";
+     << "  @initialize_queue(recv_iq, .{ .color = recv_color });\n";
   if (attn)
     os << "  @export_symbol(Q_ptr, \"Q\");\n"
        << "  @export_symbol(K_ptr, \"K\");\n"
@@ -1166,16 +1198,19 @@ std::string buildComposedPipelinePeCsl(bool attn) {
   else
     os << "  @export_symbol(A_ptr, \"A\");\n"
        << "  @export_symbol(B_ptr, \"B\");\n";
-  os << "  @export_symbol(G_ptr, \"G\");\n"
-     << "  @export_symbol(Y_ptr, \"Y\");\n"
+  for (int i = 1; i < n; ++i)
+    os << "  @export_symbol(G" << i << "_ptr, \"G" << i << "\");\n";
+  os << "  @export_symbol(Y_ptr, \"Y\");\n"
      << "  @export_symbol(main);\n"
      << "}\n";
   return out;
 }
 
 /// gemm pipeline: d0,d1,d2 = M,K,N.  attention pipeline: d0,d1,d2 = Tq,Tk,D.
-/// The intermediate (and the rmsnorm stage) is [d0 x d2].
-std::string buildPipelineManifest(bool attn, int64_t d0, int64_t d1,
+/// The intermediate (and every rmsnorm stage) is [d0 x d2]. `n` is the stage
+/// count: stage 0's inputs land on PE 0, each rmsnorm stage i's gamma on PE i,
+/// the final Y comes back from PE n-1.
+std::string buildPipelineManifest(bool attn, int n, int64_t d0, int64_t d1,
                                   int64_t d2) {
   std::string out;
   llvm::raw_string_ostream os(out);
@@ -1189,7 +1224,9 @@ std::string buildPipelineManifest(bool attn, int64_t d0, int64_t d1,
   else
     os << "  \"cslc_params\": \"M:" << d0 << ",K:" << d1 << ",N:" << d2
        << "\",\n";
-  os << "  \"fabric_dims\": [11, 3],\n"
+  // A 1xN PE row plus the memcpy halo (offset 4 west, 5 east — as the 2-stage
+  // pipeline used [11,3] for n=2).
+  os << "  \"fabric_dims\": [" << (n + 9) << ", 3],\n"
      << "  \"fabric_offsets\": [4, 1],\n"
      << "  \"device_dtype\": \"f32\",\n"
      << "  \"inputs\": [\n";
@@ -1199,31 +1236,34 @@ std::string buildPipelineManifest(bool attn, int64_t d0, int64_t d1,
        << "    { \"name\": \"K\", \"shape\": [" << d1 << ", " << d2
        << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
        << "    { \"name\": \"V\", \"shape\": [" << d1 << ", " << d2
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n";
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
   else
     os << "    { \"name\": \"A\", \"shape\": [" << d0 << ", " << d1
        << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
        << "    { \"name\": \"B\", \"shape\": [" << d1 << ", " << d2
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n";
-  os << "    { \"name\": \"G\", \"shape\": [" << d2
-     << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n"
-     << "  ],\n"
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
+  for (int i = 1; i < n; ++i)
+    os << ",\n    { \"name\": \"G" << i << "\", \"shape\": [" << d2
+       << "], \"dtype\": \"f32\", \"pe\": [" << i << ", 0] }";
+  os << "\n  ],\n"
      << "  \"outputs\": [\n"
      << "    { \"name\": \"Y\", \"shape\": [" << d0 << ", " << d2
-     << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n"
+     << "], \"dtype\": \"f32\", \"pe\": [" << (n - 1) << ", 0] }\n"
      << "  ]\n}\n";
   return out;
 }
 
-/// Emit a composed on-fabric pipeline for a two-rectangle Fabric program.
-/// Stage 0 is @gemm or @attention; stage 1 is @rmsnorm. The stage-0 result
-/// streams across the fabric directly into rmsnorm — the composed CSL is
-/// generated by splicing the stage bodies (DESIGN.md §12.6).
+/// Emit a composed on-fabric N-stage linear pipeline for an N-rectangle
+/// Fabric program (N >= 2). Stage 0 is @gemm or @attention; stages 1..N-1 are
+/// @rmsnorm. Each stage's result streams across the fabric directly into the
+/// next — the composed CSL is generated by splicing the stage bodies onto a
+/// 1xN PE row with N-1 routed hop colors (DESIGN.md §12.6).
 FailureOr<EmitResult> emitPipeline(ProgramOp program) {
   SmallVector<RectOp> rects;
   program.getBody().walk([&](RectOp r) { rects.push_back(r); });
-  if (rects.size() != 2) {
-    program.emitOpError("pipeline emitter supports exactly two rectangles");
+  int n = static_cast<int>(rects.size());
+  if (n < 2) {
+    program.emitOpError("pipeline emitter needs at least two rectangles");
     return failure();
   }
   auto kernelOf = [](RectOp r) -> KernelOp {
@@ -1233,15 +1273,22 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
         found = k;
     return found;
   };
-  KernelOp k0 = kernelOf(rects[0]), k1 = kernelOf(rects[1]);
-  if (!k0 || !k1) {
-    program.emitOpError("each rectangle of a pipeline must contain a kernel");
-    return failure();
+  SmallVector<KernelOp> ks;
+  for (RectOp r : rects) {
+    KernelOp k = kernelOf(r);
+    if (!k) {
+      program.emitOpError("each rectangle of a pipeline must contain a kernel");
+      return failure();
+    }
+    ks.push_back(k);
   }
-  if (k1.getCallee() != "rmsnorm") {
-    program.emitOpError("pipeline stage 1 must be @rmsnorm");
-    return failure();
-  }
+  KernelOp k0 = ks[0];
+  // Stages 1..N-1 are rmsnorm (shape-preserving — keeps the pipeline linear).
+  for (int i = 1; i < n; ++i)
+    if (ks[i].getCallee() != "rmsnorm") {
+      ks[i].emitOpError("pipeline stages 1..N-1 must be @rmsnorm");
+      return failure();
+    }
   bool attn;
   if (k0.getCallee() == "gemm")
     attn = false;
@@ -1300,15 +1347,16 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
   EmitResult result;
   // Generate the composed CSL by splicing each stage's kernel body into the
   // composed-program skeleton (DESIGN.md §12.6) — not a fixed template.
-  result.layoutCsl = buildComposedPipelineLayoutCsl(attn);
-  result.peCsl = buildComposedPipelinePeCsl(attn);
-  result.manifestJson = buildPipelineManifest(attn, d0, d1, d2);
+  result.layoutCsl = buildComposedPipelineLayoutCsl(attn, n);
+  result.peCsl = buildComposedPipelinePeCsl(attn, n);
+  result.manifestJson = buildPipelineManifest(attn, n, d0, d1, d2);
   result.sourcemapJson =
       std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
                   "\"line\": 1, \"fabric_op\": \"fabric.program\", "
                   "\"fabric_loc\": \"") +
       jsonEscape(locStr(program)) + "\", \"detail\": \"pipeline " +
-      (attn ? "attention" : "gemm") + "->rmsnorm\" }\n  ]\n}\n";
+      (attn ? "attention" : "gemm") + "->rmsnorm x" +
+      std::to_string(n - 1) + "\" }\n  ]\n}\n";
   return result;
 }
 
