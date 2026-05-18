@@ -83,3 +83,5 @@ examples/p2_ffn_bf16/*.fabric.mlir
 
 examples/p2_transformer/csl/
 examples/p2_transformer/*.fabric.mlir
+
+examples/p3_tiled_gemm/csl/

@@ -614,6 +614,19 @@ specialised composers once the generic one matches their colour/queue economy.
 These are optimisations, not blockers — the general generator works today, and
 composes a whole transformer layer from Xern MLIR end to end.
 
+**Tiling (in progress).** Every composed stage so far runs on a single PE, so
+a tensor must fit one PE's memory — fine for the toy shapes here, not for real
+model dimensions. Tiling splits a tensor across a strip of PEs. Increment 1 is
+done: the **row-tiled gemm** — a single-rectangle `@gemm` on a non-square
+`fabric.rect shape [T, 1]` is emitted by `emitRowTiledGemm` as T independent
+gemms on a 1×T PE strip, the M rows split T ways. A is distributed row-wise, B
+replicated, C gathered — driven by `tiling` fields (`"rows"` / `"replicated"`)
+the emitter writes into the manifest; there is no inter-PE routing.
+`p3_tiled_gemm` runs a 64×16 GEMM across 4 PEs. Remaining tiling increments:
+row-tiled rmsnorm/elementwise; the contraction dimension (SUMMA-style); and
+making a *composer stage* occupy a PE tile rather than one cell — which is
+where tiling meets the route distribute/gather.
+
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most
 of the project's risk, so their exit criteria are the most concrete in this doc.
