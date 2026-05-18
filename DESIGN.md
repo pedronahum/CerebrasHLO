@@ -468,11 +468,13 @@ has been lowered to TileIR or StableHLO** — the module is still Xern + SDY ops
 TileIR for `@kernel_impl` kernels is a separate AST→TileIR transform and never
 appears in this pipeline, so there is nothing to bypass.
 
-**A dump hook is needed in XERN.** `xernc` exposes `dump` (Xern MLIR with *no*
-passes) and `--xat-dump-after=<xatlib-pass>`, but no xatlib pass sits exactly at
-the post-`ManualComputation` boundary. A small XERN-side change — a
-`xernc lower --emit=xern-mlir` / `--stop-after=manual-computation` that prints
-the module at the interception point — is a **P2 work item**.
+**The dump hook — landed in XERN.** `xernc lower --stop-after=manual-computation`
+halts the lowering pipeline right after `ManualComputationPass` and prints the
+module as Xern MLIR in **generic op form** (`"dialect.op"(operands) <{attrs}>`)
+— the dialect-agnostic interchange the importer below parses without linking
+XernDialect. Verified front to back: `examples/00_matmul.xern` → `xernc` dump
+→ `--xern-to-fabric` → `cerebras-hlo-translate` → CSL → `cslc` → a compiled
+WSE artifact. (On the XERN side, on the `xern-cerebras` branch.)
 
 **The import dialect.** To parse the dumped Xern MLIR, CerebrasHLO registers a
 CerebrasHLO-side mirror of the Xern op/type subset it needs — `!xern.tensor`
