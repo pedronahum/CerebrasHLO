@@ -12,8 +12,9 @@
 //   xern.add       -> @add        (2 operands)
 //   xern.attention -> @attention  (3 operands)
 //
-// A graph input (a `xern.kernel` block argument) becomes a `fabric.dist`; each
-// must feed exactly one op (a shared input would need one dist per consumer).
+// A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
+// each rectangle that consumes it; an input shared by several ops yields one
+// dist per consumer (same name) — the composer loads it onto each PE.
 // Named indices collapse to static shapes; SDY sharding attributes are ignored.
 //
 //===----------------------------------------------------------------------===//

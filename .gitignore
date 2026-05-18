@@ -71,3 +71,6 @@ examples/p5_graph/csl/
 # multi-op P2 example: generated CSL and lowered IR
 examples/p2_multiop/csl/
 examples/p2_multiop/*.fabric.mlir
+
+examples/p2_shared/csl/
+examples/p2_shared/*.fabric.mlir

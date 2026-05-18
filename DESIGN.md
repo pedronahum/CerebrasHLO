@@ -487,10 +487,13 @@ library — `xern.contract → @gemm`, `xern.rmsnorm → @rmsnorm`, `xern.add �
 `xern.attention → @attention`; graph inputs (kernel block arguments) become
 `fabric.dist` host-ingest ops. The lowered program flows straight through route
 insertion and the composer, so an arbitrary supported Xern graph becomes
-composed on-fabric CSL. `examples/p2_multiop` runs a matmul→rmsnorm MLP-block
-fragment end to end from Xern MLIR. SDY sharding attributes are still ignored
-(spatial sharding is a later workstream). Remaining P2 item: the XERN-side dump
-hook above (a change in the `XERN/` repo, not this one).
+composed on-fabric CSL. A graph input shared by several ops yields one
+`fabric.dist` per consumer; the composer loads it onto each consuming PE and
+routes such a program to the generic graph composer. Examples: `p2_multiop`
+(a matmul→rmsnorm MLP-block fragment) and `p2_shared` (`y = (A@B) + (A@C)`,
+with `A` shared) run end to end from Xern MLIR. SDY sharding attributes are
+still ignored (spatial sharding is a later workstream). Remaining P2 item: the
+XERN-side dump hook above (a change in the `XERN/` repo, not this one).
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.

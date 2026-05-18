@@ -2682,9 +2682,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         DistInfo di{d.getName().str(),
                     t.getShape()[0],
                     t.getShape().size() == 2 ? t.getShape()[1] : 0, i};
+        // One record per (name, PE): a graph input shared by ops on different
+        // PEs is loaded onto each of them (host h2d targets each PE).
         bool seen = false;
         for (DistInfo &e : dists)
-          if (e.name == di.name)
+          if (e.name == di.name && e.pe == di.pe)
             seen = true;
         if (!seen)
           dists.push_back(di);
@@ -2709,6 +2711,19 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   if (outPe < 0) {
     program.emitOpError("graph composer needs a fabric.collect output");
     return failure();
+  }
+
+  // One record per distinct dist name — for buffer/export declarations (a
+  // shared input has the same buffer on every PE). `dists` keeps the per-PE
+  // entries, which the manifest needs so the host loads each consuming PE.
+  SmallVector<DistInfo> uniqDists;
+  for (const DistInfo &d : dists) {
+    bool seen = false;
+    for (const DistInfo &u : uniqDists)
+      if (u.name == d.name)
+        seen = true;
+    if (!seen)
+      uniqDists.push_back(d);
   }
 
   int64_t maxElems = 1;
@@ -2763,7 +2778,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       os << "  @set_color_config(" << rDst[j] << ", 0, c" << j
          << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
     }
-    for (const DistInfo &d : dists)
+    for (const DistInfo &d : uniqDists)
       os << "  @export_name(\"" << d.name << "\", [*]f32, true);\n";
     os << "  @export_name(\"" << outName << "\", [*]f32, true);\n"
        << "  @export_name(\"main\", fn()void);\n"
@@ -2800,7 +2815,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "const recv_a_task_id: local_task_id = @get_local_task_id(10);\n"
        << "const recv_b_task_id: local_task_id = @get_local_task_id(11);\n"
        << "const eps: f32 = 1.0e-5;\n\n";
-    for (const DistInfo &d : dists) {
+    for (const DistInfo &d : uniqDists) {
       os << "var " << d.name << " = @zeros([";
       if (d.c)
         os << (d.r * d.c);
@@ -2813,7 +2828,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "var Cout  = @zeros([" << maxElems << "]f32);\n"
        << "var arrived: i16 = 0;\n"
        << "var done: i16 = 0;\n\n";
-    for (const DistInfo &d : dists)
+    for (const DistInfo &d : uniqDists)
       os << "var " << d.name << "_ptr: [*]f32 = &" << d.name << ";\n";
     os << "var Cout_ptr: [*]f32 = &Cout;\n\n";
     // one stage fn per rectangle.
@@ -2923,7 +2938,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "    @initialize_queue(oq3,\n"
        << "      if (@is_arch(\"wse3\")) .{ .color = out_color_b } else .{});\n"
        << "  }\n";
-    for (const DistInfo &d : dists)
+    for (const DistInfo &d : uniqDists)
       os << "  @export_symbol(" << d.name << "_ptr, \"" << d.name << "\");\n";
     os << "  @export_symbol(Cout_ptr, \"" << outName << "\");\n"
        << "  @export_symbol(main);\n"
@@ -2995,6 +3010,25 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
       return failure();
     }
     ks.push_back(k);
+  }
+  // A graph input shared by ops on different rectangles (the same dist name
+  // appearing in more than one rectangle) is handled only by the generic
+  // composer — the specialised composers assume each rectangle's host inputs
+  // are independent.
+  {
+    SmallVector<std::pair<std::string, int>> distRect;
+    bool shared = false;
+    for (int i = 0; i < n; ++i)
+      for (Operation &op : rects[i].getBody().front())
+        if (auto d = dyn_cast<DistOp>(op)) {
+          std::string nm = d.getName().str();
+          for (auto &pr : distRect)
+            if (pr.first == nm && pr.second != i)
+              shared = true;
+          distRect.push_back({nm, i});
+        }
+    if (shared)
+      return emitGraphPipeline(rects, ks, program);
   }
   // Classify the topology from the dataflow: which value feeds each stage.
   // Cross-rectangle uses pass through fabric.route ops (inserted before the
