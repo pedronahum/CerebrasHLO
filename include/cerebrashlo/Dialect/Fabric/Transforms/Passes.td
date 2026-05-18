@@ -26,6 +26,23 @@ def FabricRouteInsertion
   }];
 }
 
+def FabricAssignLayouts
+    : Pass<"fabric-assign-layouts", "::cerebrashlo::fabric::ProgramOp"> {
+  let summary = "Make dtensor shard layouts explicit (DESIGN.md §17.5 step 4).";
+  let description = [{
+    A layout-assignment pass — the classic XLA/IREE pattern. Where XERN's SDY
+    sharding has not already fixed a layout (SDY ingestion is the front-door
+    half, gated on the XERN dump hook), this pass infers one from the
+    rectangle geometry: a kernel on a `[T,1]` PE strip has its M output rows
+    split T ways, so every dtensor with M leading rows — the row-tiled
+    operands and the result — gains a `shard [T,1]` layout; weights and other
+    non-row operands stay unsharded. The layout becomes explicit in the IR,
+    which the layout-aware emitter (§17.5 step 3) then consumes. Rectangles
+    that are not `[T,1]` strips are left unsharded — the pass is a no-op on
+    the single-PE and square-rect programs.
+  }];
+}
+
 def FabricRedistLegalize
     : Pass<"fabric-redist-legalize", "::cerebrashlo::fabric::ProgramOp"> {
   let summary = "Legalise dtensor re-layouts (DESIGN.md §17.3).";

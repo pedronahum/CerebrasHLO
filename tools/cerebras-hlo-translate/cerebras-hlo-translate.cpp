@@ -58,6 +58,8 @@ int main(int argc, char **argv) {
   // whose pipeline windows do not overlap (DESIGN.md §5.3, §12.6).
   PassManager pm(&context);
   pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
+      cerebrashlo::fabric::createFabricAssignLayouts());
+  pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
       cerebrashlo::fabric::createFabricRedistLegalize());
   pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
       cerebrashlo::fabric::createFabricRouteInsertion());

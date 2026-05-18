@@ -1,4 +1,5 @@
 add_mlir_dialect_library(CerebrasHLOFabricTransforms
+  AssignLayouts.cpp
   ColorAllocation.cpp
   Placement.cpp
   RedistLegalize.cpp
