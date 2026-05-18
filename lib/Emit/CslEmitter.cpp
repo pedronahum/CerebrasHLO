@@ -745,6 +745,189 @@ FailureOr<EmitResult> emitFlashAttention(ProgramOp program) {
   return result;
 }
 
+//===----------------------------------------------------------------------===//
+// @rmsnorm — single-PE RMS normalisation (DESIGN.md §6).
+//===----------------------------------------------------------------------===//
+
+struct RmsNormSpec {
+  int64_t rows = 0, d = 0;
+  std::string xName, gName, yName;
+  std::string kernelLoc;
+};
+
+/// Match @rmsnorm(X, gamma) -> Y on a 1x1 rectangle: X[Rows,D] f32, a 1-D
+/// gamma[D] f32, output Y[Rows,D] f32.
+FailureOr<RmsNormSpec> matchRmsNorm(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) {
+    program.emitOpError("rmsnorm emitter supports exactly one fabric.rect");
+    return failure();
+  }
+  RectOp rect = rects.front();
+  if (!rect.getOrigin()) {
+    rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
+    return failure();
+  }
+  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
+    rect.emitOpError("P3 rmsnorm emitter supports only a 1x1 rectangle");
+    return failure();
+  }
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op))
+      kernel = k;
+  if (!kernel || kernel.getInputs().size() != 2 ||
+      kernel.getOutputs().size() != 1) {
+    rect.emitOpError("@rmsnorm expects 2 inputs (X, gamma) and 1 output");
+    return failure();
+  }
+  auto x = dyn_cast<DTensorType>(kernel.getInputs()[0].getType());
+  auto g = dyn_cast<DTensorType>(kernel.getInputs()[1].getType());
+  auto y = dyn_cast<DTensorType>(kernel.getOutputs()[0].getType());
+  if (!x || !g || !y || !x.getElementType().isF32() ||
+      !g.getElementType().isF32() || !y.getElementType().isF32()) {
+    kernel.emitOpError("@rmsnorm operands must be f32 dtensors");
+    return failure();
+  }
+  if (x.getShape().size() != 2 || y.getShape().size() != 2 ||
+      g.getShape().size() != 1) {
+    kernel.emitOpError("@rmsnorm expects X[Rows,D], gamma[D] -> Y[Rows,D]");
+    return failure();
+  }
+  int64_t rows = x.getShape()[0], d = x.getShape()[1];
+  if (g.getShape()[0] != d || y.getShape()[0] != rows ||
+      y.getShape()[1] != d) {
+    kernel.emitOpError("@rmsnorm operand shapes are inconsistent");
+    return failure();
+  }
+  auto distX = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto distG = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  if (!distX || !distG) {
+    kernel.emitOpError("@rmsnorm inputs must come from fabric.dist");
+    return failure();
+  }
+  CollectOp collectY;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u))
+      collectY = c;
+  if (!collectY) {
+    kernel.emitOpError("@rmsnorm output must be consumed by fabric.collect");
+    return failure();
+  }
+  RmsNormSpec s;
+  s.rows = rows;
+  s.d = d;
+  s.xName = distX.getName().str();
+  s.gName = distG.getName().str();
+  s.yName = collectY.getName().str();
+  s.kernelLoc = locStr(kernel);
+  return s;
+}
+
+std::string buildRmsNormPeCsl(const RmsNormSpec &s) {
+  const std::string &X = s.xName, &G = s.gName, &Y = s.yName;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO P3 emitted kernel — generated, do not edit.\n"
+     << "// Source: fabric.kernel @rmsnorm on a 1x1 PE rectangle.\n"
+     << "// Y[r,:] = X[r,:] / sqrt(mean(X[r,:]^2) + eps) * gamma.\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math = @import_module(\"<math>\");\n\n"
+     << "const Rows: i16 = " << s.rows << ";\n"
+     << "const D:    i16 = " << s.d << ";\n"
+     << "const eps:  f32 = 1.0e-5;\n\n"
+     << "var " << X << ": [Rows*D]f32;\n"
+     << "var " << G << ": [D]f32;\n"
+     << "var " << Y << ": [Rows*D]f32;\n\n"
+     << "var " << X << "_ptr: [*]f32 = &" << X << ";\n"
+     << "var " << G << "_ptr: [*]f32 = &" << G << ";\n"
+     << "var " << Y << "_ptr: [*]f32 = &" << Y << ";\n\n"
+     << "fn main() void {\n"
+     << "  for (@range(i16, Rows)) |r| {\n"
+     << "    // mean of squares over the row\n"
+     << "    var ss: f32 = 0.0;\n"
+     << "    for (@range(i16, D)) |d| {\n"
+     << "      const x: f32 = " << X << "[r*D + d];\n"
+     << "      ss += x * x;\n"
+     << "    }\n"
+     << "    const inv: f32 = math.invsqrt_f32(ss / @as(f32, D) + eps);\n"
+     << "    for (@range(i16, D)) |d| {\n"
+     << "      " << Y << "[r*D + d] = " << X << "[r*D + d] * inv * " << G
+     << "[d];\n"
+     << "    }\n"
+     << "  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << X << "_ptr, \"" << X << "\");\n"
+     << "  @export_symbol(" << G << "_ptr, \"" << G << "\");\n"
+     << "  @export_symbol(" << Y << "_ptr, \"" << Y << "\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildRmsNormLayoutCsl(const RmsNormSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO P3 emitted layout — generated, do not edit.\n"
+     << "// Source: fabric.program / fabric.rect (1x1).\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", .{\n"
+     << "  .width = 1,\n  .height = 1,\n});\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n  });\n\n"
+     << "  @export_name(\"" << s.xName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.gName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.yName << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildRmsNormManifest(const RmsNormSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"rmsnorm\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"grid\": [1, 1],\n"
+     << "  \"fabric_dims\": [8, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n"
+     << "    { \"name\": \"" << s.xName << "\", \"shape\": [" << s.rows << ", "
+     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.gName << "\", \"shape\": [" << s.d
+     << "], \"dtype\": \"f32\" }\n"
+     << "  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"" << s.yName << "\", \"shape\": [" << s.rows << ", "
+     << s.d << "], \"dtype\": \"f32\" }\n"
+     << "  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitRmsNorm(ProgramOp program) {
+  FailureOr<RmsNormSpec> s = matchRmsNorm(program);
+  if (failed(s))
+    return failure();
+  EmitResult result;
+  result.peCsl = buildRmsNormPeCsl(*s);
+  result.layoutCsl = buildRmsNormLayoutCsl(*s);
+  result.manifestJson = buildRmsNormManifest(*s);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(s->kernelLoc) + "\", \"detail\": \"rmsnorm\" }\n  ]\n}\n";
+  return result;
+}
+
 } // namespace
 
 FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
@@ -762,6 +945,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     return emitAttention(program);
   if (callee == "flash_attention")
     return emitFlashAttention(program);
+  if (callee == "rmsnorm")
+    return emitRmsNorm(program);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }
