@@ -759,3 +759,87 @@ mirrored here at the project owner's request):
 | 3b. §10 bypass depends on body preservation | §10 tightened: interception strictly precedes TileIR lowering, so the body is always intact — nothing to bypass or save |
 | 3c. Observability soft criteria | §12 P1 row: concrete UX gate added |
 | 3d. No testing strategy | New §12.5 |
+
+---
+
+## 17. The layout-aware redesign (D14)
+
+P1–P4 and the composer were built on a deliberate simplification: **every
+`dtensor` is resident on one PE**, and a composed stage occupies a single PE.
+That got the toolchain end to end — a transformer layer compiles from Xern
+MLIR — but it is a performance ceiling, and it has split the project into two
+worlds that should be one:
+
+- **Composed programs** — flexible (arbitrary route DAGs, all five kernels,
+  bf16, a 2-D layout) but every stage is one PE; a stage cannot use the
+  fabric.
+- **Standalone spatial kernels** — the `spatial_gemm` SUMMA saturates a P×P
+  tile, but it is not composable.
+
+Row tiling (a `fabric.rect shape [T,1]` strip) bridges the two for one kernel
+at a time. That is a patch, not a model. **D14: the distribution of a tensor
+becomes a first-class property of the IR, and every operator is spatial over
+distributed tensors.** Tiling stops being a mode; it is the model, and the
+`[1,1]` single-PE placement is just its degenerate case.
+
+### 17.1 Layout in the type
+
+`!fabric.dtensor` gains a **layout**: a per-dimension shard vector the same
+rank as the shape, `layout[i]` = how many ways dimension *i* is split across
+the PE grid. `[1,1]` is unsharded (a tensor resident on one PE — the P1
+behaviour, and the default when the layout is absent). `[T,1]` is the
+row-tiled strip; `[Tr,Tc]` is a 2-D output tiling. This is D9 ("layout in the
+types") finally cashed in — the `.td` for `Fabric_DTensorType` already
+reserved the word.
+
+### 17.2 SDY is the source of truth
+
+CerebrasHLO intercepts Xern MLIR **after `LowerShardingToSdy`** (§10) — by
+design, the SDY sharding attributes are present at the interception point.
+XERN has *already decided* how every tensor is sharded across its mesh. The
+front door currently discards that. It should not: `--xern-to-fabric` reads
+the SDY attributes and lowers them to the `dtensor` layout. Where XERN has not
+sharded a tensor, a **layout-assignment pass** infers one.
+
+### 17.3 Spatial kernels and layout assignment
+
+Each kernel template is compiled to operate on sharded `dtensor`s in place —
+there is no separate "tiled kernel." A **layout-assignment / propagation
+pass** (the classic XLA/IREE pattern) chooses each intermediate's layout so a
+producer and its consumer agree; where they genuinely cannot, it inserts an
+explicit **`fabric.relayout`** op — a *spatial* routing op, never a host
+gather. The composer then routes intermediates between stages **in their
+distributed layout** — an activation stays spread on the fabric from producer
+to consumer; there is no gather-to-a-point and re-scatter at every stage
+boundary.
+
+### 17.4 Why this maximises both axes
+
+- **Performance** — every operator uses a tile of PEs; activations stay
+  distributed on-fabric across the whole program; host↔device traffic is just
+  the true inputs and outputs; re-layout happens only where unavoidable, and
+  on-fabric when it does. The whole program is one spatial dataflow.
+- **Flexibility** — it *subsumes* the special cases: composed DAGs, standalone
+  kernels, and row / 2-D / contraction tiling are all just different layouts
+  of one model, driven by XERN's own sharding decisions.
+
+### 17.5 Migration — incremental, the project stays green
+
+The redesign is staged so every step keeps the 17 examples and the fuzzer
+passing:
+
+1. **`dtensor` gains the layout parameter** (optional in the assembly; absent
+   = unsharded). No behaviour change — every existing program is unsharded.
+2. **`fabric.relayout`** op + a redist-legalisation pass; the emitter lowers a
+   `relayout` to spatial routing.
+3. **Layout-aware kernel emitters** — the row-tiled emitter generalises to
+   "emit kernel K for the layout on its operands"; `[1,1]` stays the scalar
+   single-PE path.
+4. **SDY → layout** in `--xern-to-fabric`; a layout-assignment pass fills the
+   rest and inserts `relayout`s.
+5. **The composer consumes layouts** — a stage occupies the PE tile its
+   layout implies; routes carry distributed tensors.
+
+Steps 1–2 are foundational and self-contained; 3–5 are where the two worlds
+merge. The current single-PE composer remains the fallback for `[1,1]`
+programs throughout, so nothing regresses.
