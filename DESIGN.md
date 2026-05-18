@@ -845,15 +845,18 @@ passing:
    `--xern-to-fabric` is the front-door half, gated on the XERN dump hook
    (remaining P2 work).
 5. **The composer consumes layouts** — *in progress*. The composer reads
-   each program's shard layouts. A uniformly `shard [T,1]` linear pipeline
-   composes onto an NxT PE grid — T independent row-replicated copies, each
-   running the chain on rows/T rows, the streamed intermediate on-fabric
-   within each row and no inter-row routing (`examples/p5_tiled_pipeline`).
-   Sharding the row-replicated composer cannot place — a trailing-dimension
-   shard, mixed row factors, or a non-linear sharded topology — is a typed,
-   source-mapped error. The remaining increments are non-linear sharded
-   topologies and genuine on-fabric `relayout` between stages of differing
-   layout.
+   each program's shard layouts. A uniformly `shard [T,1]` program composes
+   onto T independent row-replicated PE bands, each running the whole graph
+   on rows/T rows with the intermediates on-fabric within the band and no
+   inter-band routing. A linear chain takes the streamlined linear composer
+   (`examples/p5_tiled_pipeline`); every non-linear topology — fan-out,
+   fan-in, residual, an arbitrary DAG — takes the generic graph composer,
+   which row-replicates its boustrophedon placement into a `Wx(H*T)` grid
+   (`examples/p5_tiled_residual`). Both verified end-to-end on the WSE-3
+   simulator. Sharding the composer cannot place — a trailing-dimension
+   shard or mixed row factors — is a typed, source-mapped error. The
+   remaining increment is genuine on-fabric `relayout` between stages of
+   differing layout (a re-shard, not pure row replication).
 
 Steps 1–2 are foundational and self-contained; 3–5 are where the two worlds
 merge. The current single-PE composer remains the fallback for `[1,1]`
