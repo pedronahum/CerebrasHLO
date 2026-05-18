@@ -37,3 +37,6 @@ examples/p3_flash_attention/csl/
 
 # P3 rmsnorm generated CSL
 examples/p3_rmsnorm/csl/
+
+# cslc place-and-route temp dirs
+wio_flows_tmpdir.*/
