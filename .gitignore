@@ -43,3 +43,6 @@ wio_flows_tmpdir.*/
 
 # B-2 pipeline generated CSL
 examples/p5_pipeline/csl/
+
+# attention-pipeline generated CSL
+examples/p5_attn_pipeline/csl/
