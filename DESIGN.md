@@ -1,6 +1,6 @@
 # CerebrasHLO — Design Document
 
-**Status:** Draft v0.4 — P0 and P1 complete; P2 in progress
+**Status:** Draft v0.6 — P0–P4 complete; multi-kernel composition (B) under way
 **Last updated:** 2026-05-17
 **Repository:** `/Users/pedro/programming/CerebrasHLO` (standalone, sibling to `XERN/` and `MetalHLO/`)
 
@@ -9,12 +9,14 @@ program and executes it on the Cerebras Wafer-Scale Engine (WSE-2 / WSE-3). It
 is the Cerebras analogue of `MetalHLO` (StableHLO → Apple Metal) — but, as §3
 explains, it cannot be a clone of it.
 
-> **v0.4 note.** P0 and P1 are implemented (see the repo: the Fabric dialect,
-> `cerebras-hlo-opt`/`-translate`, the CSL emitter, the cslc driver + runtime,
-> and the f32/bf16 GEMM vertical slice). This revision pins the P2 Xern MLIR
-> **interception point** (§10) and records **D12** — Xern MLIR is consumed as a
-> textual interchange format, not by linking XERN's libraries. Earlier
-> review-response history is in §16.
+> **v0.6 note.** P0–P4 are implemented: the Fabric dialect, `cerebras-hlo-opt`/
+> `-translate`, the CSL emitter (kernel library: GEMM, attention, flash
+> attention, RMSNorm), the routing/scheduling/color-allocation passes, the
+> cslc driver + runtime. Multi-kernel composition (B) is under way — the
+> emitter composes a 2-rectangle `gemm→rmsnorm` pipeline. **§12.6 records the
+> required follow-up: a general arbitrary-topology composed-CSL generator.**
+> Earlier decisions: D12 (Xern MLIR as textual interchange), D13 (color as an
+> allocator-set attribute). Review-response history is in §16.
 
 ---
 
@@ -512,6 +514,28 @@ small lift on top of inference.
 | **P4** | Composition: routing & color allocation | Given pre-placed `fabric.kernel`s with declared rectangle/color/DSD interfaces, **construct routes and allocate colors under the 24-color constraint** (§5.3); pipeline scheduling. **Not** auto-placement. Color exhaustion is a typed, source-mapped error |
 | **P5** | Scale-up + **training workstream** | Whole transformer blocks on the wafer; stateful Fabric IR + multi-step runtime (D10/§11); weight residency and host↔fabric sync |
 | **(out of v1)** | StableHLO + PJRT front door | **Deferred (D4).** Revisit only after the Xern MLIR path runs a real model on hardware |
+
+### 12.6 Required follow-up — the general composed-CSL generator
+
+The §3 "whole-program assembler" is **only partially built**. Today the emitter
+composes a multi-rectangle program by *selecting a hand-tuned composed
+template* — currently the single `@gemm → @rmsnorm` pipeline
+(`kernels/pipeline`). This is the D5 kernel-library-anchored stance applied to
+*composed* kernels, and it does not scale: a template per kernel pair is
+combinatorial.
+
+**CerebrasHLO needs a general, arbitrary-topology composed-CSL generator** — an
+emitter pass that, given any multi-rectangle Fabric program (N kernels, an
+arbitrary route DAG, the placement/colors from P4), *generates* the composed
+multi-PE CSL: per-rectangle PE code spliced from each kernel's compute body,
+the `fabric.route`s lowered to colored fabric streams, the host↔PE I/O mapped.
+This requires refactoring each kernel emitter to produce a *composable compute
+body* (separate from its standalone-program wrapper) that the assembler can
+place on any PE rectangle and wire to routed colors.
+
+This is the single largest piece of remaining compiler work and is a
+prerequisite for P5 (whole transformer blocks). It is tracked here as a
+first-class requirement, not an optional optimization.
 
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most
