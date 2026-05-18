@@ -2817,21 +2817,52 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   }
   auto colorName = [&](int j) { return "c" + std::to_string(rColor[j]); };
 
+  // 2-D placement: rect i sits at snake position i on a WxH boustrophedon
+  // grid — even rows run left-to-right, odd rows right-to-left, so rect i+1 is
+  // always physically adjacent to rect i (its east/west neighbour mid-row, its
+  // south neighbour at a row turn). The route topology is therefore unchanged
+  // from the 1-D case; only the per-hop compass direction varies.
+  int W = 1;
+  while (W * W < n)
+    ++W;
+  int H = (n + W - 1) / W;
+  auto gcol = [&](int p) {
+    int row = p / W, within = p % W;
+    return (row % 2 == 0) ? within : (W - 1 - within);
+  };
+  auto grow = [&](int p) { return p / W; };
+  // Direction from PE i to PE i+1 along the snake.
+  auto fwd = [&](int i) -> std::string {
+    if ((i + 1) / W == i / W)
+      return (i / W) % 2 == 0 ? "EAST" : "WEST";
+    return "SOUTH";
+  };
+  // Direction PE i receives the snake stream from (opposite of fwd(i-1)).
+  auto bwd = [&](int i) -> std::string {
+    std::string f = fwd(i - 1);
+    if (f == "EAST")
+      return "WEST";
+    if (f == "WEST")
+      return "EAST";
+    return "NORTH";
+  };
+
   // ================= layout.csl =================
   std::string layout;
   {
     llvm::raw_string_ostream os(layout);
     os << "// CerebrasHLO generic graph-composed pipeline layout — generated.\n"
-       << "// " << n << " rectangles on a 1x" << n << " PE row, " << R
-       << " route(s), " << distinctColors.size()
+       << "// " << n << " rectangles on a " << W << "x" << H
+       << " PE grid (boustrophedon), " << R << " route(s), "
+       << distinctColors.size()
        << " fabric color(s) (DESIGN.md §5.3, §12.6).\n";
     for (int v : distinctColors)
       os << "const c" << v << ": color = @get_color(" << v << ");\n";
     os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
           ".{ .width = "
-       << n << ", .height = 1 });\n\n"
+       << W << ", .height = " << H << " });\n\n"
        << "layout {\n"
-       << "  @set_rectangle(" << n << ", 1);\n";
+       << "  @set_rectangle(" << W << ", " << H << ");\n";
     for (int i = 0; i < n; ++i) {
       std::string inca = inR[i].size() >= 1 ? colorName(inR[i][0]) : "c0";
       std::string incb = inR[i].size() >= 2 ? colorName(inR[i][1]) : "c0";
@@ -2839,8 +2870,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       std::string outcb = outR[i].size() >= 2 ? colorName(outR[i][1]) : "c0";
       int64_t rea = inR[i].size() >= 1 ? rElems[inR[i][0]] : 1;
       int64_t reb = inR[i].size() >= 2 ? rElems[inR[i][1]] : 1;
-      os << "  @set_tile_code(" << i << ", 0, \"pe.csl\", .{\n"
-         << "    .memcpy_params = memcpy.get_params(" << i << "),\n"
+      os << "  @set_tile_code(" << gcol(i) << ", " << grow(i)
+         << ", \"pe.csl\", .{\n"
+         << "    .memcpy_params = memcpy.get_params(" << gcol(i) << "),\n"
          << "    .pe_id = " << i << ", .expected = " << inR[i].size()
          << ", .n_out = " << outR[i].size() << ",\n"
          << "    .in_color_a = " << inca << ", .in_color_b = " << incb
@@ -2851,17 +2883,31 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
          << ", .send_ext = " << (outRows[i] * outCols[i]) << ",\n"
          << "  });\n";
     }
-    // each route's color: driven east by its source, forwarded by the PEs in
-    // between, consumed at its destination.
+    // Trailing grid cells (the grid is WxH ≥ n) get an idle filler tile so
+    // every PE in the rectangle is programmed; a filler has no routes.
+    for (int p = n; p < W * H; ++p)
+      os << "  @set_tile_code(" << gcol(p) << ", " << grow(p)
+         << ", \"pe.csl\", .{\n"
+         << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n"
+         << "    .pe_id = " << p << ", .expected = 0, .n_out = 0,\n"
+         << "    .in_color_a = c0, .in_color_b = c0, "
+            ".out_color_a = c0, .out_color_b = c0,\n"
+         << "    .recv_ext_a = 1, .recv_ext_b = 1, .send_ext = 1,\n"
+         << "  });\n";
+    // Each route's color: sourced at its producer, forwarded along the snake
+    // by the PEs in between, consumed at its destination.
     for (int j = 0; j < R; ++j) {
       std::string c = colorName(j);
-      os << "  @set_color_config(" << rSrc[j] << ", 0, " << c
-         << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n";
+      os << "  @set_color_config(" << gcol(rSrc[j]) << ", " << grow(rSrc[j])
+         << ", " << c << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ "
+         << fwd(rSrc[j]) << " } } });\n";
       for (int k = rSrc[j] + 1; k < rDst[j]; ++k)
-        os << "  @set_color_config(" << k << ", 0, " << c
-           << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ EAST } } });\n";
-      os << "  @set_color_config(" << rDst[j] << ", 0, " << c
-         << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
+        os << "  @set_color_config(" << gcol(k) << ", " << grow(k) << ", "
+           << c << ", .{ .routes = .{ .rx = .{ " << bwd(k)
+           << " }, .tx = .{ " << fwd(k) << " } } });\n";
+      os << "  @set_color_config(" << gcol(rDst[j]) << ", " << grow(rDst[j])
+         << ", " << c << ", .{ .routes = .{ .rx = .{ " << bwd(rDst[j])
+         << " }, .tx = .{ RAMP } } });\n";
     }
     for (const DistInfo &d : uniqDists)
       os << "  @export_name(\"" << d.name << "\", [*]f32, true);\n";
@@ -3040,7 +3086,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     llvm::raw_string_ostream os(manifest);
     os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"pipeline\",\n"
        << "  \"launch\": \"main\",\n  \"cslc_params\": \"\",\n"
-       << "  \"fabric_dims\": [" << (n + 9) << ", 3],\n"
+       << "  \"fabric_dims\": [" << (W + 9) << ", " << (H + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n  \"inputs\": [\n";
     for (size_t d = 0; d < dists.size(); ++d) {
@@ -3048,14 +3094,15 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       os << "    { \"name\": \"" << di.name << "\", \"shape\": [" << di.r;
       if (di.c)
         os << ", " << di.c;
-      os << "], \"dtype\": \"" << di.dtype << "\", \"pe\": [" << di.pe
-         << ", 0] }" << (d + 1 < dists.size() ? "," : "") << "\n";
+      os << "], \"dtype\": \"" << di.dtype << "\", \"pe\": [" << gcol(di.pe)
+         << ", " << grow(di.pe) << "] }"
+         << (d + 1 < dists.size() ? "," : "") << "\n";
     }
     os << "  ],\n  \"outputs\": [\n"
        << "    { \"name\": \"" << outName << "\", \"shape\": ["
        << outRows[outPe] << ", " << outCols[outPe] << "], \"dtype\": \""
-       << outDtype << "\", \"pe\": [" << outPe << ", 0] }\n"
-       << "  ]\n}\n";
+       << outDtype << "\", \"pe\": [" << gcol(outPe) << ", " << grow(outPe)
+       << "] }\n  ]\n}\n";
   }
 
   EmitResult result;

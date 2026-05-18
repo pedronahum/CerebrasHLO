@@ -545,12 +545,17 @@ turns an arbitrary `fabric.route` DAG into composed on-fabric CSL, plus four
 topology-specialised composers kept as fast paths for the common shapes.
 
 **The generic graph composer** (`emitGraphPipeline`) is the general case. It
-places rect *i* on PE *i* (program order, so every route flows east), assigns
-one color per `fabric.route`, and emits each PE's recv/kernel/send generically:
-a PE receives its incoming routes (a 2-way barrier when it has two), runs its
-kernel body, and sends its result on each outgoing route; a color is forwarded
-through the PEs between its endpoints. Kernels are `@gemm`/`@rmsnorm`/`@add`
-(binary) and `@gelu` (unary); each PE has ≤2 incoming and ≤2 outgoing routes.
+places rect *i* at snake position *i* on a W×H **boustrophedon** PE grid
+(W ≈ √n; even rows run left-to-right, odd rows right-to-left), so rect *i*+1 is
+always physically adjacent to rect *i* — the program order still maps to a
+contiguous path, just one that turns at row ends. It assigns one color per
+`fabric.route` and emits each PE's recv/kernel/send generically: a PE receives
+its incoming routes (a 2-way barrier when it has two), runs its kernel body,
+and sends its result on each outgoing route; a color is forwarded along the
+snake by the PEs between its endpoints (EAST/WEST within a row, SOUTH at a
+turn). Trailing grid cells get idle filler tiles. Kernels are
+`@gemm`/`@rmsnorm`/`@add` (binary) and `@gelu` (unary); each PE has ≤2 incoming
+and ≤2 outgoing routes.
 It handles arbitrary DAGs — e.g. `p5_graph`, two stacked residual blocks
 (5 rectangles, 6 routes), and `p2_ffn`, an FFN block from Xern MLIR. Any
 multi-rectangle program that the specialised composers below do not match
@@ -596,12 +601,13 @@ inclusive at the consumer endpoint — two routes that merely touch at one PE
 (one ends there, the next begins there) still conflict, since they share that
 PE's colour config. Example: `p5_graph`'s 6 routes compose with 4 colours.
 
-**Remaining.** The generic composer still lays out on a 1-D PE row with a
-≤2-in/≤2-out degree bound, and uses its own program-order placement rather
-than the `fabric-placement` pass's. The refinements still open: a 2-D PE
-layout; consuming `fabric-placement`'s result; and retiring the specialised
-composers once the generic one matches their colour/queue economy. These are
-optimisations, not blockers — the general generator works today.
+**Remaining.** The generic composer lays out on a 2-D boustrophedon grid but
+with a ≤2-in/≤2-out degree bound, and uses its own snake placement rather than
+the `fabric-placement` pass's. The refinements still open: consuming
+`fabric-placement`'s result (a real placement that minimises route length
+rather than the fixed snake); lifting the degree bound; and retiring the
+specialised composers once the generic one matches their colour/queue economy.
+These are optimisations, not blockers — the general generator works today.
 
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most
