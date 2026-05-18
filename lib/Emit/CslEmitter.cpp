@@ -945,28 +945,43 @@ FailureOr<EmitResult> emitRmsNorm(ProgramOp program) {
 void emitGemmComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef A,
                        StringRef B, StringRef C, StringRef M, StringRef K,
                        StringRef N) {
-  os << "// stage body: gemm — " << C << " = " << A << " @ " << B << "\n"
+  // C[m,:] = sum_k A[m,k] * B[k,:] — the contraction is a chain of fmac
+  // ops, each a whole row of B scaled by a scalar of A (the N dimension is
+  // done by the tensor engine, not a scalar loop).
+  os << "// stage body: gemm — " << C << " = " << A << " @ " << B
+     << "  (DSD fmac over the row)\n"
      << "fn " << fn << "() void {\n"
+     << "  var c_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << C
+     << ", .extent = " << N << " });\n"
      << "  for (@range(i16, " << M << ")) |m| {\n"
-     << "    for (@range(i16, " << N << ")) |n| {\n"
-     << "      var acc: f32 = 0.0;\n"
-     << "      for (@range(i16, " << K << ")) |k| {\n"
-     << "        acc += " << A << "[m*" << K << " + k] * " << B << "[k*" << N
-     << " + n];\n"
-     << "      }\n"
-     << "      " << C << "[m*" << N << " + n] = acc;\n"
+     << "    var b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << B
+     << ", .extent = " << N << " });\n"
+     << "    @fmuls(c_dsd, " << A << "[m*" << K << "], b_dsd);\n"
+     << "    var k: i16 = 1;\n"
+     << "    while (k < " << K << ") : (k += 1) {\n"
+     << "      b_dsd = @increment_dsd_offset(b_dsd, " << N << ", f32);\n"
+     << "      @fmacs(c_dsd, c_dsd, b_dsd, " << A << "[m*" << K << " + k]);\n"
      << "    }\n"
+     << "    c_dsd = @increment_dsd_offset(c_dsd, " << N << ", f32);\n"
      << "  }\n"
      << "}\n";
 }
 
-/// rmsnorm: Y = rmsnorm(X, gamma), with `rows` rows of `dim` elements.
+/// rmsnorm: Y = rmsnorm(X, gamma), with `rows` rows of `dim` elements. The
+/// per-row output rescale (Y = X * inv * gamma) is two whole-row DSD ops; the
+/// sum-of-squares stays a scalar reduction.
 void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                           StringRef G, StringRef Y, StringRef rows,
                           StringRef dim) {
   os << "// stage body: rmsnorm — " << Y << " = rmsnorm(" << X << ", " << G
-     << ")\n"
+     << ")  (DSD rescale)\n"
      << "fn " << fn << "() void {\n"
+     << "  var x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << X
+     << ", .extent = " << dim << " });\n"
+     << "  var y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << Y
+     << ", .extent = " << dim << " });\n"
+     << "  const g_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << G
+     << ", .extent = " << dim << " });\n"
      << "  for (@range(i16, " << rows << ")) |r| {\n"
      << "    var ss: f32 = 0.0;\n"
      << "    for (@range(i16, " << dim << ")) |d| {\n"
@@ -975,10 +990,10 @@ void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "    }\n"
      << "    const inv: f32 = math.invsqrt_f32(ss / @as(f32, " << dim
      << ") + eps);\n"
-     << "    for (@range(i16, " << dim << ")) |d| {\n"
-     << "      " << Y << "[r*" << dim << " + d] = " << X << "[r*" << dim
-     << " + d] * inv * " << G << "[d];\n"
-     << "    }\n"
+     << "    @fmuls(y_dsd, inv, x_dsd);   // Y[r,:] = inv * X[r,:]\n"
+     << "    @fmuls(y_dsd, y_dsd, g_dsd); // Y[r,:] *= gamma\n"
+     << "    x_dsd = @increment_dsd_offset(x_dsd, " << dim << ", f32);\n"
+     << "    y_dsd = @increment_dsd_offset(y_dsd, " << dim << ", f32);\n"
      << "  }\n"
      << "}\n";
 }
@@ -1022,15 +1037,21 @@ void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
      << "}\n";
 }
 
-/// add: O[rows,cols] = X + Y, elementwise — the join body of a fan-in.
+/// add: O[rows,cols] = X + Y, elementwise — the join body of a fan-in. One
+/// whole-buffer DSD add.
 void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                       StringRef Y, StringRef O, StringRef rows,
                       StringRef cols) {
-  os << "// stage body: add — " << O << " = " << X << " + " << Y << "\n"
+  os << "// stage body: add — " << O << " = " << X << " + " << Y
+     << "  (DSD)\n"
      << "fn " << fn << "() void {\n"
-     << "  for (@range(i16, " << rows << "*" << cols << ")) |i| {\n"
-     << "    " << O << "[i] = " << X << "[i] + " << Y << "[i];\n"
-     << "  }\n"
+     << "  const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << X
+     << ", .extent = " << rows << "*" << cols << " });\n"
+     << "  const y_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << Y
+     << ", .extent = " << rows << "*" << cols << " });\n"
+     << "  const o_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << O
+     << ", .extent = " << rows << "*" << cols << " });\n"
+     << "  @fadds(o_dsd, x_dsd, y_dsd);\n"
      << "}\n";
 }
 

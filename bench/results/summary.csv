@@ -5,4 +5,4 @@ attention_single_pe,318330,14,8x3
 attention_spatial_16pe,582040,44,11x6
 flash_attention_16pe,894645,44,11x6
 rmsnorm_single_pe,61679,14,8x3
-pipeline_gemm_rmsnorm,144029,17,11x3
+pipeline_gemm_rmsnorm,43221,17,11x3

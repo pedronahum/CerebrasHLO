@@ -21,7 +21,12 @@ snapshot.
 | `attention_spatial_16pe` (64×32, row-parallel) | 582,040 | 44 | 11×6 |
 | `flash_attention_16pe` (64×32, on-fabric two-pass) | 894,645 | 44 | 11×6 |
 | `rmsnorm_single_pe` (16×32) | 61,679 | 14 | 8×3 |
-| `pipeline_gemm_rmsnorm` (16×16, composed) | 144,029 | 17 | 11×3 |
+| `pipeline_gemm_rmsnorm` (16×16, composed) | 43,221 | 17 | 11×3 |
+
+The composed `pipeline_gemm_rmsnorm` was **144,029 cycles** when the composer's
+kernel bodies were scalar triple-loops; rewriting them to DSD tensor-engine ops
+(the contraction is a chain of whole-row `@fmacs`) brought it to **43,221** —
+a **3.3× speedup** at this size, and the gap widens with the tensor width.
 
 ## Honest caveats
 
