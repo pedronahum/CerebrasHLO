@@ -484,14 +484,16 @@ of N operations into an N-rectangle Fabric program: one `fabric.rect` +
 `fabric.kernel` per op, with each op's result threaded into the rectangles that
 consume it. The supported ops map operand-order-preserving onto the kernel
 library — `xern.contract → @gemm`, `xern.rmsnorm → @rmsnorm`, `xern.add → @add`,
-`xern.attention → @attention`; graph inputs (kernel block arguments) become
-`fabric.dist` host-ingest ops. The lowered program flows straight through route
-insertion and the composer, so an arbitrary supported Xern graph becomes
-composed on-fabric CSL. A graph input shared by several ops yields one
-`fabric.dist` per consumer; the composer loads it onto each consuming PE and
-routes such a program to the generic graph composer. Examples: `p2_multiop`
-(a matmul→rmsnorm MLP-block fragment) and `p2_shared` (`y = (A@B) + (A@C)`,
-with `A` shared) run end to end from Xern MLIR. SDY sharding attributes are
+`xern.gelu → @gelu`, `xern.attention → @attention`; graph inputs (kernel block
+arguments) become `fabric.dist` host-ingest ops. The lowered program flows
+straight through route insertion and the composer, so an arbitrary supported
+Xern graph becomes composed on-fabric CSL. A graph input shared by several ops
+yields one `fabric.dist` per consumer; the composer loads it onto each
+consuming PE and routes such a program to the generic graph composer. Examples:
+`p2_multiop` (a matmul→rmsnorm MLP-block fragment), `p2_shared`
+(`y = (A@B) + (A@C)`, with `A` shared), and `p2_ffn` (a transformer FFN block
+`y = gelu(x @ W1) @ W2`) run end to end from Xern MLIR. SDY sharding attributes
+are
 still ignored (spatial sharding is a later workstream). Remaining P2 item: the
 XERN-side dump hook above (a change in the `XERN/` repo, not this one).
 
@@ -543,9 +545,10 @@ places rect *i* on PE *i* (program order, so every route flows east), assigns
 one color per `fabric.route`, and emits each PE's recv/kernel/send generically:
 a PE receives its incoming routes (a 2-way barrier when it has two), runs its
 kernel body, and sends its result on each outgoing route; a color is forwarded
-through the PEs between its endpoints. Kernels are `@gemm`/`@rmsnorm`/`@add`;
-each PE has ≤2 incoming and ≤2 outgoing routes. It handles arbitrary DAGs —
-e.g. `p5_graph`, two stacked residual blocks (5 rectangles, 6 routes). Any
+through the PEs between its endpoints. Kernels are `@gemm`/`@rmsnorm`/`@add`
+(binary) and `@gelu` (unary); each PE has ≤2 incoming and ≤2 outgoing routes.
+It handles arbitrary DAGs — e.g. `p5_graph`, two stacked residual blocks
+(5 rectangles, 6 routes), and `p2_ffn`, an FFN block from Xern MLIR. Any
 multi-rectangle program that the specialised composers below do not match
 falls through to it.
 

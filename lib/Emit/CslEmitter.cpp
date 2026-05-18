@@ -1071,6 +1071,21 @@ void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// gelu: Y[rows,cols] = gelu(X), elementwise. CSL <math> has `sig` but no
+/// `exp`/`tanh`, so this uses the sigmoid approximation gelu(x) = x·σ(1.702·x)
+/// — a per-element scalar pass (no whole-vector form for σ).
+void emitGeluComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                       StringRef Y, StringRef rows, StringRef cols) {
+  os << "// stage body: gelu — " << Y << " = gelu(" << X
+     << ")  [x*sig(1.702x)]\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << "*" << cols << ")) |i| {\n"
+     << "    const x: f32 = " << X << "[i];\n"
+     << "    " << Y << "[i] = x * math.sig(1.702 * x);\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -2683,8 +2698,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
-    if (callee != "gemm" && callee != "rmsnorm" && callee != "add") {
-      Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add");
+    if (callee != "gemm" && callee != "rmsnorm" && callee != "add" &&
+        callee != "gelu") {
+      Ks[i].emitOpError(
+          "graph composer kernels must be @gemm/@rmsnorm/@add/@gelu");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -2694,8 +2711,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     }
     outRows[i] = ot.getShape()[0];
     outCols[i] = ot.getShape()[1];
-    if (Ks[i].getInputs().size() != 2) {
-      Ks[i].emitOpError("graph composer kernels expect 2 inputs");
+    // gelu is unary (one operand); the rest take two.
+    unsigned arity = callee == "gelu" ? 1 : 2;
+    if (Ks[i].getInputs().size() != arity) {
+      Ks[i].emitOpError("graph composer kernel arity mismatch");
       return failure();
     }
     if (callee == "gemm") {
@@ -2705,7 +2724,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     // map each operand to a buffer: a route -> Cin_a/Cin_b (by incoming slot),
     // a dist -> the dist's host buffer.
     std::string *slot[2] = {&op0[i], &op1[i]};
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < (int)arity; ++k) {
       Value v = Ks[i].getInputs()[k];
       int j = routeOfVal(v);
       if (j >= 0) {
@@ -2901,6 +2920,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitRmsNormComputeFn(os, fn, op0[i], op1[i], "Cout",
                              std::to_string(outRows[i]),
                              std::to_string(outCols[i]));
+      else if (callee == "gelu")
+        emitGeluComputeFn(os, fn, op0[i], "Cout",
+                          std::to_string(outRows[i]),
+                          std::to_string(outCols[i]));
       else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),
@@ -3068,6 +3091,11 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     }
     ks.push_back(k);
   }
+  // @gelu (a unary kernel) is handled only by the generic composer — the
+  // specialised composers' stage models assume binary kernels.
+  for (KernelOp k : ks)
+    if (k.getCallee() == "gelu")
+      return emitGraphPipeline(rects, ks, program);
   // A graph input shared by ops on different rectangles (the same dist name
   // appearing in more than one rectangle) is handled only by the generic
   // composer — the specialised composers assume each rectangle's host inputs

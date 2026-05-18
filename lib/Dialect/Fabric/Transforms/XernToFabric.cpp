@@ -54,9 +54,20 @@ StringRef calleeFor(StringRef xernName) {
     return "rmsnorm";
   if (xernName == "xern.add")
     return "add";
+  if (xernName == "xern.gelu")
+    return "gelu";
   if (xernName == "xern.attention")
     return "attention";
   return "";
+}
+
+/// Operand count of a Fabric kernel (gelu is unary; attention is ternary).
+unsigned arityFor(StringRef callee) {
+  if (callee == "gelu")
+    return 1;
+  if (callee == "attention")
+    return 3;
+  return 2;
 }
 
 struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
@@ -109,7 +120,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
             << "' (expected contract/rmsnorm/add/attention)";
         return signalPassFailure();
       }
-      unsigned arity = callee == "attention" ? 3 : 2;
+      unsigned arity = arityFor(callee);
       if (o->getNumOperands() != arity || o->getNumResults() != 1) {
         o->emitError("P2 importer: ")
             << callee << " expects " << arity << " operands and 1 result";

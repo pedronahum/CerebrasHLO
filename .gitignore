@@ -74,3 +74,6 @@ examples/p2_multiop/*.fabric.mlir
 
 examples/p2_shared/csl/
 examples/p2_shared/*.fabric.mlir
+
+examples/p2_ffn/csl/
+examples/p2_ffn/*.fabric.mlir
