@@ -1,0 +1,5 @@
+{
+  "entries": [
+    { "file": "pe.csl", "line": 1, "fabric_op": "fabric.relayout", "fabric_loc": "loc(\"examples/p3_relayout/relayout.mlir\":11:10)", "detail": "on-fabric gather [4,1] -> []" }
+  ]
+}

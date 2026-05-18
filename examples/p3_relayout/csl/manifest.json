@@ -1,0 +1,16 @@
+{
+  "arch": "wse3",
+  "kernel": "relayout_gather",
+  "launch": "main",
+  "cslc_params": "",
+  "fabric_dims": [13, 3],
+  "fabric_offsets": [4, 1],
+  "device_dtype": "f32",
+  "tiles": 4,
+  "inputs": [
+    { "name": "X", "shape": [64, 16], "dtype": "f32", "tiling": "rows" }
+  ],
+  "outputs": [
+    { "name": "X", "shape": [64, 16], "dtype": "f32", "pe": [0, 0] }
+  ]
+}

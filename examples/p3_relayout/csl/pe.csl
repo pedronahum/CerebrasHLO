@@ -1,0 +1,72 @@
+// CerebrasHLO on-fabric relayout gather — generated, do not edit.
+// PE r holds slab r of X; it appends the eastern slabs after its
+// own and forwards them west, so PE 0 gathers the whole tensor.
+
+param memcpy_params;
+param pe_id: i16;
+param recv_ext: i16;
+param send_ext: i16;
+param recv_color: color;
+param send_color: color;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const send_oq = @get_output_queue(2);
+const recv_iq = @get_input_queue(2);
+const exit_task_id: local_task_id = @get_local_task_id(9);
+const done_task_id: local_task_id = @get_local_task_id(10);
+const SLAB: i16 = 256;
+
+var buf = @zeros([1024]f32);
+var buf_ptr: [*]f32 = &buf;
+
+fn send_west() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &buf, .extent = send_ext });
+  const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+              .extent = send_ext, .output_queue = send_oq
+            } else .{
+              .fabric_color = send_color, .extent = send_ext,
+              .output_queue = send_oq
+            });
+  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });
+}
+
+fn recv_east() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &buf[SLAB], .extent = recv_ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = recv_ext, .input_queue = recv_iq });
+  @fmovs(m, f, .{ .async = true, .activate = done_task_id });
+}
+
+task done_task() void {
+  if (pe_id == 0) {
+    sys_mod.unblock_cmd_stream();
+  } else {
+    send_west();
+  }
+}
+
+task exit_task() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn main() void {
+  if (recv_ext == 0) {
+    send_west();
+  } else {
+    recv_east();
+  }
+}
+
+comptime {
+  @bind_local_task(done_task, done_task_id);
+  @bind_local_task(exit_task, exit_task_id);
+  if (recv_ext > 0) {
+    @initialize_queue(recv_iq, .{ .color = recv_color });
+  }
+  if (pe_id != 0) {
+    @initialize_queue(send_oq,
+      if (@is_arch("wse3")) .{ .color = send_color } else .{});
+  }
+  @export_symbol(buf_ptr, "X");
+  @export_symbol(main);
+}

@@ -1,0 +1,40 @@
+// CerebrasHLO on-fabric relayout (gather [4,1] -> []) layout — generated.
+// X[64,16] is row-sharded across 4 PEs; the slabs chain west, PE 0 ends with the whole tensor
+// (DESIGN.md §17.5 step 5).
+const c0: color = @get_color(0);
+const c1: color = @get_color(1);
+const c2: color = @get_color(2);
+
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 4, .height = 1 });
+
+layout {
+  @set_rectangle(4, 1);
+  @set_tile_code(0, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(0),
+    .pe_id = 0, .recv_ext = 768, .send_ext = 0,
+    .recv_color = c0, .send_color = c0,
+  });
+  @set_tile_code(1, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(1),
+    .pe_id = 1, .recv_ext = 512, .send_ext = 768,
+    .recv_color = c1, .send_color = c0,
+  });
+  @set_tile_code(2, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(2),
+    .pe_id = 2, .recv_ext = 256, .send_ext = 512,
+    .recv_color = c2, .send_color = c1,
+  });
+  @set_tile_code(3, 0, "pe.csl", .{
+    .memcpy_params = memcpy.get_params(3),
+    .pe_id = 3, .recv_ext = 0, .send_ext = 256,
+    .recv_color = c0, .send_color = c2,
+  });
+  @set_color_config(1, 0, c0, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+  @set_color_config(0, 0, c0, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+  @set_color_config(2, 0, c1, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+  @set_color_config(1, 0, c1, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+  @set_color_config(3, 0, c2, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+  @set_color_config(2, 0, c2, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+  @export_name("X", [*]f32, true);
+  @export_name("main", fn()void);
+}

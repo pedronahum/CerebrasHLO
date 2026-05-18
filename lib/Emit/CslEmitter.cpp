@@ -551,6 +551,178 @@ FailureOr<EmitResult> emitRowTiledKernel(ProgramOp program, RectOp rect,
   return result;
 }
 
+/// Lower a `fabric.relayout` that re-shards a dtensor on the fabric — the
+/// last §17.5-step-5 increment. A standalone `dist -> relayout -> collect`
+/// program whose relayout takes a `[T,1]` row-sharded tensor to an unsharded
+/// `[]` one is emitted as an on-fabric **gather**: X's M rows live one slab
+/// per PE on a 1xT strip; the slabs chain westward — PE r appends what it
+/// receives from the east after its own slab and forwards the lot to PE r-1 —
+/// so PE 0 ends with the whole tensor. No host gather; the re-shard is
+/// genuine fabric routing (DESIGN.md §17.3, §17.5).
+FailureOr<EmitResult> emitRelayoutKernel(ProgramOp program,
+                                         RelayoutOp relayout) {
+  auto src = dyn_cast<DTensorType>(relayout.getSource().getType());
+  auto res = dyn_cast<DTensorType>(relayout.getResult().getType());
+  int T = src ? rowShardFactor(src) : 0;
+  if (!src || !res || src.getShape().size() != 2 ||
+      !src.getElementType().isF32() || T < 2 || rowShardFactor(res) != 0) {
+    relayout.emitOpError("relayout emitter supports an f32 2-D "
+                         "`[T,1]` -> `[]` on-fabric gather");
+    return failure();
+  }
+  if (T - 1 > 24) {
+    relayout.emitOpError("relayout gather needs ")
+        << (T - 1) << " hop colors, exceeding the 24-color WSE budget";
+    return failure();
+  }
+  int64_t M = src.getShape()[0], N = src.getShape()[1];
+  if (M % T != 0) {
+    relayout.emitOpError("relayout gather: row count ")
+        << M << " is not divisible by the shard factor " << T;
+    return failure();
+  }
+  int64_t S = (M / T) * N; // one PE's slab, in elements
+  auto dist = relayout.getSource().getDefiningOp<DistOp>();
+  if (!dist) {
+    relayout.emitOpError("relayout emitter expects the source to be a "
+                         "fabric.dist (a dist -> relayout -> collect program)");
+    return failure();
+  }
+  std::string name = dist.getName().str();
+
+  // Per-PE r: receives (T-1-r) slabs from the east, forwards (T-r) — its own
+  // slab plus what it received — to the west. PE 0 forwards nothing; PE T-1
+  // receives nothing.
+  auto recvExt = [&](int r) { return (T - 1 - r) * S; };
+  auto sendExt = [&](int r) { return r == 0 ? int64_t(0) : (T - r) * S; };
+
+  EmitResult result;
+  // ---- layout.csl: a 1xT strip, T-1 westward hop colors ----
+  {
+    llvm::raw_string_ostream os(result.layoutCsl);
+    os << "// CerebrasHLO on-fabric relayout (gather [" << T
+       << ",1] -> []) layout — generated.\n"
+       << "// X[" << M << "," << N << "] is row-sharded across " << T
+       << " PEs; the slabs chain west, PE 0 ends with the whole tensor\n"
+       << "// (DESIGN.md §17.5 step 5).\n";
+    for (int j = 0; j < T - 1; ++j)
+      os << "const c" << j << ": color = @get_color(" << j << ");\n";
+    os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
+          ".{ .width = "
+       << T << ", .height = 1 });\n\n"
+       << "layout {\n  @set_rectangle(" << T << ", 1);\n";
+    for (int r = 0; r < T; ++r) {
+      int rc = r < T - 1 ? r : 0;     // color received on (hop r)
+      int sc = r > 0 ? r - 1 : 0;     // color sent on (hop r-1)
+      os << "  @set_tile_code(" << r << ", 0, \"pe.csl\", .{\n"
+         << "    .memcpy_params = memcpy.get_params(" << r << "),\n"
+         << "    .pe_id = " << r << ", .recv_ext = " << recvExt(r)
+         << ", .send_ext = " << sendExt(r) << ",\n"
+         << "    .recv_color = c" << rc << ", .send_color = c" << sc
+         << ",\n  });\n";
+    }
+    // hop j carries PE j+1's stream west to PE j.
+    for (int j = 0; j < T - 1; ++j)
+      os << "  @set_color_config(" << (j + 1) << ", 0, c" << j
+         << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });\n"
+         << "  @set_color_config(" << j << ", 0, c" << j
+         << ", .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });\n";
+    os << "  @export_name(\"" << name << "\", [*]f32, true);\n"
+       << "  @export_name(\"main\", fn()void);\n}\n";
+  }
+  // ---- pe.csl: receive into buf after the own slab, forward the lot ----
+  {
+    llvm::raw_string_ostream os(result.peCsl);
+    os << "// CerebrasHLO on-fabric relayout gather — generated, do not "
+          "edit.\n"
+       << "// PE r holds slab r of X; it appends the eastern slabs after its\n"
+       << "// own and forwards them west, so PE 0 gathers the whole tensor.\n\n"
+       << "param memcpy_params;\n"
+       << "param pe_id: i16;\n"
+       << "param recv_ext: i16;\n"
+       << "param send_ext: i16;\n"
+       << "param recv_color: color;\n"
+       << "param send_color: color;\n\n"
+       << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+          "memcpy_params);\n\n"
+       << "const send_oq = @get_output_queue(2);\n"
+       << "const recv_iq = @get_input_queue(2);\n"
+       << "const exit_task_id: local_task_id = @get_local_task_id(9);\n"
+       << "const done_task_id: local_task_id = @get_local_task_id(10);\n"
+       << "const SLAB: i16 = " << S << ";\n\n"
+       << "var buf = @zeros([" << (M * N) << "]f32);\n"
+       << "var buf_ptr: [*]f32 = &buf;\n\n"
+       << "fn send_west() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &buf, .extent = send_ext });\n"
+       << "  const f = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+       << "              .extent = send_ext, .output_queue = send_oq\n"
+       << "            } else .{\n"
+       << "              .fabric_color = send_color, .extent = send_ext,\n"
+       << "              .output_queue = send_oq\n"
+       << "            });\n"
+       << "  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });\n"
+       << "}\n\n"
+       << "fn recv_east() void {\n"
+       << "  const m = @get_dsd(mem1d_dsd, "
+          ".{ .base_address = &buf[SLAB], .extent = recv_ext });\n"
+       << "  const f = @get_dsd(fabin_dsd, "
+          ".{ .extent = recv_ext, .input_queue = recv_iq });\n"
+       << "  @fmovs(m, f, .{ .async = true, .activate = done_task_id });\n"
+       << "}\n\n"
+       << "task done_task() void {\n"
+       << "  if (pe_id == 0) {\n"
+       << "    sys_mod.unblock_cmd_stream();\n"
+       << "  } else {\n"
+       << "    send_west();\n"
+       << "  }\n"
+       << "}\n\n"
+       << "task exit_task() void {\n"
+       << "  sys_mod.unblock_cmd_stream();\n"
+       << "}\n\n"
+       << "fn main() void {\n"
+       << "  if (recv_ext == 0) {\n"
+       << "    send_west();\n"
+       << "  } else {\n"
+       << "    recv_east();\n"
+       << "  }\n"
+       << "}\n\n"
+       << "comptime {\n"
+       << "  @bind_local_task(done_task, done_task_id);\n"
+       << "  @bind_local_task(exit_task, exit_task_id);\n"
+       << "  if (recv_ext > 0) {\n"
+       << "    @initialize_queue(recv_iq, .{ .color = recv_color });\n"
+       << "  }\n"
+       << "  if (pe_id != 0) {\n"
+       << "    @initialize_queue(send_oq,\n"
+       << "      if (@is_arch(\"wse3\")) .{ .color = send_color } else .{});\n"
+       << "  }\n"
+       << "  @export_symbol(buf_ptr, \"" << name << "\");\n"
+       << "  @export_symbol(main);\n}\n";
+  }
+  // ---- manifest.json: X arrives row-tiled, the result is read from PE 0 ----
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"relayout_gather\",\n"
+       << "  \"launch\": \"main\",\n  \"cslc_params\": \"\",\n"
+       << "  \"fabric_dims\": [" << (T + 9) << ", 3],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n  \"tiles\": " << T << ",\n"
+       << "  \"inputs\": [\n    { \"name\": \"" << name << "\", \"shape\": ["
+       << M << ", " << N << "], \"dtype\": \"f32\", \"tiling\": \"rows\" }\n"
+       << "  ],\n  \"outputs\": [\n    { \"name\": \"" << name
+       << "\", \"shape\": [" << M << ", " << N
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }\n  ]\n}\n";
+  }
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.relayout\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(relayout)) + "\", \"detail\": \"on-fabric gather [" +
+      std::to_string(T) + ",1] -> []\" }\n  ]\n}\n";
+  return result;
+}
+
 FailureOr<EmitResult> emitGemm(ProgramOp program) {
   FailureOr<GemmSpec> spec = matchGemm(program);
   if (failed(spec))
@@ -3693,19 +3865,22 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
 } // namespace
 
 FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
-  // A surviving non-identity fabric.relayout is an on-fabric re-shard; the
-  // composer lowers it to spatial routing at §17.5 step 5. Identity relayouts
-  // are dropped by --fabric-redist-legalize, so any relayout reaching the
-  // emitter changes the layout and is not yet lowerable — fail typed, never
-  // emit silently wrong CSL.
-  LogicalResult relayoutCheck = success();
-  program.walk([&](RelayoutOp r) {
-    r.emitOpError("CSL emitter: fabric.relayout lowering arrives at "
-                  "DESIGN.md §17.5 step 5");
-    relayoutCheck = failure();
-  });
-  if (failed(relayoutCheck))
+  // A surviving non-identity fabric.relayout is an on-fabric re-shard
+  // (DESIGN.md §17.5 step 5). A standalone `dist -> relayout -> collect`
+  // program is lowered to on-fabric routing by emitRelayoutKernel; any other
+  // relayout placement is not yet lowered — fail typed, never emit silently
+  // wrong CSL.
+  SmallVector<RelayoutOp> relayouts;
+  program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
+  if (!relayouts.empty()) {
+    int kernelCount = 0;
+    program.walk([&](KernelOp) { ++kernelCount; });
+    if (relayouts.size() == 1 && kernelCount == 0)
+      return emitRelayoutKernel(program, relayouts[0]);
+    relayouts[0].emitOpError("CSL emitter: this fabric.relayout placement is "
+                             "not yet lowered (DESIGN.md §17.5 step 5)");
     return failure();
+  }
 
   // A multi-rectangle program is a composed pipeline (B-2).
   int rectCount = 0;
