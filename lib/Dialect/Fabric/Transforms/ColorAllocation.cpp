@@ -58,11 +58,14 @@ struct FabricAllocateColorsPass
     for (RouteOp route : routes) {
       int64_t start = (*route.getWindow())[0], end = (*route.getWindow())[1];
 
-      // Retire routes that finished at or before this route's start.
+      // Retire routes whose span ends strictly before this route's start.
+      // A route physically occupies PEs [start, end]; two routes that merely
+      // touch at one PE (one ends there, the next starts there) still share
+      // that PE's color config, so `>=` keeps the earlier one in conflict.
       SmallVector<std::pair<int64_t, int64_t>> stillActive;
       llvm::SmallDenseSet<int64_t> used;
       for (auto &a : active)
-        if (a.first > start) {
+        if (a.first >= start) {
           stillActive.push_back(a);
           used.insert(a.second);
         }

@@ -2732,7 +2732,25 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   for (int i = 0; i < n; ++i)
     maxElems = std::max<int64_t>(maxElems, outRows[i] * outCols[i]);
 
-  auto colorName = [](int j) { return "c" + std::to_string(j); };
+  // Each route's fabric color, from the color-allocation pass — routes whose
+  // pipeline windows do not overlap share a color, so the color count is not
+  // bounded by the route count. Falls back to the route index if unallocated.
+  SmallVector<int> rColor(R);
+  for (int j = 0; j < R; ++j) {
+    IntegerAttr ca = routeOps[j].getColorAttr();
+    rColor[j] = ca ? static_cast<int>(ca.getInt()) : j;
+  }
+  SmallVector<int> distinctColors;
+  distinctColors.push_back(0); // always declared — the unused-param dummy
+  for (int j = 0; j < R; ++j) {
+    bool seen = false;
+    for (int v : distinctColors)
+      if (v == rColor[j])
+        seen = true;
+    if (!seen)
+      distinctColors.push_back(rColor[j]);
+  }
+  auto colorName = [&](int j) { return "c" + std::to_string(rColor[j]); };
 
   // ================= layout.csl =================
   std::string layout;
@@ -2740,9 +2758,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     llvm::raw_string_ostream os(layout);
     os << "// CerebrasHLO generic graph-composed pipeline layout — generated.\n"
        << "// " << n << " rectangles on a 1x" << n << " PE row, " << R
-       << " routed color(s) (DESIGN.md §12.6).\n";
-    for (int j = 0; j < R; ++j)
-      os << "const c" << j << ": color = @get_color(" << j << ");\n";
+       << " route(s), " << distinctColors.size()
+       << " fabric color(s) (DESIGN.md §5.3, §12.6).\n";
+    for (int v : distinctColors)
+      os << "const c" << v << ": color = @get_color(" << v << ");\n";
     os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
           ".{ .width = "
        << n << ", .height = 1 });\n\n"
@@ -2770,12 +2789,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     // each route's color: driven east by its source, forwarded by the PEs in
     // between, consumed at its destination.
     for (int j = 0; j < R; ++j) {
-      os << "  @set_color_config(" << rSrc[j] << ", 0, c" << j
+      std::string c = colorName(j);
+      os << "  @set_color_config(" << rSrc[j] << ", 0, " << c
          << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n";
       for (int k = rSrc[j] + 1; k < rDst[j]; ++k)
-        os << "  @set_color_config(" << k << ", 0, c" << j
+        os << "  @set_color_config(" << k << ", 0, " << c
            << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ EAST } } });\n";
-      os << "  @set_color_config(" << rDst[j] << ", 0, c" << j
+      os << "  @set_color_config(" << rDst[j] << ", 0, " << c
          << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
     }
     for (const DistInfo &d : uniqDists)

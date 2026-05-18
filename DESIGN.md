@@ -16,7 +16,7 @@ explains, it cannot be a clone of it.
 > *generates* composed on-fabric CSL: a generic graph composer for an
 > arbitrary `fabric.route` DAG, plus topology-specialised fast paths (linear
 > chains, fan-out, fan-in, residual). **§12.6 describes the composer and its
-> remaining refinements (colour reuse, 2-D layout, P4-driven placement).**
+> remaining refinements (2-D layout, P4-driven placement).**
 > Earlier decisions: D12 (Xern MLIR as textual interchange), D13 (color as an
 > allocator-set attribute). Review-response history is in §16.
 
@@ -579,15 +579,22 @@ colors / queues:
 
 Adding a composable kernel is a body emitter + a branch.
 
-**Remaining.** The generic composer covers arbitrary DAGs but on a 1-D PE row
-with one color per route and a ≤2-in/≤2-out degree bound. The refinements
-still open: colour reuse (an interval-graph allocation, so route count is not
-bounded by the 24-colour budget — the `fabric-allocate-colors` pass already
-solves this and should feed the emitter); a 2-D PE layout; and taking the
-placement/colours from the P4 passes rather than the emitter's own program-
-order assignment. The specialised composers could eventually be retired once
-the generic one matches their colour/queue economy. These are optimisations,
-not blockers — the general generator works today.
+**Colour reuse — done.** `cerebras-hlo-translate` runs `fabric-schedule` then
+`fabric-allocate-colors` before the emitter, and the generic composer reads the
+allocated `color` attribute off each `fabric.route` instead of assigning one
+colour per route. Routes whose pipeline windows do not overlap share a colour,
+so the colour count is no longer bounded by the route count (the 24-colour
+budget bounds only the *overlapping* routes). The allocator's interval test is
+inclusive at the consumer endpoint — two routes that merely touch at one PE
+(one ends there, the next begins there) still conflict, since they share that
+PE's colour config. Example: `p5_graph`'s 6 routes compose with 4 colours.
+
+**Remaining.** The generic composer still lays out on a 1-D PE row with a
+≤2-in/≤2-out degree bound, and uses its own program-order placement rather
+than the `fabric-placement` pass's. The refinements still open: a 2-D PE
+layout; consuming `fabric-placement`'s result; and retiring the specialised
+composers once the generic one matches their colour/queue economy. These are
+optimisations, not blockers — the general generator works today.
 
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most

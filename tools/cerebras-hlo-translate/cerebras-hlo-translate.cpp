@@ -53,14 +53,20 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Legalize cross-rectangle dataflow into routes, then place.
+  // Legalize cross-rectangle dataflow into routes, place, then schedule and
+  // allocate fabric colors — so the emitter can reuse a color across routes
+  // whose pipeline windows do not overlap (DESIGN.md §5.3, §12.6).
   PassManager pm(&context);
   pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
       cerebrashlo::fabric::createFabricRouteInsertion());
   pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
       cerebrashlo::fabric::createFabricPlacement());
+  pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
+      cerebrashlo::fabric::createFabricSchedule());
+  pm.addNestedPass<cerebrashlo::fabric::ProgramOp>(
+      cerebrashlo::fabric::createFabricAllocateColors());
   if (failed(pm.run(*module))) {
-    errs() << "error: fabric placement failed\n";
+    errs() << "error: fabric placement / color allocation failed\n";
     return 1;
   }
 
