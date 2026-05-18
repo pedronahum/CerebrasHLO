@@ -75,11 +75,25 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     ModuleOp module = getOperation();
     MLIRContext *ctx = module.getContext();
 
-    // Locate the xern.kernel and its body block (graph inputs are its args).
+    // Locate the compute xern.kernel and its body block (graph inputs are its
+    // args). A xernc dump pairs the compute kernel — whose entry block takes
+    // the graph inputs as arguments — with a `main` entry kernel that has no
+    // block arguments (host constants + a xern.call). CerebrasHLO compiles
+    // the compute kernel; selecting by "entry block has arguments" picks it
+    // without depending on the `sym_name`.
     Operation *kernelOp = nullptr;
-    for (Operation &op : *module.getBody())
-      if (op.getName().getStringRef() == "xern.kernel")
+    Operation *anyKernel = nullptr;
+    for (Operation &op : *module.getBody()) {
+      if (op.getName().getStringRef() != "xern.kernel")
+        continue;
+      anyKernel = &op;
+      if (op.getNumRegions() == 1 && !op.getRegion(0).empty() &&
+          op.getRegion(0).front().getNumArguments() > 0)
         kernelOp = &op;
+    }
+    // A lone argument-less kernel (a self-contained program) is used as-is.
+    if (!kernelOp)
+      kernelOp = anyKernel;
     if (!kernelOp) {
       module.emitError("P2 importer: no xern.kernel in the module");
       return signalPassFailure();
@@ -144,6 +158,13 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                               /*layout=*/{});
     };
 
+    // Snapshot the original module body — the compute kernel, the `main`
+    // entry kernel, an `sdy.mesh`, etc. — so it can be cleared once the
+    // Fabric program is built (the program replaces all of it).
+    SmallVector<Operation *> originalOps;
+    for (Operation &op : *module.getBody())
+      originalOps.push_back(&op);
+
     OpBuilder b(ctx);
     Location loc = kernelOp->getLoc();
     b.setInsertionPointToStart(module.getBody());
@@ -197,7 +218,11 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         rectResult[o->getResult(0)] = rect.getResult(0);
     }
 
-    kernelOp->erase();
+    // The Fabric program is the whole lowered module — drop every original
+    // op (compute kernel, `main`, sdy.mesh, ...). They have no SSA uses
+    // outside their own regions, so erase order does not matter.
+    for (Operation *op : originalOps)
+      op->erase();
   }
 };
 
