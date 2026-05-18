@@ -1,0 +1,5 @@
+{
+  "entries": [
+    { "file": "pe.csl", "line": 1, "fabric_op": "fabric.program", "fabric_loc": "loc(\"examples/p5_tiled_pipeline/tiled_pipeline.mlir\":8:1)", "detail": "pipeline gemm->rmsnorm" }
+  ]
+}

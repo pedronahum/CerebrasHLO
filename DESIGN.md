@@ -844,13 +844,16 @@ passing:
    explicit in the IR for step 3 to consume. **SDY → layout** in
    `--xern-to-fabric` is the front-door half, gated on the XERN dump hook
    (remaining P2 work).
-5. **The composer consumes layouts** — *in progress*. The composer is
-   layout-aware: a composed program with a sharded stage is a typed,
-   source-mapped error rather than a silent under-tiled compile. The
-   remaining increment is multi-PE-tile composed-stage codegen — a stage
-   occupies the PE tile its layout implies and routes carry distributed
-   tensors (the first concrete case: a linear pipeline whose stages share a
-   `[T,1]` layout becomes T independent rows, no inter-row relayout).
+5. **The composer consumes layouts** — *in progress*. The composer reads
+   each program's shard layouts. A uniformly `shard [T,1]` linear pipeline
+   composes onto an NxT PE grid — T independent row-replicated copies, each
+   running the chain on rows/T rows, the streamed intermediate on-fabric
+   within each row and no inter-row routing (`examples/p5_tiled_pipeline`).
+   Sharding the row-replicated composer cannot place — a trailing-dimension
+   shard, mixed row factors, or a non-linear sharded topology — is a typed,
+   source-mapped error. The remaining increments are non-linear sharded
+   topologies and genuine on-fabric `relayout` between stages of differing
+   layout.
 
 Steps 1–2 are foundational and self-contained; 3–5 are where the two worlds
 merge. The current single-PE composer remains the fallback for `[1,1]`

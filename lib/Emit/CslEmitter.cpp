@@ -1294,8 +1294,10 @@ struct PipeStage {
 };
 struct PipePlan {
   int n;
-  int64_t rows; // M (gemm-first) or Tq (attention-first)
+  int64_t rows; // M (gemm-first) or Tq (attention-first) — the full count
   int64_t k0;   // stage-0 gemm K, or attention Tk
+  int tiles = 1; // row-replication factor T: the chain runs on T PE rows,
+                 // each computing rows/T rows (DESIGN.md §17.5 step 5)
   SmallVector<PipeStage> stages;
 };
 
@@ -1303,6 +1305,9 @@ struct PipePlan {
 std::string pipeRows(const PipePlan &p) {
   return p.stages[0].kind == PipeStage::Attention ? "Tq" : "M";
 }
+/// The per-PE row count — the full count when untiled, rows/T when the chain
+/// is replicated across a T-row tile.
+int64_t pipeRowsVal(const PipePlan &p) { return p.rows / p.tiles; }
 /// The param name of stage i's output-column width. A gemm stage introduces a
 /// fresh `P<i>`; rmsnorm preserves the previous width's name.
 std::string pipeCol(const PipePlan &p, int i) {
@@ -1351,40 +1356,51 @@ std::string buildComposedPipelineLayoutCsl(const PipePlan &p) {
   bool attn = p.stages[0].kind == PipeStage::Attention;
   std::string out;
   llvm::raw_string_ostream os(out);
-  os << "// CerebrasHLO composed N-stage pipeline layout — generated.\n"
-     << "// " << n << " stages on a 1x" << n << " PE row, " << (n - 1)
-     << " routed hop color(s).\n";
+  int T = p.tiles;
+  os << "// CerebrasHLO composed N-stage pipeline layout — generated.\n";
+  if (T > 1)
+    os << "// " << n << " stages on a " << n << "x" << T << " PE grid — " << T
+       << " row-replicated copies, " << (n - 1) << " hop color(s) per row.\n";
+  else
+    os << "// " << n << " stages on a 1x" << n << " PE row, " << (n - 1)
+       << " routed hop color(s).\n";
   emitPipeParamDecls(os, p);
   os << "\n";
   for (int j = 0; j < n - 1; ++j)
     os << "const c" << j << ": color = @get_color(" << j << ");\n";
   os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
         ".{ .width = "
-     << n << ", .height = 1 });\n\n"
+     << n << ", .height = " << T << " });\n\n"
      << "layout {\n"
-     << "  @set_rectangle(" << n << ", 1);\n";
+     << "  @set_rectangle(" << n << ", " << T << ");\n";
   std::string tile = pipeTileParams(p);
-  for (int pe = 0; pe < n; ++pe) {
-    int recvC = pe > 0 ? pe - 1 : 0;
-    int sendC = pe < n - 1 ? pe : n - 2;
-    int64_t inCols = pipeColVal(p, pe > 0 ? pe - 1 : 0);
-    int64_t outCols = pipeColVal(p, pe);
-    os << "  @set_tile_code(" << pe << ", 0, \"pe.csl\", .{\n"
-       << "    .memcpy_params = memcpy.get_params(" << pe << "),\n"
-       << "    .pe_id = " << pe << ", " << tile << ",\n"
-       << "    .recv_color = c" << recvC << ", .send_color = c" << sendC
-       << ",\n"
-       << "    .recv_extent = " << rows << " * " << inCols
-       << ", .send_extent = " << rows << " * " << outCols << ",\n"
-       << "  });\n";
-  }
-  // Each hop color is configured on its sender PE j and receiver PE j+1.
-  for (int j = 0; j < n - 1; ++j) {
-    os << "  @set_color_config(" << j << ", 0, c" << j
-       << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
-       << "  @set_color_config(" << (j + 1) << ", 0, c" << j
-       << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
-  }
+  // Stage `pe` of replicated row `r`. The colors are reused across rows —
+  // each @set_color_config is per-PE, so the same hop color routes
+  // independently on every row.
+  for (int r = 0; r < T; ++r)
+    for (int pe = 0; pe < n; ++pe) {
+      int recvC = pe > 0 ? pe - 1 : 0;
+      int sendC = pe < n - 1 ? pe : n - 2;
+      int64_t inCols = pipeColVal(p, pe > 0 ? pe - 1 : 0);
+      int64_t outCols = pipeColVal(p, pe);
+      os << "  @set_tile_code(" << pe << ", " << r << ", \"pe.csl\", .{\n"
+         << "    .memcpy_params = memcpy.get_params(" << pe << "),\n"
+         << "    .pe_id = " << pe << ", " << tile << ",\n"
+         << "    .recv_color = c" << recvC << ", .send_color = c" << sendC
+         << ",\n"
+         << "    .recv_extent = " << rows << " * " << inCols
+         << ", .send_extent = " << rows << " * " << outCols << ",\n"
+         << "  });\n";
+    }
+  // Each hop color is configured on its sender PE j and receiver PE j+1, on
+  // every replicated row.
+  for (int r = 0; r < T; ++r)
+    for (int j = 0; j < n - 1; ++j) {
+      os << "  @set_color_config(" << j << ", " << r << ", c" << j
+         << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
+         << "  @set_color_config(" << (j + 1) << ", " << r << ", c" << j
+         << ", .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
+    }
   if (attn)
     os << "  @export_name(\"Q\", [*]f32, true);\n"
        << "  @export_name(\"K\", [*]f32, true);\n"
@@ -1561,7 +1577,10 @@ std::string buildComposedPipelinePeCsl(const PipePlan &p) {
 std::string buildPipelineManifest(const PipePlan &p) {
   int n = p.n;
   bool attn = p.stages[0].kind == PipeStage::Attention;
+  int T = p.tiles;
+  bool tiled = T > 1;
   int64_t rows = p.rows, k0 = p.k0, c0 = pipeColVal(p, 0);
+  int64_t rowsParam = rows / T; // the per-PE row count
   std::string out;
   llvm::raw_string_ostream os(out);
   os << "{\n"
@@ -1570,48 +1589,60 @@ std::string buildPipelineManifest(const PipePlan &p) {
      << "  \"launch\": \"main\",\n"
      << "  \"cslc_params\": \"";
   if (attn)
-    os << "Tq:" << rows << ",Tk:" << k0 << ",D:" << c0;
+    os << "Tq:" << rowsParam << ",Tk:" << k0 << ",D:" << c0;
   else
-    os << "M:" << rows << ",K:" << k0 << ",N:" << c0;
+    os << "M:" << rowsParam << ",K:" << k0 << ",N:" << c0;
   for (int i = 1; i < n; ++i)
     if (p.stages[i].kind == PipeStage::Gemm)
       os << ",P" << i << ":" << pipeColVal(p, i);
   os << "\",\n";
-  // A 1xN PE row plus the memcpy halo (offset 4 west, 5 east — as the 2-stage
-  // pipeline used [11,3] for n=2).
-  os << "  \"fabric_dims\": [" << (n + 9) << ", 3],\n"
+  // A 1xN PE row (or an NxT grid when row-replicated) plus the memcpy halo
+  // (offset 4 west, 5 east — as the 2-stage pipeline used [11,3] for n=2).
+  os << "  \"fabric_dims\": [" << (n + 9) << ", " << (tiled ? T + 2 : 3)
+     << "],\n"
      << "  \"fabric_offsets\": [4, 1],\n"
-     << "  \"device_dtype\": \"f32\",\n"
-     << "  \"inputs\": [\n";
-  if (attn)
-    os << "    { \"name\": \"Q\", \"shape\": [" << rows << ", " << c0
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
-       << "    { \"name\": \"K\", \"shape\": [" << k0 << ", " << c0
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
-       << "    { \"name\": \"V\", \"shape\": [" << k0 << ", " << c0
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
-  else
-    os << "    { \"name\": \"A\", \"shape\": [" << rows << ", " << k0
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
-       << "    { \"name\": \"B\", \"shape\": [" << k0 << ", " << c0
-       << "], \"dtype\": \"f32\", \"pe\": [0, 0] }";
+     << "  \"device_dtype\": \"f32\",\n";
+  if (tiled)
+    os << "  \"tiles\": " << T << ",\n";
+  // One tensor entry. `col` is the stage column. An untiled pipeline pins a
+  // tensor to PE [col, 0]; a row-replicated one marks it `rows` (its leading
+  // dim split across the T rows) or `replicated` (copied onto every row).
+  auto tensor = [&](StringRef name, int64_t d0, int64_t d1, int col,
+                    bool rowsTiled) {
+    os << "    { \"name\": \"" << name << "\", \"shape\": [" << d0;
+    if (d1 >= 0)
+      os << ", " << d1;
+    os << "], \"dtype\": \"f32\", ";
+    if (tiled)
+      os << "\"tiling\": \"" << (rowsTiled ? "rows" : "replicated")
+         << "\", \"col\": " << col << " }";
+    else
+      os << "\"pe\": [" << col << ", 0] }";
+  };
+  os << "  \"inputs\": [\n";
+  if (attn) {
+    tensor("Q", rows, c0, 0, /*rowsTiled=*/true);
+    os << ",\n";
+    tensor("K", k0, c0, 0, /*rowsTiled=*/false);
+    os << ",\n";
+    tensor("V", k0, c0, 0, /*rowsTiled=*/false);
+  } else {
+    tensor("A", rows, k0, 0, /*rowsTiled=*/true);
+    os << ",\n";
+    tensor("B", k0, c0, 0, /*rowsTiled=*/false);
+  }
   for (int i = 1; i < n; ++i) {
+    os << ",\n";
     std::string h = pipeHostIn(p, i);
     if (p.stages[i].kind == PipeStage::Gemm)
-      os << ",\n    { \"name\": \"" << h << "\", \"shape\": ["
-         << pipeColVal(p, i - 1) << ", " << pipeColVal(p, i)
-         << "], \"dtype\": \"f32\", \"pe\": [" << i << ", 0] }";
+      tensor(h, pipeColVal(p, i - 1), pipeColVal(p, i), i, /*rowsTiled=*/false);
     else
-      os << ",\n    { \"name\": \"" << h << "\", \"shape\": ["
-         << pipeColVal(p, i - 1) << "], \"dtype\": \"f32\", \"pe\": [" << i
-         << ", 0] }";
+      tensor(h, pipeColVal(p, i - 1), -1, i, /*rowsTiled=*/false);
   }
   os << "\n  ],\n"
-     << "  \"outputs\": [\n"
-     << "    { \"name\": \"Y\", \"shape\": [" << rows << ", "
-     << pipeColVal(p, n - 1) << "], \"dtype\": \"f32\", \"pe\": [" << (n - 1)
-     << ", 0] }\n"
-     << "  ]\n}\n";
+     << "  \"outputs\": [\n";
+  tensor("Y", rows, pipeColVal(p, n - 1), n - 1, /*rowsTiled=*/true);
+  os << "\n  ]\n}\n";
   return out;
 }
 
@@ -2697,7 +2728,7 @@ FailureOr<EmitResult> emitResidualPipeline(ArrayRef<RectOp> rects,
 /// routed hop colors (DESIGN.md §12.6).
 FailureOr<EmitResult> emitLinearPipeline(ArrayRef<RectOp> rects,
                                          ArrayRef<KernelOp> ks,
-                                         ProgramOp program) {
+                                         ProgramOp program, int tiles = 1) {
   int n = static_cast<int>(rects.size());
   // The linear composer assigns one color per hop; reject a chain that would
   // exceed the 24-color WSE budget (the generic composer, which reuses colors
@@ -2798,6 +2829,15 @@ FailureOr<EmitResult> emitLinearPipeline(ArrayRef<RectOp> rects,
       ki.emitOpError("pipeline stages 1..N-1 must be @gemm or @rmsnorm");
       return failure();
     }
+  }
+
+  // Row replication (DESIGN.md §17.5 step 5): a uniformly `[T,1]`-sharded
+  // chain runs on T independent PE rows, each computing rows/T rows.
+  plan.tiles = tiles;
+  if (tiles > 1 && plan.rows % tiles != 0) {
+    program.emitOpError("row-replicated pipeline: the row count ")
+        << plan.rows << " is not divisible by the tile count " << tiles;
+    return failure();
   }
 
   EmitResult result;
@@ -3398,6 +3438,38 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   return result;
 }
 
+/// Inspect a program's dtensor shard layouts for the row-replicated composer
+/// (DESIGN.md §17.5 step 5). Returns 0 when nothing is sharded; T >= 2 when
+/// every sharded dtensor is uniformly row-sharded `shard [T,1]`; -1 when the
+/// sharding is something the row-replicated composer cannot handle — a
+/// trailing-dimension shard, or two different row factors in one program.
+int uniformRowTiles(ProgramOp program) {
+  int tiles = 0;
+  bool bad = false;
+  program.walk([&](Operation *op) {
+    for (Value v : op->getResults()) {
+      auto d = dyn_cast<DTensorType>(v.getType());
+      if (!d || d.getLayout().empty())
+        continue;
+      int64_t prod = 1;
+      for (int64_t s : d.getLayout())
+        prod *= s;
+      if (prod == 1)
+        continue; // an explicit `[1,...,1]` layout is just unsharded
+      int rf = rowShardFactor(d);
+      if (rf != prod) {
+        bad = true; // sharded on a trailing dimension
+        return;
+      }
+      if (tiles == 0)
+        tiles = rf;
+      else if (tiles != rf)
+        bad = true; // two different row factors in one program
+    }
+  });
+  return bad ? -1 : tiles;
+}
+
 /// Dispatch a multi-rectangle Fabric program to the right composer by
 /// inspecting its route topology: a linear chain, fan-out, fan-in, or a
 /// residual diamond — anything else falls through to the generic graph
@@ -3426,34 +3498,42 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     }
     ks.push_back(k);
   }
-  // The composer places each stage on one PE. A stage whose dtensors carry a
-  // non-trivial shard layout would need a PE *tile* the layout's size — and
-  // routes carrying the tensor in its distributed layout (DESIGN.md §17.5
-  // step 5). Multi-PE-tile composed stages are the remaining step-5
-  // increment; until then reject a sharded composed stage with a typed,
-  // source-mapped error rather than silently emitting an under-tiled program
-  // that ignores the layout the user (or layout-assignment) asked for.
-  {
-    LogicalResult layoutCheck = success();
-    program.walk([&](Operation *op) {
-      for (Value v : op->getResults()) {
-        auto d = dyn_cast<DTensorType>(v.getType());
-        if (!d)
-          continue;
-        int64_t tilePEs = 1;
-        for (int64_t s : d.getLayout())
-          tilePEs *= s;
-        if (tilePEs > 1) {
-          op->emitOpError("composer: a sharded stage layout needs a ")
-              << tilePEs
-              << "-PE tile — multi-PE-tile composed stages arrive at "
-                 "DESIGN.md §17.5 step 5";
-          layoutCheck = failure();
-        }
-      }
-    });
-    if (failed(layoutCheck))
+  // Row-replicated composition (DESIGN.md §17.5 step 5). When a program's
+  // dtensors are uniformly row-sharded `shard [T,1]`, each stage occupies a
+  // T-PE column and the whole chain runs on T independent PE rows. The
+  // row-replicated path supports a linear chain; other topologies and other
+  // shardings are a typed error until later step-5 increments.
+  int tiles = uniformRowTiles(program);
+  if (tiles < 0) {
+    program.emitOpError("composer: dtensor sharding the row-replicated "
+                        "composer cannot handle — a trailing-dimension shard, "
+                        "or mixed row factors (DESIGN.md §17.5 step 5)");
+    return failure();
+  }
+  if (tiles >= 2) {
+    auto resolveR = [](Value v) -> Value {
+      if (auto r = v.getDefiningOp<RouteOp>())
+        return r.getSource();
+      return v;
+    };
+    auto rectRes = [](RectOp r) -> Value {
+      return r.getOperation()->getNumResults() ? r.getOperation()->getResult(0)
+                                               : Value();
+    };
+    bool linear = true;
+    for (int i = 1; i < n; ++i) {
+      Value in0 = ks[i].getInputs().empty() ? Value()
+                                            : resolveR(ks[i].getInputs()[0]);
+      if (in0 != rectRes(rects[i - 1]))
+        linear = false;
+    }
+    if (!linear) {
+      program.emitOpError("composer: row-sharded composition currently "
+                          "supports linear pipelines only (DESIGN.md §17.5 "
+                          "step 5)");
       return failure();
+    }
+    return emitLinearPipeline(rects, ks, program, tiles);
   }
   // @gelu (a unary kernel) is handled only by the generic composer — the
   // specialised composers' stage models assume binary kernels.
