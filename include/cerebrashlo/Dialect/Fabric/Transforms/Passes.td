@@ -14,6 +14,28 @@ def XernToFabric : Pass<"xern-to-fabric", "::mlir::ModuleOp"> {
   let dependentDialects = ["::cerebrashlo::fabric::FabricDialect"];
 }
 
+def FabricRouteInsertion
+    : Pass<"fabric-route-insertion", "::cerebrashlo::fabric::ProgramOp"> {
+  let summary = "Insert fabric.route ops for cross-rectangle value uses.";
+  let description = [{
+    For every dtensor used inside a `fabric.rect` but produced outside it (the
+    result of another rectangle), inserts a program-level `fabric.route` just
+    before the consuming rectangle and rewrites the use — one route per
+    (value, consuming rectangle). This legalizes inter-rectangle dataflow into
+    explicit routes for the scheduler and color allocator (DESIGN.md §5.1).
+  }];
+}
+
+def FabricSchedule
+    : Pass<"fabric-schedule", "::cerebrashlo::fabric::ProgramOp"> {
+  let summary = "Assign pipeline timing windows to routes.";
+  let description = [{
+    Stages the rectangles in program order and gives each `fabric.route` a
+    `[producer-stage, consumer-stage)` window (DESIGN.md §5.5). The window is
+    consumed by `fabric-allocate-colors`.
+  }];
+}
+
 def FabricAllocateColors
     : Pass<"fabric-allocate-colors", "::cerebrashlo::fabric::ProgramOp"> {
   let summary = "Assign fabric colors to routes under the color budget.";

@@ -5,16 +5,15 @@
 // budget is 2. Color exhaustion is a typed, source-mapped error (§5.3).
 
 fabric.program dims [16, 16] {
-  fabric.rect shape [1, 1] {
+  %x = fabric.rect shape [1, 1] {
     %a = fabric.dist "A" : !fabric.dtensor<f32, [4, 4]>
-    %r0 = fabric.route %a window [0, 9]
-        : !fabric.dtensor<f32, [4, 4]> -> !fabric.dtensor<f32, [4, 4]>
-    %r1 = fabric.route %a window [0, 9]
-        : !fabric.dtensor<f32, [4, 4]> -> !fabric.dtensor<f32, [4, 4]>
-    // expected-error @+1 {{color allocation failed}}
-    %r2 = fabric.route %a window [0, 9]
-        : !fabric.dtensor<f32, [4, 4]> -> !fabric.dtensor<f32, [4, 4]>
-    fabric.collect "C", %r2 : !fabric.dtensor<f32, [4, 4]>
-    fabric.yield
-  }
+    fabric.yield %a : !fabric.dtensor<f32, [4, 4]>
+  } -> !fabric.dtensor<f32, [4, 4]>
+  %r0 = fabric.route %x window [0, 9]
+      : !fabric.dtensor<f32, [4, 4]> -> !fabric.dtensor<f32, [4, 4]>
+  %r1 = fabric.route %x window [0, 9]
+      : !fabric.dtensor<f32, [4, 4]> -> !fabric.dtensor<f32, [4, 4]>
+  // expected-error @+1 {{color allocation failed}}
+  %r2 = fabric.route %x window [0, 9]
+      : !fabric.dtensor<f32, [4, 4]> -> !fabric.dtensor<f32, [4, 4]>
 }

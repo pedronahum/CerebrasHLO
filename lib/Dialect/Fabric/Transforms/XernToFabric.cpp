@@ -85,7 +85,8 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     auto program = b.create<ProgramOp>(loc, b.getDenseI64ArrayAttr({8, 3}));
     b.setInsertionPointToStart(&program.getBody().emplaceBlock());
 
-    auto rect = b.create<RectOp>(loc, b.getDenseI64ArrayAttr({1, 1}),
+    auto rect = b.create<RectOp>(loc, /*results=*/TypeRange{},
+                                 b.getDenseI64ArrayAttr({1, 1}),
                                  /*origin=*/DenseI64ArrayAttr());
     b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
 

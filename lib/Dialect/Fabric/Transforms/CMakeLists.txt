@@ -1,6 +1,8 @@
 add_mlir_dialect_library(CerebrasHLOFabricTransforms
   ColorAllocation.cpp
   Placement.cpp
+  RouteInsertion.cpp
+  Scheduling.cpp
   XernToFabric.cpp
 
   ADDITIONAL_HEADER_DIRS

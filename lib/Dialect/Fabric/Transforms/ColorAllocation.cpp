@@ -39,16 +39,24 @@ struct FabricAllocateColorsPass
     SmallVector<RouteOp> routes;
     program.getBody().walk([&](RouteOp r) { routes.push_back(r); });
 
+    // Every route must be scheduled before colors can be assigned.
+    for (RouteOp r : routes)
+      if (!r.getWindow()) {
+        r.emitOpError("route has no timing window — run --fabric-schedule "
+                      "before --fabric-allocate-colors");
+        return signalPassFailure();
+      }
+
     // Sweep the routes in window-start order.
     llvm::stable_sort(routes, [](RouteOp a, RouteOp b) {
-      return a.getWindow()[0] < b.getWindow()[0];
+      return (*a.getWindow())[0] < (*b.getWindow())[0];
     });
 
     // Routes still overlapping the sweep point: (window end, color).
     SmallVector<std::pair<int64_t, int64_t>> active;
 
     for (RouteOp route : routes) {
-      int64_t start = route.getWindow()[0], end = route.getWindow()[1];
+      int64_t start = (*route.getWindow())[0], end = (*route.getWindow())[1];
 
       // Retire routes that finished at or before this route's start.
       SmallVector<std::pair<int64_t, int64_t>> stillActive;

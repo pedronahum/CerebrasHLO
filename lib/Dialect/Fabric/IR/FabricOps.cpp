@@ -22,7 +22,7 @@ LogicalResult ProgramOp::verify() {
   // Invariant 1: every dtensor-producing/consuming op is anchored to a
   // rectangle. For P1 that anchoring is by containment in a fabric.rect.
   WalkResult res = getBody().walk([&](Operation *op) -> WalkResult {
-    if (isa<DistOp, KernelOp, CollectOp, RouteOp>(op) &&
+    if (isa<DistOp, KernelOp, CollectOp>(op) &&
         !op->getParentOfType<RectOp>()) {
       op->emitOpError("must be inside a fabric.rect "
                       "(DESIGN.md §5.1 invariant 1: dtensor anchoring)");
@@ -39,6 +39,15 @@ LogicalResult RectOp::verify() {
     return emitOpError("shape must be [width, height]");
   if (shape[0] <= 0 || shape[1] <= 0)
     return emitOpError("shape extents must be positive");
+
+  // The yield operands provide the rectangle's results.
+  auto yield = cast<YieldOp>(getBody().front().getTerminator());
+  if (yield.getOperands().size() != getNumResults())
+    return emitOpError("yield operand count must match the rectangle's "
+                       "result count");
+  for (unsigned i = 0, e = getNumResults(); i < e; ++i)
+    if (yield.getOperand(i).getType() != getResult(i).getType())
+      return emitOpError("yield operand ") << i << " type must match result";
 
   std::optional<ArrayRef<int64_t>> origin = getOrigin();
   if (!origin)
@@ -61,11 +70,12 @@ LogicalResult RectOp::verify() {
 }
 
 LogicalResult RouteOp::verify() {
-  ArrayRef<int64_t> w = getWindow();
-  if (w.size() != 2)
-    return emitOpError("window must be [start, end]");
-  if (w[0] < 0 || w[1] <= w[0])
-    return emitOpError("window must satisfy 0 <= start < end");
+  if (std::optional<ArrayRef<int64_t>> w = getWindow()) {
+    if (w->size() != 2)
+      return emitOpError("window must be [start, end]");
+    if ((*w)[0] < 0 || (*w)[1] <= (*w)[0])
+      return emitOpError("window must satisfy 0 <= start < end");
+  }
   if (IntegerAttr c = getColorAttr())
     if (c.getInt() < 0)
       return emitOpError("color must be non-negative");

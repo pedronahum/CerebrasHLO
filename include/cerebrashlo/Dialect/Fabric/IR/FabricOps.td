@@ -45,9 +45,12 @@ def Fabric_RectOp : Fabric_Op<"rect", [
   }];
   let arguments = (ins DenseI64ArrayAttr:$shape,
                        OptionalAttr<DenseI64ArrayAttr>:$origin);
+  let results = (outs Variadic<Fabric_DTensorType>:$results);
   let regions = (region SizedRegion<1>:$body);
-  let assemblyFormat =
-      "`shape` $shape (`origin` $origin^)? attr-dict-with-keyword $body";
+  let assemblyFormat = [{
+    `shape` $shape (`origin` $origin^)? attr-dict-with-keyword $body
+    (`->` type($results)^)?
+  }];
   let hasVerifier = 1;
 }
 
@@ -94,11 +97,11 @@ def Fabric_RouteOp : Fabric_Op<"route", []> {
     routes whose windows overlap must receive different colors.
   }];
   let arguments = (ins Fabric_DTensorType:$source,
-                       DenseI64ArrayAttr:$window,
+                       OptionalAttr<DenseI64ArrayAttr>:$window,
                        OptionalAttr<I64Attr>:$color);
   let results = (outs Fabric_DTensorType:$result);
   let assemblyFormat = [{
-    $source `window` $window (`color` $color^)? attr-dict
+    $source (`window` $window^)? (`color` $color^)? attr-dict
     `:` type($source) `->` type($result)
   }];
   let hasVerifier = 1;
