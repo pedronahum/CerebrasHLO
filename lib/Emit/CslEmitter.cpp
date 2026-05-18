@@ -2467,6 +2467,14 @@ FailureOr<EmitResult> emitResidualPipeline(ArrayRef<RectOp> rects,
       return failure();
     }
   }
+  // The residual composer uses S+1 colors (the multicast cx, S-1 sublayer
+  // hops, cf); reject a sublayer that would exceed the 24-color WSE budget.
+  if (static_cast<int>(plan.sublayer.size()) + 1 > 24) {
+    program.emitOpError("residual sublayer needs ")
+        << (plan.sublayer.size() + 1)
+        << " colors, exceeding the 24-color WSE budget";
+    return failure();
+  }
 
   EmitResult result;
   result.layoutCsl = buildResidualLayoutCsl(plan);
@@ -2490,6 +2498,14 @@ FailureOr<EmitResult> emitLinearPipeline(ArrayRef<RectOp> rects,
                                          ArrayRef<KernelOp> ks,
                                          ProgramOp program) {
   int n = static_cast<int>(rects.size());
+  // The linear composer assigns one color per hop; reject a chain that would
+  // exceed the 24-color WSE budget (the generic composer, which reuses colors
+  // across non-overlapping routes, has no such limit).
+  if (n - 1 > 24) {
+    program.emitOpError("linear pipeline needs ")
+        << (n - 1) << " hop colors, exceeding the 24-color WSE budget";
+    return failure();
+  }
   auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
 
   PipePlan plan;

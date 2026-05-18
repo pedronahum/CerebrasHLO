@@ -633,9 +633,16 @@ The `test/` tree (§9) interlocks with the phases:
   §5.4 per-op tolerance bands under `test/parity/`.
 - **P2** — a conformance suite under `test/conformance/` covering the Xern MLIR
   ops the front door accepts.
-- **P4** — property / fuzz tests for the placement and color-allocation passes:
-  generated route graphs checked for "valid coloring **or** typed failure, never
-  a silent conflict." This is where composer correctness is stressed.
+- **P4** — property / fuzz tests for the composer and the placement /
+  color-allocation passes: `test/fuzz/fuzz_composer.py` generates random
+  multi-rectangle Fabric programs (linear chains, fan-outs, stacked residual
+  blocks of random size) and runs `cerebras-hlo-translate` on each, asserting
+  "valid composed CSL **or** a typed error — never a crash, never a silently
+  conflicting `(PE, color)` routing, never an over-budget color." It found a
+  real gap on its first run — a long linear pipeline emitted an out-of-budget
+  `@get_color` silently — now fixed: the linear and residual composers reject
+  an over-budget program with a typed error (the generic composer, which
+  reuses colours, has no such limit).
 - **All phases** — every typed compiler error (§7) carries a regression test
   asserting both the diagnostic and its source mapping.
 
