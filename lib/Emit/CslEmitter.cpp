@@ -364,6 +364,22 @@ void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                       StringRef Y, StringRef O, StringRef rows,
                       StringRef cols);
 
+/// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
+/// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
+/// one sharded on a non-leading dimension (DESIGN.md §17.1). This is the
+/// layout the row-tiled emitter consumes (§17.5 step 3).
+int rowShardFactor(DTensorType t) {
+  ArrayRef<int64_t> layout = t.getLayout();
+  if (layout.empty() || layout.size() != t.getShape().size())
+    return 0; // unsharded, or a malformed layout — treat as single-PE
+  if (layout[0] <= 1)
+    return 0;
+  for (size_t i = 1; i < layout.size(); ++i)
+    if (layout[i] != 1)
+      return 0; // sharded on a trailing dim — not the row-tiled case
+  return static_cast<int>(layout[0]);
+}
+
 /// A row-tiled kernel on a 1xT PE strip — the tiling primitive (DESIGN.md
 /// §12.6). The output's M rows are split T ways: PE t computes rows
 /// [t*M/T, (t+1)*M/T). An input with M rows is distributed row-wise; any
@@ -3534,13 +3550,31 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     program.emitOpError("no fabric.kernel in the program");
     return failure();
   }
-  // A non-square 1xT rectangle selects the row-tiled emitter (DESIGN §12.6):
-  // the kernel's M rows are split across a strip of PEs.
+  // The row-tiled emitter (DESIGN §12.6, §17.5 step 3) splits the kernel's M
+  // rows across a 1xT PE strip. It is selected by the *layout* on the
+  // kernel's output dtensor — `shard [T,1]` — which is the §17 source of
+  // truth; a non-square `[T,1]` rect shape is the legacy selector for an
+  // unsharded program (the tiling examples predating the layout parameter).
   RectOp theRect;
   program.walk([&](RectOp r) { theRect = r; });
+  int layoutT = 0;
+  if (!kernel.getOutputs().empty())
+    if (auto outT = dyn_cast<DTensorType>(kernel.getOutputs()[0].getType()))
+      layoutT = rowShardFactor(outT);
   if (theRect) {
     ArrayRef<int64_t> rs = theRect.getShape();
-    if (rs.size() == 2 && rs[0] > 1 && rs[1] == 1)
+    bool rectStrip = rs.size() == 2 && rs[0] > 1 && rs[1] == 1;
+    if (layoutT > 0) {
+      // A T-way row shard must occupy a matching [T,1] PE strip.
+      if (!rectStrip || rs[0] != layoutT) {
+        kernel.emitOpError("row-sharded output layout [")
+            << layoutT << ",1] requires a [" << layoutT
+            << ",1] fabric.rect";
+        return failure();
+      }
+      return emitRowTiledKernel(program, theRect, kernel, layoutT);
+    }
+    if (rectStrip)
       return emitRowTiledKernel(program, theRect, kernel,
                                 static_cast<int>(rs[0]));
   }
