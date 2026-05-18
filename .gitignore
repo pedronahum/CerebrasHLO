@@ -67,3 +67,7 @@ examples/p5_residual2/csl/
 
 # generic graph pipeline generated CSL
 examples/p5_graph/csl/
+
+# multi-op P2 example: generated CSL and lowered IR
+examples/p2_multiop/csl/
+examples/p2_multiop/*.fabric.mlir

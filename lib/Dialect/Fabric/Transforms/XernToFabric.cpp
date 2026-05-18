@@ -1,9 +1,20 @@
 //===- XernToFabric.cpp - Xern MLIR -> Fabric dialect ---------------------===//
 //
 // The P2 front door (DESIGN.md §10). Consumes Xern MLIR — parsed generically
-// via the import dialect (D12) — and lowers a matmul (`xern.contract`) to a
-// `fabric.kernel @gemm` on a 1x1 rectangle. Named indices collapse to static
-// shapes; SDY sharding attributes are ignored (P2 is single-rectangle).
+// via the import dialect (D12) — and lowers a `xern.kernel` of N operations
+// into an N-rectangle Fabric program: one `fabric.rect` + `fabric.kernel` per
+// op, with each op's result threaded into the rectangles that consume it.
+// Route insertion and the composer then turn that into composed on-fabric CSL.
+//
+// Supported Xern ops (operand order preserved):
+//   xern.contract  -> @gemm       (2 operands)
+//   xern.rmsnorm   -> @rmsnorm    (2 operands)
+//   xern.add       -> @add        (2 operands)
+//   xern.attention -> @attention  (3 operands)
+//
+// A graph input (a `xern.kernel` block argument) becomes a `fabric.dist`; each
+// must feed exactly one op (a shared input would need one dist per consumer).
+// Named indices collapse to static shapes; SDY sharding attributes are ignored.
 //
 //===----------------------------------------------------------------------===//
 #include "cerebrashlo/Dialect/Fabric/IR/FabricOps.h"
@@ -13,6 +24,7 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
 using namespace mlir;
@@ -33,12 +45,25 @@ SmallVector<int64_t> staticShape(xern::TensorType t) {
   return shape;
 }
 
+/// The Fabric kernel a Xern op lowers to, or "" if the op is unsupported.
+StringRef calleeFor(StringRef xernName) {
+  if (xernName == "xern.contract")
+    return "gemm";
+  if (xernName == "xern.rmsnorm")
+    return "rmsnorm";
+  if (xernName == "xern.add")
+    return "add";
+  if (xernName == "xern.attention")
+    return "attention";
+  return "";
+}
+
 struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *ctx = module.getContext();
 
-    // Locate the xern.kernel and its single xern.contract (P2 = one matmul).
+    // Locate the xern.kernel and its body block (graph inputs are its args).
     Operation *kernelOp = nullptr;
     for (Operation &op : *module.getBody())
       if (op.getName().getStringRef() == "xern.kernel")
@@ -47,56 +72,115 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       module.emitError("P2 importer: no xern.kernel in the module");
       return signalPassFailure();
     }
-    Operation *contract = nullptr;
-    kernelOp->walk([&](Operation *o) {
-      if (o->getName().getStringRef() == "xern.contract")
-        contract = o;
-    });
-    if (!contract || contract->getNumOperands() != 2 ||
-        contract->getNumResults() != 1) {
-      kernelOp->emitError("P2 importer expects exactly one xern.contract "
-                          "(a matmul) in the kernel");
+    if (kernelOp->getNumRegions() != 1 || kernelOp->getRegion(0).empty()) {
+      kernelOp->emitError("P2 importer: xern.kernel must have a body");
       return signalPassFailure();
+    }
+    Block &body = kernelOp->getRegion(0).front();
+
+    // The op graph, in program order, plus the xern.return.
+    SmallVector<Operation *> ops;
+    Operation *retOp = nullptr;
+    for (Operation &op : body) {
+      StringRef nm = op.getName().getStringRef();
+      if (nm == "xern.return") {
+        retOp = &op;
+        continue;
+      }
+      ops.push_back(&op);
+    }
+    if (ops.empty()) {
+      kernelOp->emitError("P2 importer: xern.kernel has no operations");
+      return signalPassFailure();
+    }
+    if (!retOp || retOp->getNumOperands() < 1) {
+      kernelOp->emitError("P2 importer: xern.kernel must xern.return a value");
+      return signalPassFailure();
+    }
+    Value returnedVal = retOp->getOperand(0);
+
+    // Validate every op: a known kernel, the right arity, all-tensor operands.
+    for (Operation *o : ops) {
+      StringRef callee = calleeFor(o->getName().getStringRef());
+      if (callee.empty()) {
+        o->emitError("P2 importer: unsupported Xern op '")
+            << o->getName().getStringRef()
+            << "' (expected contract/rmsnorm/add/attention)";
+        return signalPassFailure();
+      }
+      unsigned arity = callee == "attention" ? 3 : 2;
+      if (o->getNumOperands() != arity || o->getNumResults() != 1) {
+        o->emitError("P2 importer: ")
+            << callee << " expects " << arity << " operands and 1 result";
+        return signalPassFailure();
+      }
+      for (Value v : o->getOperands())
+        if (!isa<xern::TensorType>(v.getType())) {
+          o->emitError("P2 importer: operands must be !xern.tensor");
+          return signalPassFailure();
+        }
+      if (!isa<xern::TensorType>(o->getResult(0).getType())) {
+        o->emitError("P2 importer: result must be !xern.tensor");
+        return signalPassFailure();
+      }
     }
 
-    auto aTy = dyn_cast<xern::TensorType>(contract->getOperand(0).getType());
-    auto bTy = dyn_cast<xern::TensorType>(contract->getOperand(1).getType());
-    auto cTy = dyn_cast<xern::TensorType>(contract->getResult(0).getType());
-    if (!aTy || !bTy || !cTy) {
-      contract->emitError("xern.contract operands must be !xern.tensor");
-      return signalPassFailure();
-    }
-    SmallVector<int64_t> aS = staticShape(aTy), bS = staticShape(bTy),
-                         cS = staticShape(cTy);
-    if (aS.size() != 2 || bS.size() != 2 || cS.size() != 2) {
-      contract->emitError("P2 importer supports a 2-D matmul only");
-      return signalPassFailure();
-    }
-    Type elem = aTy.getElementType();
-
-    // Build the Fabric program: A,B in -> @gemm -> C out, on a 1x1 rectangle.
-    auto dtensor = [&](ArrayRef<int64_t> s) {
-      return DTensorType::get(ctx, elem, s);
+    auto dtensor = [&](xern::TensorType t) {
+      return DTensorType::get(ctx, t.getElementType(), staticShape(t));
     };
+
     OpBuilder b(ctx);
     Location loc = kernelOp->getLoc();
     b.setInsertionPointToStart(module.getBody());
-
-    auto program = b.create<ProgramOp>(loc, b.getDenseI64ArrayAttr({8, 3}));
+    int numOps = static_cast<int>(ops.size());
+    auto program = b.create<ProgramOp>(
+        loc, b.getDenseI64ArrayAttr({numOps + 12, 3}));
     b.setInsertionPointToStart(&program.getBody().emplaceBlock());
 
-    auto rect = b.create<RectOp>(loc, /*results=*/TypeRange{},
-                                 b.getDenseI64ArrayAttr({1, 1}),
-                                 /*origin=*/DenseI64ArrayAttr());
-    b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
+    // Name each graph input (kernel block argument): g0, g1, ...
+    DenseMap<Value, std::string> argName;
+    int gi = 0;
+    for (BlockArgument a : body.getArguments())
+      argName[a] = "g" + std::to_string(gi++);
 
-    auto distA = b.create<DistOp>(loc, dtensor(aS), "A");
-    auto distB = b.create<DistOp>(loc, dtensor(bS), "B");
-    auto kernel = b.create<KernelOp>(
-        loc, TypeRange{dtensor(cS)}, FlatSymbolRefAttr::get(ctx, "gemm"),
-        ValueRange{distA, distB});
-    b.create<CollectOp>(loc, "C", kernel.getResult(0));
-    b.create<YieldOp>(loc);
+    // Lower each Xern op to a rectangle; thread results across rectangles.
+    DenseMap<Value, Value> rectResult; // xern op result -> fabric rect result
+    for (Operation *o : ops) {
+      StringRef callee = calleeFor(o->getName().getStringRef());
+      DTensorType resDt =
+          dtensor(cast<xern::TensorType>(o->getResult(0).getType()));
+      bool isOut = o->getResult(0) == returnedVal;
+
+      auto rect = b.create<RectOp>(
+          loc, isOut ? TypeRange{} : TypeRange{resDt},
+          b.getDenseI64ArrayAttr({1, 1}), /*origin=*/DenseI64ArrayAttr());
+      {
+        OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
+
+        SmallVector<Value> kops;
+        for (Value xop : o->getOperands()) {
+          if (auto it = rectResult.find(xop); it != rectResult.end()) {
+            kops.push_back(it->second); // a prior op's result — a cross-rect use
+          } else {
+            // a graph input — materialise a host-ingest dist in this rect.
+            auto t = cast<xern::TensorType>(xop.getType());
+            kops.push_back(
+                b.create<DistOp>(loc, dtensor(t), argName[xop]).getResult());
+          }
+        }
+        auto kernel = b.create<KernelOp>(
+            loc, TypeRange{resDt}, FlatSymbolRefAttr::get(ctx, callee), kops);
+        if (isOut) {
+          b.create<CollectOp>(loc, "Y", kernel.getResult(0));
+          b.create<YieldOp>(loc);
+        } else {
+          b.create<YieldOp>(loc, ValueRange{kernel.getResult(0)});
+        }
+      }
+      if (!isOut)
+        rectResult[o->getResult(0)] = rect.getResult(0);
+    }
 
     kernelOp->erase();
   }

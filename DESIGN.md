@@ -475,10 +475,22 @@ the post-`ManualComputation` boundary. A small XERN-side change — a
 the module at the interception point — is a **P2 work item**.
 
 **The import dialect.** To parse the dumped Xern MLIR, CerebrasHLO registers a
-CerebrasHLO-side mirror of the Xern op/type subset it needs — for P2: `!xern.tensor`
-(named-index tensors via `#xern.index`), `xern.kernel`, `xern.contract`,
-`xern.reduce`, `xern.return`. SDY sharding attributes are tolerated and, for P2,
-ignored (single-rectangle lowering).
+CerebrasHLO-side mirror of the Xern op/type subset it needs — `!xern.tensor`
+(named-index tensors via `#xern.index`) is a real type; the Xern *ops* are
+parsed generically (D12), so no XERN C++ is linked.
+
+**Multi-op lowering — done.** The `--xern-to-fabric` pass lowers a `xern.kernel`
+of N operations into an N-rectangle Fabric program: one `fabric.rect` +
+`fabric.kernel` per op, with each op's result threaded into the rectangles that
+consume it. The supported ops map operand-order-preserving onto the kernel
+library — `xern.contract → @gemm`, `xern.rmsnorm → @rmsnorm`, `xern.add → @add`,
+`xern.attention → @attention`; graph inputs (kernel block arguments) become
+`fabric.dist` host-ingest ops. The lowered program flows straight through route
+insertion and the composer, so an arbitrary supported Xern graph becomes
+composed on-fabric CSL. `examples/p2_multiop` runs a matmul→rmsnorm MLP-block
+fragment end to end from Xern MLIR. SDY sharding attributes are still ignored
+(spatial sharding is a later workstream). Remaining P2 item: the XERN-side dump
+hook above (a change in the `XERN/` repo, not this one).
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.

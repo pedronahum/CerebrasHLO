@@ -4,9 +4,10 @@
 
 // CHECK: fabric.program
 // CHECK: fabric.rect shape [1, 1]
-// CHECK: fabric.dist "A"
+// CHECK: fabric.dist "g0"
+// CHECK: fabric.dist "g1"
 // CHECK: fabric.kernel @gemm
-// CHECK: fabric.collect "C"
+// CHECK: fabric.collect "Y"
 "xern.kernel"() ({
 ^entry(%A: !xern.tensor<[#xern.index<"M", 16>, #xern.index<"K", 16>], f32>,
        %B: !xern.tensor<[#xern.index<"K", 16>, #xern.index<"N", 16>], f32>):
