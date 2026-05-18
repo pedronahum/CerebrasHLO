@@ -14,10 +14,9 @@ explains, it cannot be a clone of it.
 > attention, RMSNorm), the routing/scheduling/color-allocation passes, the
 > cslc driver + runtime. Multi-kernel composition (B) is under way — the
 > emitter *generates* composed pipelines, dispatching on route topology:
-> N-stage heterogeneous linear chains, one-level fan-out (a root broadcast to
-> K leaves), and two-producer fan-in (an `@add` join). **§12.6 records progress
-> and the remaining follow-up: a fully-general arbitrary-topology composed-CSL
-> generator.**
+> N-stage heterogeneous linear chains, fan-out, fan-in, and the residual
+> diamond (`y = x + f(x)`). **§12.6 records progress and the remaining
+> follow-up: a fully-general arbitrary-topology composed-CSL generator.**
 > Earlier decisions: D12 (Xern MLIR as textual interchange), D13 (color as an
 > allocator-set attribute). Review-response history is in §16.
 
@@ -544,15 +543,20 @@ dispatches:
   producers joined by an `@add`. The join sits between the producers on the
   PE row, with two colors converging on it; it receives both streams behind a
   2-way barrier, then adds. Example: `p5_fanin` (`{gemm, gemm} → add`).
+- **Residual** — `emitResidualPipeline` composes a diamond DAG: `y = x + f(x)`
+  — fan-out and fan-in in one program. The root produces `x`; `x` is multicast
+  to the sublayer `f` and to the `@add`; the add barriers `x` and `f(x)` and
+  sums them — a true transformer residual. Example: `p5_residual`
+  (`y = x + rmsnorm(x)`).
 
 Adding a composable kernel is a body emitter + a branch.
 
-**Remaining.** The generator handles linear chains, one-level fan-out, and
-two-producer fan-in on a 1-D PE row. The endgame is the **fully-general
-arbitrary-topology** generator: combined fan-out + fan-in in one program (a
-true residual block — `y = x + f(x)`), multi-level DAGs, a 2-D PE layout, and
-taking the placement/colors from the P4 passes rather than the emitter's own
-1×N assignment.
+**Remaining.** The generator handles linear chains, fan-out, fan-in, and the
+residual diamond on a 1-D PE row. The endgame is the **fully-general
+arbitrary-topology** generator: multi-level DAGs (a residual whose sublayer is
+itself a multi-stage pipeline; stacked blocks), a 2-D PE layout, and taking the
+placement/colors from the P4 passes rather than the emitter's own 1×N
+assignment.
 
 This is the single largest piece of remaining compiler work and is a
 prerequisite for P5 (whole transformer blocks). It is tracked here as a

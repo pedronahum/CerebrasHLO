@@ -58,3 +58,6 @@ examples/p5_fanout/csl/
 
 # fan-in pipeline generated CSL
 examples/p5_fanin/csl/
+
+# residual pipeline generated CSL
+examples/p5_residual/csl/

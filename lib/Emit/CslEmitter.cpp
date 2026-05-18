@@ -2012,6 +2012,385 @@ FailureOr<EmitResult> emitFaninPipeline(ArrayRef<RectOp> rects,
   return result;
 }
 
+/// A residual composition: y = x + f(x). The root produces x; a sublayer f
+/// consumes x; an @add joins x and f(x). This is a diamond route DAG — it
+/// combines fan-out (x reaches both f and the add) with fan-in (the add joins
+/// two streams) in one program: a true transformer residual. DESIGN.md §12.6.
+struct ResidualPlan {
+  bool attnRoot;
+  int64_t rows, cols, k0; // x is [rows x cols]; k0 = gemm K / attention Tk
+  PipeStage sublayer;     // f: Gemm or Rmsnorm — must preserve [rows x cols]
+};
+
+/// Residual layout: a 1x3 PE row — root on PE 0, sublayer f on PE 1, the @add
+/// on PE 2. Color cx carries x; it is multicast (PE 1 both consumes it and
+/// forwards it east to PE 2). Color cf carries f(x) from PE 1 to PE 2.
+std::string buildResidualLayoutCsl(const ResidualPlan &p) {
+  std::string rows = p.attnRoot ? "Tq" : "M";
+  bool subGemm = p.sublayer.kind == PipeStage::Gemm;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO composed residual pipeline layout — generated.\n"
+     << "// y = x + f(x): root (PE 0), sublayer f (PE 1), add (PE 2).\n"
+     << "param " << (p.attnRoot ? "Tq" : "M") << ": i16;\n"
+     << "param " << (p.attnRoot ? "Tk" : "K") << ": i16;\n"
+     << "param " << (p.attnRoot ? "D" : "N") << ": i16;\n\n"
+     << "const cx: color = @get_color(0);\n"
+     << "const cf: color = @get_color(1);\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = 3, .height = 1 });\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(3, 1);\n";
+  std::string tile = p.attnRoot ? ".Tq = Tq, .Tk = Tk, .D = D"
+                                : ".M = M, .K = K, .N = N";
+  for (int pe = 0; pe < 3; ++pe)
+    os << "  @set_tile_code(" << pe << ", 0, \"pe.csl\", .{\n"
+       << "    .memcpy_params = memcpy.get_params(" << pe << "),\n"
+       << "    .pe_id = " << pe << ", " << tile << ",\n"
+       << "    .send_color = " << (pe == 1 ? "cf" : "cx")
+       << ", .recv_color_x = cx, .recv_color_f = cf,\n"
+       << "    .xfer_extent = " << rows << " * " << p.cols << ",\n"
+       << "  });\n";
+  // cx: root -> {sublayer, add}, multicast through PE 1.
+  os << "  @set_color_config(0, 0, cx, "
+        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
+     << "  @set_color_config(1, 0, cx, "
+        ".{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP, EAST } } });\n"
+     << "  @set_color_config(2, 0, cx, "
+        ".{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n"
+     // cf: sublayer -> add.
+     << "  @set_color_config(1, 0, cf, "
+        ".{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });\n"
+     << "  @set_color_config(2, 0, cf, "
+        ".{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });\n";
+  if (p.attnRoot)
+    os << "  @export_name(\"Q\", [*]f32, true);\n"
+       << "  @export_name(\"K\", [*]f32, true);\n"
+       << "  @export_name(\"V\", [*]f32, true);\n";
+  else
+    os << "  @export_name(\"A\", [*]f32, true);\n"
+       << "  @export_name(\"B\", [*]f32, true);\n";
+  os << "  @export_name(\"" << (subGemm ? "W" : "G")
+     << "\", [*]f32, true);\n"
+     << "  @export_name(\"Y\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+/// Residual pe.csl: PE 0 produces x and broadcasts it; PE 1 receives x,
+/// computes f(x) and sends it on; PE 2 receives both x and f(x) (a 2-way
+/// barrier) and adds them.
+std::string buildResidualPeCsl(const ResidualPlan &p) {
+  std::string rows = p.attnRoot ? "Tq" : "M";
+  std::string cols = p.attnRoot ? "D" : "N";
+  bool subGemm = p.sublayer.kind == PipeStage::Gemm;
+  std::string host = subGemm ? "W" : "G";
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO composed residual pipeline — generated, do not edit.\n"
+     << "// y = x + f(x).  PE 0: " << (p.attnRoot ? "attention" : "gemm")
+     << " root;  PE 1: " << (subGemm ? "gemm" : "rmsnorm")
+     << " sublayer f;  PE 2: @add join.\n"
+     << "// A diamond route DAG — x is multicast to f and to the add; the\n"
+     << "// intermediates never return to the host (DESIGN.md §3, §12.6).\n\n"
+     << "param memcpy_params;\n"
+     << "param pe_id: i16;\n"
+     << "param " << (p.attnRoot ? "Tq" : "M") << ": i16;\n"
+     << "param " << (p.attnRoot ? "Tk" : "K") << ": i16;\n"
+     << "param " << (p.attnRoot ? "D" : "N") << ": i16;\n"
+     << "param send_color: color;\n"
+     << "param recv_color_x: color;\n"
+     << "param recv_color_f: color;\n"
+     << "param xfer_extent: i16;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math    = @import_module(\"<math>\");\n\n"
+     << "const send_oq   = @get_output_queue(2);\n"
+     << "const recv_iq_x = @get_input_queue(2);\n"
+     << "const recv_iq_f = @get_input_queue(3);\n"
+     << "const exit_task_id: local_task_id = @get_local_task_id(9);\n"
+     << "const rx_task_id:   local_task_id = @get_local_task_id(10);\n"
+     << "const rf_task_id:   local_task_id = @get_local_task_id(11);\n"
+     << "const eps: f32 = 1.0e-5;\n\n";
+  if (p.attnRoot)
+    os << "var Q = @zeros([Tq*D]f32);\n"
+       << "var K = @zeros([Tk*D]f32);\n"
+       << "var V = @zeros([Tk*D]f32);\n"
+       << "var Srow = @zeros([Tk]f32);\n";
+  else
+    os << "var A = @zeros([M*K]f32);\n"
+       << "var B = @zeros([K*N]f32);\n";
+  if (subGemm)
+    os << "var W = @zeros([" << cols << "*" << cols << "]f32);\n";
+  else
+    os << "var G = @zeros([" << cols << "]f32);\n";
+  os << "var Cx = @zeros([" << rows << "*" << cols
+     << "]f32); // x (root output / received)\n"
+     << "var Cf = @zeros([" << rows << "*" << cols
+     << "]f32); // f(x)\n"
+     << "var Y  = @zeros([" << rows << "*" << cols << "]f32);\n"
+     << "var arrived: i16 = 0;      // join barrier\n\n";
+  if (p.attnRoot)
+    os << "var Q_ptr: [*]f32 = &Q;\n"
+       << "var K_ptr: [*]f32 = &K;\n"
+       << "var V_ptr: [*]f32 = &V;\n";
+  else
+    os << "var A_ptr: [*]f32 = &A;\n"
+       << "var B_ptr: [*]f32 = &B;\n";
+  os << "var " << host << "_ptr: [*]f32 = &" << host << ";\n"
+     << "var Y_ptr: [*]f32 = &Y;\n\n";
+  if (p.attnRoot)
+    emitAttentionComputeFn(os, "stage0", "Q", "K", "V", "Cx");
+  else
+    emitGemmComputeFn(os, "stage0", "A", "B", "Cx", "M", "K", "N");
+  os << "\n";
+  if (subGemm)
+    emitGemmComputeFn(os, "sublayer", "Cx", "W", "Cf", rows, cols, cols);
+  else
+    emitRmsNormComputeFn(os, "sublayer", "Cx", "G", "Cf", rows, cols);
+  os << "\n";
+  emitAddComputeFn(os, "join", "Cx", "Cf", "Y", rows, cols);
+  os << "\n"
+     << "fn send_x() void { // broadcast x\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cx, .extent = xfer_extent });\n"
+     << "  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+     << "                    .extent = xfer_extent, .output_queue = send_oq\n"
+     << "                  } else .{\n"
+     << "                    .fabric_color = send_color, "
+        ".extent = xfer_extent,\n"
+     << "                    .output_queue = send_oq\n"
+     << "                  });\n"
+     << "  @fmovs(out_dsd, c_dsd, "
+        ".{ .async = true, .activate = exit_task_id });\n"
+     << "}\n\n"
+     << "fn send_f() void { // forward f(x) to the add\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cf, .extent = xfer_extent });\n"
+     << "  const out_dsd = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+     << "                    .extent = xfer_extent, .output_queue = send_oq\n"
+     << "                  } else .{\n"
+     << "                    .fabric_color = send_color, "
+        ".extent = xfer_extent,\n"
+     << "                    .output_queue = send_oq\n"
+     << "                  });\n"
+     << "  @fmovs(out_dsd, c_dsd, "
+        ".{ .async = true, .activate = exit_task_id });\n"
+     << "}\n\n"
+     << "fn recv_x() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cx, .extent = xfer_extent });\n"
+     << "  const in_dsd = @get_dsd(fabin_dsd, "
+        ".{ .extent = xfer_extent, .input_queue = recv_iq_x });\n"
+     << "  @fmovs(c_dsd, in_dsd, "
+        ".{ .async = true, .activate = rx_task_id });\n"
+     << "}\n\n"
+     << "fn recv_f() void {\n"
+     << "  const c_dsd = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &Cf, .extent = xfer_extent });\n"
+     << "  const in_dsd = @get_dsd(fabin_dsd, "
+        ".{ .extent = xfer_extent, .input_queue = recv_iq_f });\n"
+     << "  @fmovs(c_dsd, in_dsd, "
+        ".{ .async = true, .activate = rf_task_id });\n"
+     << "}\n\n"
+     << "fn finish_join() void {\n"
+     << "  join();\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "task rx_task() void {\n"
+     << "  if (pe_id == 1) {\n"
+     << "    sublayer();        // f(x) -> Cf\n"
+     << "    send_f();          // forward f(x) to the add\n"
+     << "  } else {\n"
+     << "    arrived += 1;      // x arrived at the add\n"
+     << "    if (arrived == 2) { finish_join(); }\n"
+     << "  }\n"
+     << "}\n\n"
+     << "task rf_task() void {\n"
+     << "  arrived += 1;        // f(x) arrived at the add\n"
+     << "  if (arrived == 2) { finish_join(); }\n"
+     << "}\n\n"
+     << "task exit_task() void {\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "fn main() void {\n"
+     << "  if (pe_id == 0) {\n"
+     << "    stage0();          // x -> Cx\n"
+     << "    send_x();          // broadcast x\n"
+     << "  } else if (pe_id == 1) {\n"
+     << "    recv_x();\n"
+     << "  } else {\n"
+     << "    recv_x();\n"
+     << "    recv_f();\n"
+     << "  }\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @bind_local_task(exit_task, exit_task_id);\n"
+     << "  @bind_local_task(rx_task, rx_task_id);\n"
+     << "  @bind_local_task(rf_task, rf_task_id);\n"
+     << "  @initialize_queue(send_oq,\n"
+     << "                    if (@is_arch(\"wse3\")) .{ .color = send_color } "
+        "else .{});\n"
+     << "  @initialize_queue(recv_iq_x, .{ .color = recv_color_x });\n"
+     << "  @initialize_queue(recv_iq_f, .{ .color = recv_color_f });\n";
+  if (p.attnRoot)
+    os << "  @export_symbol(Q_ptr, \"Q\");\n"
+       << "  @export_symbol(K_ptr, \"K\");\n"
+       << "  @export_symbol(V_ptr, \"V\");\n";
+  else
+    os << "  @export_symbol(A_ptr, \"A\");\n"
+       << "  @export_symbol(B_ptr, \"B\");\n";
+  os << "  @export_symbol(" << host << "_ptr, \"" << host << "\");\n"
+     << "  @export_symbol(Y_ptr, \"Y\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  return out;
+}
+
+/// The residual manifest: root inputs on PE 0, the sublayer's host parameter
+/// on PE 1, the joined Y from PE 2.
+std::string buildResidualManifest(const ResidualPlan &p) {
+  bool subGemm = p.sublayer.kind == PipeStage::Gemm;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"pipeline\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"cslc_params\": \"";
+  if (p.attnRoot)
+    os << "Tq:" << p.rows << ",Tk:" << p.k0 << ",D:" << p.cols;
+  else
+    os << "M:" << p.rows << ",K:" << p.k0 << ",N:" << p.cols;
+  os << "\",\n"
+     << "  \"fabric_dims\": [12, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n";
+  if (p.attnRoot)
+    os << "    { \"name\": \"Q\", \"shape\": [" << p.rows << ", " << p.cols
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+       << "    { \"name\": \"K\", \"shape\": [" << p.k0 << ", " << p.cols
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+       << "    { \"name\": \"V\", \"shape\": [" << p.k0 << ", " << p.cols
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n";
+  else
+    os << "    { \"name\": \"A\", \"shape\": [" << p.rows << ", " << p.k0
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n"
+       << "    { \"name\": \"B\", \"shape\": [" << p.k0 << ", " << p.cols
+       << "], \"dtype\": \"f32\", \"pe\": [0, 0] },\n";
+  if (subGemm)
+    os << "    { \"name\": \"W\", \"shape\": [" << p.cols << ", " << p.cols
+       << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n";
+  else
+    os << "    { \"name\": \"G\", \"shape\": [" << p.cols
+       << "], \"dtype\": \"f32\", \"pe\": [1, 0] }\n";
+  os << "  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"Y\", \"shape\": [" << p.rows << ", " << p.cols
+     << "], \"dtype\": \"f32\", \"pe\": [2, 0] }\n"
+     << "  ]\n}\n";
+  return out;
+}
+
+/// Emit a composed residual pipeline: y = x + f(x).
+FailureOr<EmitResult> emitResidualPipeline(ArrayRef<RectOp> rects,
+                                           ArrayRef<KernelOp> ks,
+                                           ProgramOp program) {
+  (void)rects;
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  ResidualPlan plan;
+
+  KernelOp root = ks[0];
+  if (root.getCallee() == "gemm") {
+    if (root.getInputs().size() != 2) {
+      root.emitOpError("residual @gemm root expects 2 inputs");
+      return failure();
+    }
+    DTensorType a = dt(root.getInputs()[0]), b = dt(root.getInputs()[1]);
+    if (!a || !b || a.getShape().size() != 2 || b.getShape().size() != 2 ||
+        !a.getElementType().isF32() || !b.getElementType().isF32() ||
+        a.getShape()[1] != b.getShape()[0]) {
+      root.emitOpError("residual @gemm root operands must be f32 2-D dtensors "
+                       "forming a valid A@B");
+      return failure();
+    }
+    plan.attnRoot = false;
+    plan.rows = a.getShape()[0];
+    plan.k0 = a.getShape()[1];
+    plan.cols = b.getShape()[1];
+  } else if (root.getCallee() == "attention") {
+    if (root.getInputs().size() != 3) {
+      root.emitOpError("residual @attention root expects 3 inputs");
+      return failure();
+    }
+    DTensorType q = dt(root.getInputs()[0]), kk = dt(root.getInputs()[1]),
+                v = dt(root.getInputs()[2]);
+    for (DTensorType t : {q, kk, v})
+      if (!t || t.getShape().size() != 2 || !t.getElementType().isF32()) {
+        root.emitOpError("residual @attention operands must be f32 2-D "
+                         "dtensors");
+        return failure();
+      }
+    if (kk.getShape()[1] != q.getShape()[1] ||
+        v.getShape()[0] != kk.getShape()[0] ||
+        v.getShape()[1] != q.getShape()[1]) {
+      root.emitOpError("residual @attention shapes must be Q[Tq,D] K[Tk,D] "
+                       "V[Tk,D]");
+      return failure();
+    }
+    plan.attnRoot = true;
+    plan.rows = q.getShape()[0];
+    plan.k0 = kk.getShape()[0];
+    plan.cols = q.getShape()[1];
+  } else {
+    program.emitOpError("residual root must be @gemm or @attention");
+    return failure();
+  }
+
+  // The sublayer f must preserve [rows x cols] so x + f(x) is well-defined.
+  KernelOp sub = ks[1];
+  if (sub.getInputs().size() != 2) {
+    sub.emitOpError("residual sublayer expects 2 inputs (x and a host "
+                    "parameter)");
+    return failure();
+  }
+  DTensorType host = dt(sub.getInputs()[1]);
+  if (sub.getCallee() == "rmsnorm") {
+    if (!host || host.getShape().size() != 1 ||
+        host.getShape()[0] != plan.cols) {
+      sub.emitOpError("residual @rmsnorm gamma must be a 1-D dtensor of the "
+                      "tensor width");
+      return failure();
+    }
+    plan.sublayer = {PipeStage::Rmsnorm, plan.cols};
+  } else if (sub.getCallee() == "gemm") {
+    if (!host || host.getShape().size() != 2 ||
+        host.getShape()[0] != plan.cols || host.getShape()[1] != plan.cols ||
+        !host.getElementType().isF32()) {
+      sub.emitOpError("residual @gemm sublayer weight must be a square f32 "
+                      "dtensor [cols, cols] (it must preserve the shape)");
+      return failure();
+    }
+    plan.sublayer = {PipeStage::Gemm, plan.cols};
+  } else {
+    sub.emitOpError("residual sublayer must be @gemm or @rmsnorm");
+    return failure();
+  }
+
+  EmitResult result;
+  result.layoutCsl = buildResidualLayoutCsl(plan);
+  result.peCsl = buildResidualPeCsl(plan);
+  result.manifestJson = buildResidualManifest(plan);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.program\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(program)) +
+      "\", \"detail\": \"residual y = x + f(x)\" }\n  ]\n}\n";
+  return result;
+}
+
 /// Emit a composed on-fabric N-stage *linear* pipeline. Stage 0 is @gemm or
 /// @attention; stages 1..N-1 are @gemm or @rmsnorm. The composer threads the
 /// tensor shape through the stages (a gemm re-projects the width, rmsnorm
@@ -2186,21 +2565,29 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     if (in0 != root)
       allFromRoot = false;
   }
-  if (allFromPrev)
-    return emitLinearPipeline(rects, ks, program);
-  if (allFromRoot)
-    return emitFanoutPipeline(rects, ks, program);
-  // Fan-in: the last rectangle joins two producer rectangles via @add.
+  // A converging @add join is the most specific shape — check it first (its
+  // root-feeding `add` would otherwise read as a fan-out leaf). It is a
+  // residual (y = x + f(x)) when one joined rectangle is the sublayer of the
+  // other (rect 1 consumes rect 0), and a fan-in when the two are independent.
   if (n == 3 && ks[2].getCallee() == "add" && ks[2].getInputs().size() == 2) {
     Value j0 = resolve(ks[2].getInputs()[0]);
     Value j1 = resolve(ks[2].getInputs()[1]);
     Value p0 = rectResult(rects[0]), p1 = rectResult(rects[1]);
-    if ((j0 == p0 && j1 == p1) || (j0 == p1 && j1 == p0))
+    if ((j0 == p0 && j1 == p1) || (j0 == p1 && j1 == p0)) {
+      Value subIn = ks[1].getInputs().empty() ? Value()
+                                              : resolve(ks[1].getInputs()[0]);
+      if (subIn == p0)
+        return emitResidualPipeline(rects, ks, program);
       return emitFaninPipeline(rects, ks, program);
+    }
   }
+  if (allFromPrev)
+    return emitLinearPipeline(rects, ks, program);
+  if (allFromRoot)
+    return emitFanoutPipeline(rects, ks, program);
   program.emitOpError("composed pipeline must be a linear chain, a one-level "
-                      "fan-out, or a two-producer fan-in (other topologies "
-                      "are not yet supported)");
+                      "fan-out, a two-producer fan-in, or a residual (other "
+                      "topologies are not yet supported)");
   return failure();
 }
 
