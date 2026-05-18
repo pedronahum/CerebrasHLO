@@ -1,4 +1,5 @@
 add_mlir_dialect_library(CerebrasHLOFabricTransforms
+  ColorAllocation.cpp
   Placement.cpp
   XernToFabric.cpp
 

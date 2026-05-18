@@ -84,4 +84,24 @@ def Fabric_KernelOp : Fabric_Op<"kernel", []> {
   }];
 }
 
+def Fabric_RouteOp : Fabric_Op<"route", []> {
+  let summary = "Carry a dtensor between PE rectangles over a fabric color.";
+  let description = [{
+    Moves the `source` dtensor from its producing rectangle to a consumer.
+    `window` is the `[start, end)` pipeline-stage interval the route occupies
+    (DESIGN.md §5.5). `color` is the fabric color assigned in place by the
+    color-allocation pass (§5.3); an absent `color` means unallocated. Two
+    routes whose windows overlap must receive different colors.
+  }];
+  let arguments = (ins Fabric_DTensorType:$source,
+                       DenseI64ArrayAttr:$window,
+                       OptionalAttr<I64Attr>:$color);
+  let results = (outs Fabric_DTensorType:$result);
+  let assemblyFormat = [{
+    $source `window` $window (`color` $color^)? attr-dict
+    `:` type($source) `->` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 #endif // CEREBRASHLO_FABRIC_OPS_TD

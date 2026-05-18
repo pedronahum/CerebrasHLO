@@ -37,6 +37,7 @@ on a recommendation that may be revisited at the noted phase.
 | D10 | Training | A distinct workstream: stateful Fabric IR (resident weights/optimizer state) + multi-step runtime orchestration. Inheriting the backward *graph* from XERN is necessary but not sufficient | Confirmed v0.2 — see §11 |
 | D11 | How kernel templates declare their interface | `fabric.kernel_decl` MLIR symbols — one parameterized symbol per kernel family; cost-model-driven variant selection; structurally verified call sites | Confirmed v0.3 — see §6.1 |
 | D12 | How CerebrasHLO consumes Xern MLIR | As a **textual interchange format** — a CerebrasHLO-side import dialect mirrors the Xern op/type subset it needs. CerebrasHLO does **not** link XERN's `xern_dialect` C++ library: XERN builds against XLA's bundled LLVM, CerebrasHLO against Homebrew LLVM 22, and the two are ABI-incompatible | Confirmed v0.4 — see §10 |
+| D13 | How an allocated fabric color is represented | An integer `color` attribute on `fabric.route`, set in place by the `fabric-allocate-colors` pass (mirroring how placement sets `origin`). Supersedes the §5.2 strawman's SSA-`!fabric.color`-value idea — color allocation is an in-place annotation pass, not a structural rewrite | Confirmed v0.5 — see §5.3 |
 
 ---
 

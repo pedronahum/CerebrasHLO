@@ -14,6 +14,22 @@ def XernToFabric : Pass<"xern-to-fabric", "::mlir::ModuleOp"> {
   let dependentDialects = ["::cerebrashlo::fabric::FabricDialect"];
 }
 
+def FabricAllocateColors
+    : Pass<"fabric-allocate-colors", "::cerebrashlo::fabric::ProgramOp"> {
+  let summary = "Assign fabric colors to routes under the color budget.";
+  let description = [{
+    Greedy interval-graph coloring over route timing windows (DESIGN.md §5.3):
+    routes whose `[start, end)` windows overlap receive distinct colors. Sets
+    the `color` attribute on each `fabric.route` in place. Color exhaustion is
+    a typed, source-mapped error on the offending route — never a silent
+    conflict.
+  }];
+  let options = [
+    Option<"maxColors", "max-colors", "unsigned", "24",
+           "number of routable fabric colors (WSE-3 has 24)">,
+  ];
+}
+
 def FabricPlacement
     : Pass<"fabric-placement", "::cerebrashlo::fabric::ProgramOp"> {
   let summary = "Assign a fabric origin to every unplaced rectangle.";
