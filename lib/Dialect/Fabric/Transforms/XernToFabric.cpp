@@ -22,6 +22,10 @@
 // identity: it is a cross-system orchestration op, and CerebrasHLO compiles
 // one wafer where the tensor is already whole (DESIGN.md §10).
 //
+// A `xern.constant` becomes a host-ingest `fabric.dist` named k0, k1, ... —
+// the WSE has no device-resident constant, weights stream from the host — and
+// its value is recorded on the program as `xern.host_constants`.
+//
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
@@ -51,6 +55,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 
@@ -168,12 +173,27 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     // one wafer, where the tensor is whole, so a shape-preserving collective
     // is identity: its result is aliased to its operand and the op vanishes.
     SmallVector<Operation *> ops;
+    SmallVector<Operation *> constants; // xern.constant ops, in program order
     DenseMap<Value, Value> aliased; // a folded op's result -> its source value
     Operation *retOp = nullptr;
     for (Operation &op : body) {
       StringRef nm = op.getName().getStringRef();
       if (nm == "xern.return") {
         retOp = &op;
+        continue;
+      }
+      if (nm == "xern.constant") {
+        // A compile-time-known tensor. CerebrasHLO has no device-resident
+        // constant — on the WSE, weights stream from the host (DESIGN.md
+        // §10). So a constant becomes a host-ingested input: a `fabric.dist`
+        // named k0, k1, ...; the host supplies its data like any input.
+        if (op.getNumOperands() != 0 || op.getNumResults() != 1 ||
+            !isa<xern::TensorType>(op.getResult(0).getType())) {
+          op.emitError("P2 importer: xern.constant must have 0 operands and "
+                       "one !xern.tensor result");
+          return signalPassFailure();
+        }
+        constants.push_back(&op);
         continue;
       }
       if (nm == "xern.collective") {
@@ -265,6 +285,21 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     int gi = 0;
     for (BlockArgument a : body.getArguments())
       argName[a] = "g" + std::to_string(gi++);
+
+    // Name each xern.constant k0, k1, ... — it lowers the same way as a graph
+    // input (a host-ingest dist). The constant values are recorded on the
+    // program as `xern.host_constants` so the host boundary stays auditable:
+    // the runtime is responsible for supplying that data under the k-name.
+    SmallVector<NamedAttribute> hostConstants;
+    for (auto [ki, c] : llvm::enumerate(constants)) {
+      std::string name = "k" + std::to_string(ki);
+      argName[c->getResult(0)] = name;
+      if (Attribute v = opAttr(c, "value"))
+        hostConstants.emplace_back(StringAttr::get(ctx, name), v);
+    }
+    if (!hostConstants.empty())
+      program->setAttr("xern.host_constants",
+                       DictionaryAttr::get(ctx, hostConstants));
 
     // Lower each Xern op to a rectangle; thread results across rectangles.
     DenseMap<Value, Value> rectResult; // xern op result -> fabric rect result
