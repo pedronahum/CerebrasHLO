@@ -553,6 +553,152 @@ FailureOr<EmitResult> emitRowTiledKernel(ProgramOp program, RectOp rect,
   return result;
 }
 
+// Defined below (with the composer's reusable stage bodies); forward-declared
+// so the batched-attention strip can reuse the 2-D attention body.
+void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
+                            StringRef K, StringRef V, StringRef O,
+                            StringRef Tq, StringRef Tk, StringRef D,
+                            StringRef Srow, StringRef scaleExpr);
+
+/// Batched attention on a 1xT PE strip (DESIGN.md §10 — xat ingestion stage
+/// 1b). Each of T (batch x head) slices is an *independent* 2-D attention;
+/// the batch dimension is folded into the rows, so Q/K/V/O all arrive as
+/// [T*S, D] and PE t computes slice t. No inter-PE routing — the manifest's
+/// `tiling: "rows"` drives the host slab distribute/gather, exactly as for a
+/// row-tiled kernel. The per-PE body is the proven 2-D attention.
+FailureOr<EmitResult> emitBatchedAttention(ProgramOp program, RectOp rect,
+                                           KernelOp kernel, int T) {
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  if (kernel.getInputs().size() != 3 || kernel.getOutputs().size() != 1) {
+    kernel.emitOpError("batched @attention expects 3 inputs and 1 output");
+    return failure();
+  }
+  DTensorType q = dtOf(kernel.getInputs()[0]), k = dtOf(kernel.getInputs()[1]),
+              v = dtOf(kernel.getInputs()[2]), o = dtOf(kernel.getOutputs()[0]);
+  for (DTensorType t : {q, k, v, o})
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2) {
+      kernel.emitOpError("batched @attention operands must be f32 2-D dtensors");
+      return failure();
+    }
+  int64_t D = q.getShape()[1];
+  if (q.getShape()[0] % T || k.getShape()[0] % T || o.getShape()[0] % T) {
+    rect.emitOpError("batched @attention: row counts must be divisible by T (")
+        << T << ")";
+    return failure();
+  }
+  int64_t Sq = q.getShape()[0] / T, Sk = k.getShape()[0] / T;
+  if (k.getShape()[1] != D || v.getShape()[1] != D || o.getShape()[1] != D ||
+      v.getShape()[0] != k.getShape()[0] ||
+      o.getShape()[0] != q.getShape()[0]) {
+    kernel.emitOpError("batched @attention shapes must be Q[T*Sq,D] "
+                       "K[T*Sk,D] V[T*Sk,D] -> O[T*Sq,D]");
+    return failure();
+  }
+  auto dQ = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto dK = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  auto dV = kernel.getInputs()[2].getDefiningOp<DistOp>();
+  if (!dQ || !dK || !dV) {
+    kernel.emitOpError("batched @attention inputs must come from fabric.dist");
+    return failure();
+  }
+  std::string Q = dQ.getName().str(), K = dK.getName().str(),
+              V = dV.getName().str(), O = "Y";
+  program.getBody().walk([&](CollectOp c) { O = c.getName().str(); });
+
+  // The QK^T scale — a `scale` attribute overrides the default 1/sqrt(D).
+  double effScale = 1.0 / std::sqrt((double)D);
+  std::string scaleExpr;
+  if (auto sc = kernel->getAttrOfType<FloatAttr>("scale")) {
+    effScale = sc.getValueAsDouble();
+    llvm::raw_string_ostream ss(scaleExpr);
+    ss << llvm::format("%.8e", effScale);
+  }
+
+  EmitResult result;
+  // ---- layout.csl: a 1xT strip, every PE identical ----
+  {
+    llvm::raw_string_ostream os(result.layoutCsl);
+    os << "// CerebrasHLO batched-attention layout — generated.\n"
+       << "// " << T << " (batch x head) slices, one per PE.\n"
+       << "param Sq: i16;\nparam Sk: i16;\nparam D: i16;\n\n"
+       << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+          ".{ .width = "
+       << T << ", .height = 1 });\n\n"
+       << "layout {\n  @set_rectangle(" << T << ", 1);\n";
+    for (int t = 0; t < T; ++t)
+      os << "  @set_tile_code(" << t << ", 0, \"pe.csl\", .{\n"
+         << "    .memcpy_params = memcpy.get_params(" << t << "),\n"
+         << "    .Sq = Sq, .Sk = Sk, .D = D,\n  });\n";
+    for (const std::string &n : {Q, K, V})
+      os << "  @export_name(\"" << n << "\", [*]f32, true);\n";
+    os << "  @export_name(\"" << O << "\", [*]f32, true);\n"
+       << "  @export_name(\"main\", fn()void);\n}\n";
+  }
+  // ---- pe.csl: each PE runs full 2-D attention on its slice ----
+  {
+    llvm::raw_string_ostream os(result.peCsl);
+    os << "// CerebrasHLO batched attention — generated, do not edit.\n"
+       << "// This PE computes one (batch x head) attention slice.\n\n"
+       << "param memcpy_params;\nparam Sq: i16;\nparam Sk: i16;\nparam D: i16;"
+       << "\n\n"
+       << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+          "memcpy_params);\n"
+       << "const math = @import_module(\"<math>\");\n\n"
+       << "var " << Q << " = @zeros([Sq*D]f32);\n"
+       << "var " << K << " = @zeros([Sk*D]f32);\n"
+       << "var " << V << " = @zeros([Sk*D]f32);\n"
+       << "var " << O << " = @zeros([Sq*D]f32);\n"
+       << "var Srow = @zeros([Sk]f32);\n"
+       << "var " << Q << "_ptr: [*]f32 = &" << Q << ";\n"
+       << "var " << K << "_ptr: [*]f32 = &" << K << ";\n"
+       << "var " << V << "_ptr: [*]f32 = &" << V << ";\n"
+       << "var " << O << "_ptr: [*]f32 = &" << O << ";\n\n";
+    emitAttentionComputeFn(os, "compute", Q, K, V, O, "Sq", "Sk", "D", "Srow",
+                           scaleExpr);
+    os << "\nfn main() void {\n  compute();\n"
+       << "  sys_mod.unblock_cmd_stream();\n}\n\n"
+       << "comptime {\n"
+       << "  @export_symbol(" << Q << "_ptr, \"" << Q << "\");\n"
+       << "  @export_symbol(" << K << "_ptr, \"" << K << "\");\n"
+       << "  @export_symbol(" << V << "_ptr, \"" << V << "\");\n"
+       << "  @export_symbol(" << O << "_ptr, \"" << O << "\");\n"
+       << "  @export_symbol(main);\n}\n";
+  }
+  // ---- manifest.json: every operand row-tiled across the T-PE strip ----
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    auto in = [&](StringRef n, int64_t r) {
+      os << "    { \"name\": \"" << n << "\", \"shape\": [" << r << ", " << D
+         << "], \"dtype\": \"f32\", \"tiling\": \"rows\" }";
+    };
+    os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"batched_attention\",\n"
+       << "  \"launch\": \"main\",\n"
+       << "  \"cslc_params\": \"Sq:" << Sq << ",Sk:" << Sk << ",D:" << D
+       << "\",\n"
+       << "  \"fabric_dims\": [" << (T + 9) << ", 3],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n"
+       << "  \"tiles\": " << T << ",\n"
+       << "  \"scale\": " << llvm::format("%.8e", effScale) << ",\n"
+       << "  \"inputs\": [\n";
+    in(Q, q.getShape()[0]);
+    os << ",\n";
+    in(K, k.getShape()[0]);
+    os << ",\n";
+    in(V, v.getShape()[0]);
+    os << "\n  ],\n  \"outputs\": [\n";
+    in(O, o.getShape()[0]);
+    os << "\n  ]\n}\n";
+  }
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(kernel)) + "\", \"detail\": \"batched attention 1x" +
+      std::to_string(T) + "\" }\n  ]\n}\n";
+  return result;
+}
+
 /// Lower a `fabric.relayout` that re-shards a dtensor on the fabric — the
 /// last §17.5-step-5 increment. A standalone `dist -> relayout -> collect`
 /// program whose relayout takes a `[T,1]` row-sharded tensor to an unsharded
@@ -1398,11 +1544,14 @@ void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
                             StringRef K, StringRef V, StringRef O,
                             StringRef Tq, StringRef Tk, StringRef D,
-                            StringRef Srow) {
-  os << "// stage body: attention — " << O << " = softmax(" << Q << " " << K
-     << "ᵀ/√D) " << V << "  (DSD scores + PV)\n"
+                            StringRef Srow, StringRef scaleExpr = {}) {
+  std::string scaleInit = scaleExpr.empty()
+                              ? ("math.invsqrt_f32(@as(f32, " + D.str() + "))")
+                              : scaleExpr.str();
+  os << "// stage body: attention — " << O << " = softmax(scale·" << Q << " "
+     << K << "ᵀ) " << V << "  (DSD scores + PV)\n"
      << "fn " << fn << "() void {\n"
-     << "  var scale: f32 = math.invsqrt_f32(@as(f32, " << D << "));\n"
+     << "  var scale: f32 = " << scaleInit << ";\n"
      << "  var s_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << Srow
      << ", .extent = " << Tk << " });\n"
      << "  var o_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << O
@@ -3937,11 +4086,17 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
             << ",1] fabric.rect";
         return failure();
       }
+      if (kernel.getCallee() == "attention")
+        return emitBatchedAttention(program, theRect, kernel, layoutT);
       return emitRowTiledKernel(program, theRect, kernel, layoutT);
     }
-    if (rectStrip)
+    if (rectStrip) {
+      if (kernel.getCallee() == "attention")
+        return emitBatchedAttention(program, theRect, kernel,
+                                    static_cast<int>(rs[0]));
       return emitRowTiledKernel(program, theRect, kernel,
                                 static_cast<int>(rs[0]));
+    }
   }
 
   StringRef callee = kernel.getCallee();

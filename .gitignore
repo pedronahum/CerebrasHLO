@@ -111,3 +111,7 @@ examples/p2_megatron/*.fabric.mlir
 # xat-attention P2 example: generated CSL and lowered IR
 examples/p2_attention/csl/
 examples/p2_attention/*.fabric.mlir
+
+# batched-attention P2 example: generated CSL and lowered IR
+examples/p2_attention_batched/csl/
+examples/p2_attention_batched/*.fabric.mlir

@@ -37,7 +37,9 @@
 // (a host-boundary precision op — the device is f32) folds to identity; the
 // `xat.qk_contract -> xat.softmax_reduce -> xat.sv_contract` triple fuses into
 // one `xat.attention` -> the @attention kernel, carrying the QK^T `scale`.
-// Batched attention (a BatchHeads leading dimension > 1) is a typed error.
+// A batched attention — operands with a BatchHeads leading dimension > 1 —
+// is N independent 2-D attentions, emitted on a `[T,1]` PE strip (one slice
+// per PE); only BatchHeads == 1 stays a `[1,1]` rectangle.
 //
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
@@ -585,22 +587,18 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       // A 3-D operand whose leading BatchHeads resolves to 1 is fine — that
       // size-1 dimension just drops — but BatchHeads > 1 needs the unroll
       // (stage 1b), and a rank above 3 is unsupported.
+      // Attention operands are 2-D [Seq,HeadDim] or 3-D [BatchHeads,Seq,
+      // HeadDim]. A 3-D operand is a batched attention — emitted on a [T,1]
+      // PE strip, one independent attention per (batch x head) slice (the
+      // generic 2-D collapse [T,S,D]->[T*S,D] folds the batch into the rows
+      // and the strip splits it back). Rank above 3 is unsupported.
       if (callee == "attention")
-        for (Value v : o->getOperands()) {
-          SmallVector<int64_t> shape =
-              resolvedShape(cast<xern::TensorType>(v.getType()));
-          if (shape.size() > 3) {
+        for (Value v : o->getOperands())
+          if (resolvedShape(cast<xern::TensorType>(v.getType())).size() > 3) {
             o->emitError("P2 importer: attention operand rank > 3 is not "
                          "supported");
             return signalPassFailure();
           }
-          if (shape.size() == 3 && shape[0] != 1) {
-            o->emitError("P2 importer: batched attention (leading dimension ")
-                << shape[0] << " > 1) is not supported yet — bind it to 1 "
-                << "with --index-sizes, or await the batched unroll";
-            return signalPassFailure();
-          }
-        }
     }
 
     // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor
@@ -664,9 +662,19 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           dtensor(cast<xern::TensorType>(o->getResult(0).getType()));
       bool isOut = o->getResult(0) == returnedVal;
 
+      // Batched attention runs on a [T,1] PE strip — one independent
+      // attention per (batch x head) slice; every other kernel is a [1,1]
+      // rectangle.
+      int64_t rectT = 1;
+      if (callee == "attention") {
+        SmallVector<int64_t> rs =
+            resolvedShape(cast<xern::TensorType>(o->getResult(0).getType()));
+        if (rs.size() == 3)
+          rectT = rs[0];
+      }
       auto rect = b.create<RectOp>(
           loc, isOut ? TypeRange{} : TypeRange{resDt},
-          b.getDenseI64ArrayAttr({1, 1}), /*origin=*/DenseI64ArrayAttr());
+          b.getDenseI64ArrayAttr({rectT, 1}), /*origin=*/DenseI64ArrayAttr());
       {
         OpBuilder::InsertionGuard guard(b);
         b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
