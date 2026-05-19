@@ -139,3 +139,7 @@ examples/p2_masked_attention/*.fabric.mlir
 # spatial-GEMM P2 example: generated CSL and lowered IR
 examples/p2_spatial_gemm/csl/
 examples/p2_spatial_gemm/*.fabric.mlir
+
+# row-replicated P2 example: generated CSL and lowered IR
+examples/p2_row_tiled/csl/
+examples/p2_row_tiled/*.fabric.mlir

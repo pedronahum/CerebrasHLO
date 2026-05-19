@@ -70,6 +70,12 @@
 // running the SUMMA template — the wafer-scale path — rather than a scalar
 // single-PE kernel. M, K and N must be divisible by P.
 //
+// With `--row-tiles=T`, a composed (multi-op) graph is row-replicated: every
+// activation dtensor gains a `shard [T,1]` layout and the §17 composer spreads
+// the whole graph across T independent PE bands, each running it on rows/T
+// rows (weights replicated onto every band, intermediates on-fabric within a
+// band). This is batch parallelism — how the WSE scales.
+//
 // Monomorphisation. A CSL kernel is fixed-size, so every named tensor index
 // needs a concrete size. A dump from a program with a concrete entry point
 // already carries them; a shape-polymorphic dump (XERN named indices left
@@ -180,6 +186,17 @@ unsigned arityFor(StringRef callee) {
   if (callee == "attention" || callee == "layernorm" || callee == "linear")
     return 3;
   return 2;
+}
+
+/// Whether operand `idx` of a Fabric kernel is a *row activation* — a tensor
+/// whose leading dimension is the M (batch/sequence) axis, which a
+/// row-replicated graph splits across PE bands. Operand 0 is the activation
+/// for every kernel; `@add`'s operand 1 is one too (a residual). Weights, a
+/// norm's gamma/beta, and attention's K/V are replicated onto every band.
+bool rowActivationOperand(StringRef callee, unsigned idx) {
+  if (idx == 0)
+    return true;
+  return callee == "add" && idx == 1;
 }
 
 /// How XERN's `arg_shardings` `kind` classifies a mesh axis: an `fsdp` axis is
@@ -696,6 +713,62 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       return DTensorType::get(ctx, t.getElementType(), shape, /*layout=*/{});
     };
 
+    // The row-sharded dtensor for a Xern tensor — the same collapsed shape
+    // with a `shard [rowTiles,1,...]` layout, so the §17 composer
+    // row-replicates the graph across `rowTiles` PE bands (DESIGN.md §17.5).
+    auto dtensorRow = [&](xern::TensorType t) {
+      DTensorType d = dtensor(t);
+      SmallVector<int64_t> layout(d.getShape().size(), 1);
+      if (!layout.empty())
+        layout[0] = rowTiles;
+      return DTensorType::get(ctx, d.getElementType(), d.getShape(), layout);
+    };
+
+    // Row replication is requested (`--row-tiles=T`) only for a composed
+    // multi-op graph; a standalone op uses the dedicated row-tiled / spatial
+    // paths. Every activation's leading dimension must divide T.
+    bool rowTile = rowTiles > 1 && ops.size() > 1;
+    if (rowTile) {
+      // Row replication splits the leading dimension T ways and runs each
+      // band independently — correct only for a row-wise graph. Attention
+      // couples rows (a query attends across the sequence), so a graph with
+      // attention cannot be row-replicated without batch-aware splitting.
+      for (Operation *o : ops)
+        if (calleeFor(o) == "attention") {
+          o->emitError("P2 importer: --row-tiles cannot row-replicate a "
+                       "graph containing attention — attention couples rows");
+          return signalPassFailure();
+        }
+      auto divides = [&](xern::TensorType t) {
+        return dtensor(t).getShape()[0] % rowTiles == 0;
+      };
+      for (Operation *o : ops) {
+        StringRef callee = calleeFor(o);
+        if (!divides(cast<xern::TensorType>(o->getResult(0).getType()))) {
+          o->emitError("P2 importer: --row-tiles=")
+              << rowTiles << " does not divide this op's row count";
+          return signalPassFailure();
+        }
+        for (auto [i, v] : llvm::enumerate(o->getOperands()))
+          if (rowActivationOperand(callee, i) &&
+              !divides(cast<xern::TensorType>(resolve(v).getType()))) {
+            o->emitError("P2 importer: --row-tiles=")
+                << rowTiles << " does not divide an activation's row count";
+            return signalPassFailure();
+          }
+      }
+    }
+    // Graph inputs / constants that are row activations — sharded onto the
+    // bands; weights (a value never used as an activation operand) replicate.
+    DenseSet<Value> shardedInput;
+    if (rowTile)
+      for (Operation *o : ops) {
+        StringRef callee = calleeFor(o);
+        for (auto [i, v] : llvm::enumerate(o->getOperands()))
+          if (rowActivationOperand(callee, i))
+            shardedInput.insert(resolve(v));
+      }
+
     // Snapshot the original module body — the compute kernel, the `main`
     // entry kernel, an `sdy.mesh`, etc. — so it can be cleared once the
     // Fabric program is built (the program replaces all of it).
@@ -771,8 +844,10 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     DenseMap<Value, Value> rectResult; // xern op result -> fabric rect result
     for (Operation *o : ops) {
       StringRef callee = calleeFor(o);
-      DTensorType resDt =
-          dtensor(cast<xern::TensorType>(o->getResult(0).getType()));
+      xern::TensorType resTy =
+          cast<xern::TensorType>(o->getResult(0).getType());
+      // A row-replicated graph's results are all row activations.
+      DTensorType resDt = rowTile ? dtensorRow(resTy) : dtensor(resTy);
       bool isOut = o->getResult(0) == returnedVal;
 
       // Batched attention runs on a [T,1] PE strip — one independent
@@ -813,9 +888,13 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
             kops.push_back(it->second); // a prior op's result — a cross-rect use
           } else {
             // a graph input — materialise a host-ingest dist in this rect.
+            // An activation is row-sharded; a weight is replicated.
             auto t = cast<xern::TensorType>(xop.getType());
+            DTensorType dt = (rowTile && shardedInput.count(xop))
+                                 ? dtensorRow(t)
+                                 : dtensor(t);
             kops.push_back(
-                b.create<DistOp>(loc, dtensor(t), argName[xop]).getResult());
+                b.create<DistOp>(loc, dt, argName[xop]).getResult());
           }
         }
         auto kernel = b.create<KernelOp>(

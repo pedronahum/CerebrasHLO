@@ -25,6 +25,10 @@ def XernToFabric : Pass<"xern-to-fabric", "::mlir::ModuleOp"> {
     Option<"gemmGrid", "gemm-grid", "unsigned", /*default=*/"0",
            "Emit a standalone matmul as a spatial SUMMA GEMM on a PxP PE "
            "rectangle (0 = single-PE). M, K and N must be divisible by P.">,
+    Option<"rowTiles", "row-tiles", "unsigned", /*default=*/"0",
+           "Row-replicate a composed (multi-op) graph across T PE bands: "
+           "every activation is shard [T,1] (0 = single band). Each "
+           "activation's leading dimension must be divisible by T.">,
   ];
 }
 
