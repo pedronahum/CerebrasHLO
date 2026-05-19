@@ -7,6 +7,7 @@ target_link_libraries(cerebras-hlo-opt
   CerebrasHLOFabricTransforms
   CerebrasHLOXernImport
   CerebrasHLOSdyImport
+  CerebrasHLOXatImport
   MLIRIR
   MLIRParser
   MLIRSupport

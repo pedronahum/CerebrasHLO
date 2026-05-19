@@ -39,10 +39,13 @@ def XernImport_IndexAttr : XernImport_Attr<"Index", "index"> {
 
 def XernImport_TensorType : XernImport_Type<"Tensor", "tensor"> {
   let summary = "A named-index dense tensor.";
+  // Custom assembly: the index list may be empty (`<[], f32>` — a rank-0
+  // scalar tensor, e.g. an `xern.rng` bound), which the default
+  // comma-separated-list parser rejects.
   let parameters = (ins
       ArrayRefParameter<"::cerebrashlo::xern::IndexAttr">:$indices,
       "::mlir::Type":$elementType);
-  let assemblyFormat = "`<` `[` $indices `]` `,` $elementType `>`";
+  let hasCustomAssemblyFormat = 1;
 }
 
 #endif // CEREBRASHLO_XERNIMPORT_TD

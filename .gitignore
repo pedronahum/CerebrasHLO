@@ -107,3 +107,7 @@ examples/p2_polymorphic/*.fabric.mlir
 # megatron-FFN P2 example: generated CSL and lowered IR
 examples/p2_megatron/csl/
 examples/p2_megatron/*.fabric.mlir
+
+# xat-attention P2 example: generated CSL and lowered IR
+examples/p2_attention/csl/
+examples/p2_attention/*.fabric.mlir

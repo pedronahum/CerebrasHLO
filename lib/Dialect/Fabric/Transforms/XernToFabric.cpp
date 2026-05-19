@@ -32,6 +32,13 @@
 // graph of primitive ops. The `main` driver kernel is unwrapped to the
 // compute kernel it calls.
 //
+// xat ingestion. XERN's `xat-decompose` runs before the interception point,
+// so a real attention dump arrives as the `xat` dialect. `xat.quantize`
+// (a host-boundary precision op — the device is f32) folds to identity; the
+// `xat.qk_contract -> xat.softmax_reduce -> xat.sv_contract` triple fuses into
+// one `xat.attention` -> the @attention kernel, carrying the QK^T `scale`.
+// Batched attention (a BatchHeads leading dimension > 1) is a typed error.
+//
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
@@ -116,7 +123,7 @@ StringRef calleeFor(Operation *op) {
     return "add";
   if (xernName == "xern.gelu")
     return "gelu";
-  if (xernName == "xern.attention")
+  if (xernName == "xern.attention" || xernName == "xat.attention")
     return "attention";
   if (xernName == "xern.unary") {
     auto kind = dyn_cast_or_null<StringAttr>(opAttr(op, "op_kind"));
@@ -306,6 +313,59 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           }
         }
       }
+    }
+
+    // xat ingestion (DESIGN.md §10). XERN's `xat-decompose` pass runs before
+    // the interception point, so a real attention dump arrives as `xat` ops.
+    // Two rewrites fold them into the existing kernel set:
+    //   * `xat.quantize` — a host-boundary precision op (the device is f32) —
+    //     folds to identity.
+    //   * `xat.qk_contract -> xat.softmax_reduce -> xat.sv_contract` — the
+    //     decomposed attention triple — fuses into one `xat.attention(Q,K,V)`,
+    //     which lowers to the @attention kernel; the QK^T `scale` is carried
+    //     onto it.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.quantize")
+        continue;
+      if (op.getNumOperands() != 1 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.quantize must have 1 operand, 1 result");
+        return signalPassFailure();
+      }
+      op.getResult(0).replaceAllUsesWith(op.getOperand(0));
+      op.erase();
+    }
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.sv_contract")
+        continue;
+      Operation *sv = &op;
+      Operation *softmax = sv->getNumOperands() >= 1
+                               ? sv->getOperand(0).getDefiningOp()
+                               : nullptr;
+      Operation *qk = (softmax && softmax->getNumOperands() >= 1)
+                          ? softmax->getOperand(0).getDefiningOp()
+                          : nullptr;
+      if (!softmax ||
+          softmax->getName().getStringRef() != "xat.softmax_reduce" || !qk ||
+          qk->getName().getStringRef() != "xat.qk_contract" ||
+          sv->getNumOperands() != 2 || qk->getNumOperands() != 2) {
+        sv->emitError("P2 importer: xat.sv_contract must complete a "
+                      "qk_contract -> softmax_reduce -> sv_contract attention "
+                      "chain");
+        return signalPassFailure();
+      }
+      OperationState st(sv->getLoc(), "xat.attention");
+      st.addOperands({qk->getOperand(0), qk->getOperand(1), sv->getOperand(1)});
+      st.addTypes(sv->getResult(0).getType());
+      if (auto sc = dyn_cast_or_null<FloatAttr>(opAttr(qk, "scale")))
+        st.addAttribute("scale", sc);
+      OpBuilder ab(sv);
+      Operation *attn = ab.create(st);
+      sv->getResult(0).replaceAllUsesWith(attn->getResult(0));
+      sv->erase();
+      if (softmax->use_empty())
+        softmax->erase();
+      if (qk->use_empty())
+        qk->erase();
     }
 
     // Monomorphisation. A CSL kernel is fixed-size, so every tensor index
@@ -520,15 +580,27 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
       }
-      // @attention has no batched form: collapsing batch into the rows would
-      // mix sequences.
+      // @attention has no batched form: unlike a contract, collapsing the
+      // leading dimensions into the rows would let attention mix sequences.
+      // A 3-D operand whose leading BatchHeads resolves to 1 is fine — that
+      // size-1 dimension just drops — but BatchHeads > 1 needs the unroll
+      // (stage 1b), and a rank above 3 is unsupported.
       if (callee == "attention")
-        for (Value v : o->getOperands())
-          if (cast<xern::TensorType>(v.getType()).getIndices().size() > 2) {
-            o->emitError("P2 importer: batched (>2-D) xern.attention is not "
+        for (Value v : o->getOperands()) {
+          SmallVector<int64_t> shape =
+              resolvedShape(cast<xern::TensorType>(v.getType()));
+          if (shape.size() > 3) {
+            o->emitError("P2 importer: attention operand rank > 3 is not "
                          "supported");
             return signalPassFailure();
           }
+          if (shape.size() == 3 && shape[0] != 1) {
+            o->emitError("P2 importer: batched attention (leading dimension ")
+                << shape[0] << " > 1) is not supported yet — bind it to 1 "
+                << "with --index-sizes, or await the batched unroll";
+            return signalPassFailure();
+          }
+        }
     }
 
     // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor
@@ -613,6 +685,10 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         }
         auto kernel = b.create<KernelOp>(
             loc, TypeRange{resDt}, FlatSymbolRefAttr::get(ctx, callee), kops);
+        // Carry a fused attention's QK^T scale onto the kernel; the emitter
+        // bakes it in (default 1/sqrt(D) when absent).
+        if (auto sc = dyn_cast_or_null<FloatAttr>(opAttr(o, "scale")))
+          kernel->setAttr("scale", sc);
         if (isOut) {
           b.create<CollectOp>(loc, "Y", kernel.getResult(0));
           b.create<YieldOp>(loc);

@@ -11,6 +11,7 @@
 #include "cerebrashlo/Dialect/Fabric/IR/FabricDialect.h"
 #include "cerebrashlo/Dialect/Fabric/Transforms/Passes.h"
 #include "cerebrashlo/Dialect/SdyImport/IR/SdyImport.h"
+#include "cerebrashlo/Dialect/XatImport/IR/XatImport.h"
 #include "cerebrashlo/Dialect/XernImport/IR/XernImport.h"
 
 int main(int argc, char **argv) {
@@ -18,6 +19,7 @@ int main(int argc, char **argv) {
   registry.insert<cerebrashlo::fabric::FabricDialect>();
   registry.insert<cerebrashlo::xern::XernImportDialect>();
   registry.insert<cerebrashlo::sdy::SdyImportDialect>();
+  registry.insert<cerebrashlo::xat::XatImportDialect>();
 
   cerebrashlo::fabric::registerFabricPasses();
 

@@ -18,9 +18,11 @@
 #include "SpatialGemm.h"    // generated: kernels/spatial_gemm/ embedded
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 using namespace mlir;
@@ -757,6 +759,13 @@ struct AttentionSpec {
   int64_t grid = 1; // PE-rectangle edge: 1 = single-PE, P>1 = row-parallel
   std::string qName, kName, vName, oName;
   std::string kernelLoc;
+  // The QK^T scale. If `hasScale` is false the kernel uses the standard
+  // 1/sqrt(D); a `scale` attribute on the fabric.kernel overrides it (set by
+  // the front door from a xat.qk_contract's `scale`).
+  bool hasScale = false;
+  double scale = 0.0;
+
+  double effScale() const { return hasScale ? scale : 1.0 / std::sqrt((double)d); }
 
   // Query rows handled by each PE (row-parallel: Tq split across P*P PEs).
   int64_t rowsPerPe() const {
@@ -839,6 +848,10 @@ FailureOr<AttentionSpec> matchAttention(ProgramOp program) {
   s.vName = distV.getName().str();
   s.oName = collectO.getName().str();
   s.kernelLoc = locStr(kernel);
+  if (auto sc = kernel->getAttrOfType<FloatAttr>("scale")) {
+    s.hasScale = true;
+    s.scale = sc.getValueAsDouble();
+  }
   return s;
 }
 
@@ -867,9 +880,15 @@ std::string buildAttentionPeCsl(const AttentionSpec &s) {
      << "var " << K << "_ptr: [*]f32 = &" << K << ";\n"
      << "var " << V << "_ptr: [*]f32 = &" << V << ";\n"
      << "var " << O << "_ptr: [*]f32 = &" << O << ";\n\n"
-     << "fn main() void {\n"
-     << "  // scale = 1/sqrt(D); invsqrt_f32 is not comptime-safe, so runtime\n"
-     << "  var scale: f32 = math.invsqrt_f32(@as(f32, D));\n"
+     << "fn main() void {\n";
+  if (s.hasScale)
+    os << "  // QK^T scale — set by the front door (a xat.qk_contract scale).\n"
+       << "  var scale: f32 = " << llvm::format("%.8e", s.scale) << ";\n";
+  else
+    os << "  // scale = 1/sqrt(D); invsqrt_f32 is not comptime-safe, so "
+          "runtime\n"
+       << "  var scale: f32 = math.invsqrt_f32(@as(f32, D));\n";
+  os
      << "  for (@range(i16, Tq)) |q| {\n"
      << "    // scores: Srow[k] = scale * dot(Q[q], K[k]); track the row max\n"
      << "    var maxv: f32 = -3.0e38;\n"
@@ -955,6 +974,7 @@ std::string buildAttentionManifest(const AttentionSpec &s) {
      << "  \"fabric_dims\": [" << fdimX << ", " << fdimY << "],\n"
      << "  \"fabric_offsets\": [4, 1],\n"
      << "  \"device_dtype\": \"f32\",\n"
+     << "  \"scale\": " << llvm::format("%.8e", s.effScale()) << ",\n"
      << "  \"inputs\": [\n"
      << "    { \"name\": \"" << s.qName << "\", \"shape\": [" << s.tq << ", "
      << s.d << "], \"dtype\": \"f32\" },\n"
