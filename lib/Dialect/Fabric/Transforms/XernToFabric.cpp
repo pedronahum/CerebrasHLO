@@ -173,6 +173,25 @@ StringRef calleeFor(Operation *op) {
       return "gelu"; // the only activation with a kernel template
     return "";
   }
+  // `xern.elementwise` is a binary op dispatched on `op_kind`: an `add`
+  // reuses the @add kernel; sub/mul/div take the @sub/@mul/@div templates.
+  if (xernName == "xern.elementwise") {
+    auto kind = dyn_cast_or_null<StringAttr>(opAttr(op, "op_kind"));
+    if (kind) {
+      StringRef k = kind.getValue();
+      if (k == "add" || k == "sub" || k == "mul" || k == "div")
+        return k;
+    }
+    return "";
+  }
+  // `xern.reduce` covers sum/mean/max/softmax/... over named indices. Only a
+  // shape-preserving softmax (kind 4) over the trailing index has a kernel.
+  if (xernName == "xern.reduce") {
+    auto kind = dyn_cast_or_null<IntegerAttr>(opAttr(op, "kind"));
+    if (kind && kind.getInt() == 4 /* xern::ReduceKind::Softmax */)
+      return "softmax";
+    return "";
+  }
   return "";
 }
 
@@ -180,7 +199,7 @@ StringRef calleeFor(Operation *op) {
 /// (X, gamma, beta) and linear (A, W, bias) are ternary; swiglu — X and three
 /// weight matrices — is 4-ary).
 unsigned arityFor(StringRef callee) {
-  if (callee == "gelu")
+  if (callee == "gelu" || callee == "softmax")
     return 1;
   if (callee == "swiglu")
     return 4;
@@ -192,12 +211,14 @@ unsigned arityFor(StringRef callee) {
 /// Whether operand `idx` of a Fabric kernel is a *row activation* — a tensor
 /// whose leading dimension is the M (batch/sequence) axis, which a
 /// row-replicated graph splits across PE bands. Operand 0 is the activation
-/// for every kernel; `@add`'s operand 1 is one too (a residual). Weights, a
-/// norm's gamma/beta, and attention's K/V are replicated onto every band.
+/// for every kernel; a binary elementwise op's operand 1 is one too (both
+/// sides share every index). Weights, a norm's gamma/beta, and attention's
+/// K/V are replicated onto every band.
 bool rowActivationOperand(StringRef callee, unsigned idx) {
   if (idx == 0)
     return true;
-  return callee == "add" && idx == 1;
+  return idx == 1 && (callee == "add" || callee == "sub" ||
+                      callee == "mul" || callee == "div");
 }
 
 /// Auto layout selection (DESIGN.md §17.2 — the layout is re-decided here,
@@ -668,9 +689,19 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           auto kind = dyn_cast_or_null<StringAttr>(opAttr(o, "op_kind"));
           o->emitError("P2 importer: unsupported xern.unary op_kind '")
               << (kind ? kind.getValue() : "?") << "' (only gelu has a kernel)";
+        } else if (xn == "xern.elementwise") {
+          auto kind = dyn_cast_or_null<StringAttr>(opAttr(o, "op_kind"));
+          o->emitError("P2 importer: unsupported xern.elementwise op_kind '")
+              << (kind ? kind.getValue() : "?")
+              << "' (only add/sub/mul/div have a kernel)";
+        } else if (xn == "xern.reduce") {
+          o->emitError("P2 importer: unsupported xern.reduce — only a "
+                       "shape-preserving softmax (kind = softmax) has a "
+                       "kernel");
         } else {
           o->emitError("P2 importer: unsupported Xern op '")
-              << xn << "' (expected contract/rmsnorm/add/gelu/unary/attention)";
+              << xn << "' (expected contract/rmsnorm/add/gelu/unary/"
+                       "elementwise/reduce/attention)";
         }
         return signalPassFailure();
       }
@@ -725,6 +756,26 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                          "supported");
             return signalPassFailure();
           }
+
+      // A `xern.reduce` lowers to @softmax — a row-wise softmax. It must be
+      // shape-preserving (the result keeps every index) and reduce over the
+      // operand's trailing index, the one a row-major 2-D view normalises.
+      if (callee == "softmax") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        auto tr = cast<xern::TensorType>(o->getResult(0).getType());
+        auto oi = dyn_cast_or_null<ArrayAttr>(opAttr(o, "over_indices"));
+        bool ok = oi && oi.size() == 1 && !t0.getIndices().empty() &&
+                  t0 == tr;
+        if (ok)
+          ok = cast<StringAttr>(oi[0]).getValue() ==
+               t0.getIndices().back().getName().getValue();
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.reduce — @softmax needs "
+                       "a shape-preserving softmax over the tensor's trailing "
+                       "index");
+          return signalPassFailure();
+        }
+      }
     }
 
     // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor

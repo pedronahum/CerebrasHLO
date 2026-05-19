@@ -527,12 +527,23 @@ real sharded XERN dump. Honouring a shard as a within-wafer tiling hint is a
 later workstream.
 
 **Real-dump ops — done.** Beyond the primitive compute ops, a real xernc
-dump carries four more op kinds, all now handled by `--xern-to-fabric`:
+dump carries more op kinds, all now handled by `--xern-to-fabric`:
 
 - **`xern.unary`** — XERN emits an activation as one `xern.unary` op tagged
   with an `op_kind`, not a distinct op per activation. The importer dispatches
   on `op_kind`; `gelu` lowers to `@gelu` (the only activation with a kernel
   template), any other kind is a typed error.
+- **`xern.elementwise`** — a binary elementwise op dispatched on `op_kind`:
+  `add` reuses the `@add` kernel, `sub`/`mul`/`div` take new `@sub`/`@mul`/
+  `@div` graph-composer kernels (a per-element scalar pass; both operands are
+  row activations, sharing every named index). Any other `op_kind` is a typed
+  error.
+- **`xern.reduce`** — sum/mean/max/softmax/… over named indices. A
+  shape-preserving **softmax** (`kind = softmax`) over the tensor's trailing
+  index lowers to a new `@softmax` graph-composer kernel — a row-wise,
+  max-shifted softmax (CSL `<math>` has no `exp`, so `exp(z) = 1/sig(-z) - 1`,
+  the form the attention kernel already uses). A rank-reducing kind, or a
+  reduction over a non-trailing index, is a typed error.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -548,9 +559,12 @@ dump carries four more op kinds, all now handled by `--xern-to-fabric`:
   primitive ops. Compute-kernel selection unwraps the `main` driver to the
   kernel it calls, else picks the highest-`diff_order` entry kernel.
 
-End-to-end examples: `p2_collective` (an FSDP-all-gathered weight) and
+End-to-end examples: `p2_collective` (an FSDP-all-gathered weight),
 `p2_call` (a feed-forward block written as a composite kernel,
-`ffn`→`proj_in`/`proj_out`, inlining to a gemm→gelu→gemm graph).
+`ffn`→`proj_in`/`proj_out`, inlining to a gemm→gelu→gemm graph), and
+`p2_softmax_gate` (a gated-softmax graph — `S = X@W; P = softmax(S);
+D = P-gate; G = D*gate; Y = G+S` — exercising `xern.reduce` and the
+`xern.elementwise` sub/mul/add ops, run end-to-end on the simulator).
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a
@@ -1093,8 +1107,12 @@ the front door, and that is met.
 
 Why a stacked hand-built model rather than a XERN example dump: the
 training-oriented examples (`12_microgpt`, `18_tpu_scaling`) either fail to
-dump (compile-time-constant loop bounds) or carry ops outside the P2
-importer surface (`xern.elementwise`, `xern.reduce`, `xern.rng`) and
-inference toys (`09_serving`) are single-op. The stacked transformer is the
-faithful multi-layer inference shape and exercises exactly the front-door +
+dump (compile-time-constant loop bounds) or carry training-only ops
+(`xern.rng`, the `_vjp` backward kernels), and the inference toys
+(`09_serving`) are single-op. The stacked transformer is the faithful
+multi-layer inference shape and exercises exactly the front-door +
 composer + runtime path the milestone is about.
+
+The `xern.elementwise` and `xern.reduce` ops those examples also used are
+no longer a gap — the front door handles `xern.elementwise` (add/sub/mul/
+div) and `xern.reduce` (a shape-preserving softmax) directly; see §10.

@@ -365,6 +365,11 @@ void emitGeluComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                       StringRef Y, StringRef O, StringRef rows,
                       StringRef cols);
+void emitElementwiseComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                              StringRef Y, StringRef O, StringRef op,
+                              StringRef rows, StringRef cols);
+void emitSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef O, StringRef rows, StringRef cols);
 
 /// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
 /// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
@@ -2555,6 +2560,53 @@ void emitGeluComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// elementwise: O[rows,cols] = X <op> Y, for `op` in sub/mul/div — the binary
+/// `xern.elementwise` ops that are not a plain add (add reuses @add's DSD
+/// form). A per-element scalar pass; both operands share every index.
+void emitElementwiseComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                              StringRef Y, StringRef O, StringRef op,
+                              StringRef rows, StringRef cols) {
+  StringRef sym = op == "sub" ? "-" : op == "mul" ? "*" : "/";
+  os << "// stage body: elementwise " << op << " — " << O << " = " << X << " "
+     << sym << " " << Y << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << "*" << cols << ")) |i| {\n"
+     << "    " << O << "[i] = " << X << "[i] " << sym << " " << Y << "[i];\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// softmax: O[rows,cols] = softmax(X) row-wise over the trailing dimension —
+/// the shape-preserving `xern.reduce` kind. Max-shifted for stability; CSL
+/// <math> has no `exp`, so exp(z) = 1/sig(-z) - 1 (the form used by the
+/// attention kernel's score normalisation).
+void emitSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef O, StringRef rows, StringRef cols) {
+  os << "// stage body: softmax — " << O << " = softmax(" << X
+     << ") row-wise over " << cols << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << ")) |r| {\n"
+     << "    const base: i16 = r * " << cols << ";\n"
+     << "    var maxv: f32 = " << X << "[base];\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      const v: f32 = " << X << "[base + c];\n"
+     << "      if (v > maxv) { maxv = v; }\n"
+     << "    }\n"
+     << "    var denom: f32 = 0.0;\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      const e: f32 = 1.0 / math.sig(maxv - " << X
+     << "[base + c]) - 1.0;\n"
+     << "      " << O << "[base + c] = e;\n"
+     << "      denom += e;\n"
+     << "    }\n"
+     << "    const invden: f32 = 1.0 / denom;\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      " << O << "[base + c] = " << O << "[base + c] * invden;\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -4253,9 +4305,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
     if (callee != "gemm" && callee != "rmsnorm" && callee != "add" &&
-        callee != "gelu" && callee != "attention") {
-      Ks[i].emitOpError("graph composer kernels must be "
-                        "@gemm/@rmsnorm/@add/@gelu/@attention");
+        callee != "gelu" && callee != "attention" && callee != "sub" &&
+        callee != "mul" && callee != "div" && callee != "softmax") {
+      Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
+                        "@sub/@mul/@div/@gelu/@softmax/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4266,9 +4319,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     outRows[i] = rowsOf(ot); // per-band row count
     outCols[i] = ot.getShape()[1];
     outSharded[i] = rowShardFactor(ot) > 0;
-    // gelu is unary; attention is ternary (Q,K,V); the rest are binary.
-    unsigned arity =
-        callee == "gelu" ? 1 : callee == "attention" ? 3 : 2;
+    // gelu and softmax are unary; attention is ternary (Q,K,V); the rest are
+    // binary.
+    unsigned arity = (callee == "gelu" || callee == "softmax") ? 1
+                     : callee == "attention"                   ? 3
+                                                               : 2;
     if (Ks[i].getInputs().size() != arity) {
       Ks[i].emitOpError("graph composer kernel arity mismatch");
       return failure();
@@ -4578,11 +4633,19 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitGeluComputeFn(os, fn, op0[i], "Cout",
                           std::to_string(outRows[i]),
                           std::to_string(outCols[i]));
+      else if (callee == "softmax")
+        emitSoftmaxComputeFn(os, fn, op0[i], "Cout",
+                             std::to_string(outRows[i]),
+                             std::to_string(outCols[i]));
       else if (callee == "attention")
         emitAttentionComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
                                std::to_string(outRows[i]),
                                std::to_string(attnTk[i]),
                                std::to_string(outCols[i]), "Srow");
+      else if (callee == "sub" || callee == "mul" || callee == "div")
+        emitElementwiseComputeFn(os, fn, op0[i], op1[i], "Cout", callee,
+                                 std::to_string(outRows[i]),
+                                 std::to_string(outCols[i]));
       else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),

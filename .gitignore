@@ -157,3 +157,7 @@ examples/p2_block_scatter/csl/
 # full-model milestone: generated CSL and lowered IR
 examples/p2_full_model/csl/
 examples/p2_full_model/*.fabric.mlir
+
+# gated-softmax P2 example: generated CSL and lowered IR
+examples/p2_softmax_gate/csl/
+examples/p2_softmax_gate/*.fabric.mlir
