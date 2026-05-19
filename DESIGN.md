@@ -612,9 +612,12 @@ distribute/gather is the row-tiled path. `examples/p2_attention_batched` runs
 `@rmsnorm` template with mean-centring and a beta bias. The norm is per-row,
 so a 3-D `[BatchHeads,Seq,FeatureDim]` input collapses cleanly to a 2-D norm;
 the `epsilon` rides onto the kernel. `examples/p2_layernorm` runs XERN's
-`40_layernorm_smoke` end to end. Still to come: `xat.fused_matmul` (matmul +
-bias + activation), `xat.fused_swiglu`, `xat.fused_attention` (4-D) and
-`xat.fused_attention_masked`.
+`40_layernorm_smoke` end to end. Next: **`xat.fused_matmul`** → a new
+single-PE `@linear` kernel, `Y = activation(A @ W + bias)` — a 3-operand
+fused matmul whose 1-D bias broadcasts over the rows in the gemm epilogue
+(`activation_kind` carried onto the kernel; `none`/`gelu`). `examples/p2_linear`
+runs XERN's `42_fused_matmul_smoke`. Still to come: `xat.fused_swiglu`,
+`xat.fused_attention` (4-D) and `xat.fused_attention_masked`.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
