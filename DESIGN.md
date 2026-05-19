@@ -1066,3 +1066,35 @@ passing:
 Steps 1–2 are foundational and self-contained; 3–5 are where the two worlds
 merge. The current single-PE composer remains the fallback for `[1,1]`
 programs throughout, so nothing regresses.
+
+## 18. The full-model milestone
+
+P2 proved a single transformer layer flows the whole chain (Xern MLIR →
+`--xern-to-fabric` → 12-rectangle Fabric program → composer → WSE,
+`examples/p2_transformer`). The full-model milestone proves the chain holds
+for a **multi-layer model**: an N-layer pre-norm transformer stacked from
+that same layer, layer *l*'s output add feeding layer *l+1*'s first
+RMS-norm. One Fabric program, 12·N rectangles, every op placed as its own
+PE rectangle by the generic graph composer.
+
+`examples/p2_full_model` is the milestone. `gen_model.py` emits the N-layer
+Xern MLIR dump (each layer owns its 8 weights; *x* is the only shared
+input); `run.sh N` flows it end to end; `run_full_model.py` recovers the
+layer count from the manifest (`(distinct inputs − 1) / 8`) and verifies
+against an N-layer NumPy reference. **3 layers (36 ops) run end-to-end on
+the WSE-3 simulator at ~6e-5 max abs error.** 4 layers (48 ops) overflows
+per-PE memory at link time (`task table` / `.data.hi`): the graph composer
+is single-PE-per-op and threads every route through intervening PEs, so a
+tall narrow grid piles routes onto the PEs it crosses. Lifting that ceiling
+is the spatial-composer workstream (§17.5 follow-on) — distributing each
+op over a tile shortens routes and frees per-PE memory; it is not a new
+front-door gap. The milestone target was a real multi-layer model through
+the front door, and that is met.
+
+Why a stacked hand-built model rather than a XERN example dump: the
+training-oriented examples (`12_microgpt`, `18_tpu_scaling`) either fail to
+dump (compile-time-constant loop bounds) or carry ops outside the P2
+importer surface (`xern.elementwise`, `xern.reduce`, `xern.rng`) and
+inference toys (`09_serving`) are single-op. The stacked transformer is the
+faithful multi-layer inference shape and exercises exactly the front-door +
+composer + runtime path the milestone is about.

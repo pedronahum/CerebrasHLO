@@ -153,3 +153,7 @@ examples/p2_block_relayout/csl/
 
 # 2-D block-scatter example: generated CSL
 examples/p2_block_scatter/csl/
+
+# full-model milestone: generated CSL and lowered IR
+examples/p2_full_model/csl/
+examples/p2_full_model/*.fabric.mlir
