@@ -212,6 +212,10 @@ StringRef calleeFor(Operation *op) {
     return "transpose";
   if (xernName == "xern.broadcast")
     return "broadcast";
+  if (xernName == "xern.slice")
+    return "slice";
+  if (xernName == "xern.concatenate")
+    return "concat";
   return "";
 }
 
@@ -221,7 +225,7 @@ StringRef calleeFor(Operation *op) {
 unsigned arityFor(StringRef callee) {
   if (callee == "gelu" || callee == "softmax" || callee == "reshape" ||
       callee == "transpose" || callee == "broadcast" ||
-      callee == "activation")
+      callee == "activation" || callee == "slice")
     return 1;
   if (callee == "swiglu")
     return 4;
@@ -707,6 +711,11 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     Value returnedVal = resolve(retOp->getOperand(0));
 
     // Validate every op: a known kernel, the right arity, all-tensor operands.
+    // A `xern.slice` records its collapsed [r0,rs,c0,cs] strided window, and
+    // a `xern.concatenate` its collapsed axis (0 = stack rows, 1 = per-row),
+    // for the rect builder to carry onto the kernel.
+    DenseMap<Operation *, SmallVector<int64_t, 4>> sliceWindow;
+    DenseMap<Operation *, int64_t> concatAxis;
     for (Operation *o : ops) {
       StringRef callee = calleeFor(o);
       if (callee.empty()) {
@@ -728,15 +737,26 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           o->emitError("P2 importer: unsupported Xern op '")
               << xn << "' (expected contract/rmsnorm/add/gelu/unary/"
                        "elementwise/reduce/reshape/transpose/broadcast/"
-                       "attention)";
+                       "slice/concatenate/attention)";
         }
         return signalPassFailure();
       }
-      unsigned arity = arityFor(callee);
-      if (o->getNumOperands() != arity || o->getNumResults() != 1) {
-        o->emitError("P2 importer: ")
-            << callee << " expects " << arity << " operands and 1 result";
-        return signalPassFailure();
+      // `xern.concatenate` is variadic; the graph composer routes at most 3
+      // inputs into a rectangle, so 2 or 3 operands are accepted.
+      if (callee == "concat") {
+        if (o->getNumOperands() < 2 || o->getNumOperands() > 3 ||
+            o->getNumResults() != 1) {
+          o->emitError("P2 importer: concatenate expects 2 or 3 inputs and "
+                       "1 result");
+          return signalPassFailure();
+        }
+      } else {
+        unsigned arity = arityFor(callee);
+        if (o->getNumOperands() != arity || o->getNumResults() != 1) {
+          o->emitError("P2 importer: ")
+              << callee << " expects " << arity << " operands and 1 result";
+          return signalPassFailure();
+        }
       }
       for (Value v : o->getOperands())
         if (!isa<xern::TensorType>(v.getType())) {
@@ -871,6 +891,87 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                        "(head) dimension is even");
           return signalPassFailure();
         }
+      }
+
+      // @slice — a strided window on the 2-D collapsed [R,C] view. The
+      // per-dimension start/limit/stride attrs must reduce to a window on
+      // that view: either the input is rank-2 (an arbitrary row+column
+      // window), or every leading dimension is taken whole (the window is
+      // then purely on the trailing/column axis — e.g. a fused-QKV split).
+      if (callee == "slice") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        SmallVector<int64_t> si = resolvedShape(t0),
+                             so = resolvedShape(
+                                 cast<xern::TensorType>(
+                                     o->getResult(0).getType()));
+        auto starts = dyn_cast_or_null<ArrayAttr>(opAttr(o, "start_indices"));
+        auto limits = dyn_cast_or_null<ArrayAttr>(opAttr(o, "limit_indices"));
+        auto strides = dyn_cast_or_null<ArrayAttr>(opAttr(o, "strides"));
+        unsigned rank = si.size();
+        bool ok = rank >= 2 && so.size() == rank && starts &&
+                  limits && strides && starts.size() == rank &&
+                  limits.size() == rank && strides.size() == rank;
+        SmallVector<int64_t> st(rank), li(rank), sd(rank);
+        if (ok)
+          for (unsigned d = 0; d < rank; ++d) {
+            st[d] = cast<IntegerAttr>(starts[d]).getInt();
+            li[d] = cast<IntegerAttr>(limits[d]).getInt();
+            sd[d] = cast<IntegerAttr>(strides[d]).getInt();
+            // the window must stay in bounds, advance, and yield so[d].
+            if (sd[d] < 1 || st[d] < 0 || li[d] > si[d] || st[d] >= li[d] ||
+                so[d] != (li[d] - st[d] + sd[d] - 1) / sd[d])
+              ok = false;
+          }
+        // leading dims: rank-2 takes dim 0 directly; rank>2 needs them whole.
+        if (ok && rank > 2)
+          for (unsigned d = 0; d + 1 < rank; ++d)
+            if (st[d] != 0 || li[d] != si[d] || sd[d] != 1)
+              ok = false;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.slice — @slice needs a "
+                       "rank-2 window, or a rank-N slice taking every "
+                       "leading dimension whole (a trailing-axis window)");
+          return signalPassFailure();
+        }
+        int64_t C = si.back();
+        int64_t r0 = rank == 2 ? st[0] : 0, rs = rank == 2 ? sd[0] : 1;
+        sliceWindow[o] = {r0, rs, st[rank - 1], sd[rank - 1]};
+        sliceWindow[o].push_back(C); // operand-0 column count
+      }
+
+      // @concat — concatenation along the collapsed [R,C] view's row axis
+      // (a flat buffer stack) or its column axis (a per-row interleave).
+      if (callee == "concat") {
+        auto dimA = dyn_cast_or_null<IntegerAttr>(opAttr(o, "dimension"));
+        auto tr = cast<xern::TensorType>(o->getResult(0).getType());
+        SmallVector<int64_t> sr = resolvedShape(tr);
+        int64_t rank = sr.size();
+        // the collapsed axis: dim 0 -> row stack, last dim -> column join.
+        int64_t dim = dimA ? dimA.getInt() : -1;
+        int64_t axis = (dim == 0) ? 0 : (dim == rank - 1) ? 1 : -1;
+        bool ok = rank >= 2 && axis >= 0;
+        int64_t sum = 0;
+        for (Value v : o->getOperands()) {
+          SmallVector<int64_t> sv =
+              resolvedShape(cast<xern::TensorType>(v.getType()));
+          if (!ok || sv.size() != (size_t)rank) {
+            ok = false;
+            break;
+          }
+          for (int64_t d = 0; d < rank; ++d)
+            if (d != dim && sv[d] != sr[d])
+              ok = false;
+          sum += sv[dim];
+        }
+        if (ok && sum != sr[dim])
+          ok = false;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.concatenate — @concat "
+                       "joins along the first or the last dimension, with "
+                       "every other dimension matching across the inputs");
+          return signalPassFailure();
+        }
+        concatAxis[o] = axis;
       }
     }
 
@@ -1120,6 +1221,14 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         if (callee == "activation")
           if (auto k = dyn_cast_or_null<StringAttr>(opAttr(o, "op_kind")))
             kernel->setAttr("op_kind", k);
+        // A @slice carries its collapsed [r0,rs,c0,cs,inCols] window; a
+        // @concat its collapsed join axis (0 = stack rows, 1 = per-row).
+        if (auto it = sliceWindow.find(o); it != sliceWindow.end())
+          kernel->setAttr("slice_window",
+                          b.getDenseI64ArrayAttr(it->second));
+        if (auto it = concatAxis.find(o); it != concatAxis.end())
+          kernel->setAttr("concat_axis",
+                          b.getI64IntegerAttr(it->second));
         // A 4-D attention: record (Batch, Heads) so the runtime transposes
         // the `[Batch,Seq,Heads,HeadDim]` inputs into the contiguous batch.
         if (bhBatch)

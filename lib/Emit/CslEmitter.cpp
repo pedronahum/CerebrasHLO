@@ -381,6 +381,14 @@ void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 void emitRopeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                        StringRef Cos, StringRef Sin, StringRef O,
                        StringRef rows, StringRef cols);
+void emitSliceComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                        StringRef O, int64_t r0, int64_t rs, int64_t c0,
+                        int64_t cs, int64_t inCols, int64_t outRows,
+                        int64_t outCols);
+void emitConcatComputeFn(llvm::raw_ostream &os, StringRef fn,
+                         ArrayRef<std::string> ins, ArrayRef<int64_t> inR,
+                         ArrayRef<int64_t> inC, int64_t axis, StringRef O,
+                         int64_t outRows, int64_t outCols);
 
 /// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
 /// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
@@ -2727,6 +2735,57 @@ void emitRopeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// slice: O = X[r0:r0+outRows*rs:rs, c0:c0+outCols*cs:cs] — a strided
+/// window on the 2-D collapsed [_,inCols] view of the input.
+void emitSliceComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                        StringRef O, int64_t r0, int64_t rs, int64_t c0,
+                        int64_t cs, int64_t inCols, int64_t outRows,
+                        int64_t outCols) {
+  os << "// stage body: slice — " << O << " = " << X << "[" << r0 << "::"
+     << rs << ", " << c0 << "::" << cs << "]\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << outRows << ")) |r| {\n"
+     << "    const ir: i16 = " << r0 << " + r * " << rs << ";\n"
+     << "    for (@range(i16, " << outCols << ")) |c| {\n"
+     << "      " << O << "[r*" << outCols << " + c] = " << X << "[ir*"
+     << inCols << " + " << c0 << " + c*" << cs << "];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// concat: O joins its inputs along the collapsed row axis (axis 0 — a flat
+/// buffer stack) or the column axis (axis 1 — a per-row interleave).
+void emitConcatComputeFn(llvm::raw_ostream &os, StringRef fn,
+                         ArrayRef<std::string> ins, ArrayRef<int64_t> inR,
+                         ArrayRef<int64_t> inC, int64_t axis, StringRef O,
+                         int64_t outRows, int64_t outCols) {
+  os << "// stage body: concat — " << O << " = join("
+     << (axis == 0 ? "rows" : "cols") << ") of " << ins.size()
+     << " inputs\n"
+     << "fn " << fn << "() void {\n";
+  if (axis == 0) {
+    int64_t off = 0;
+    for (size_t k = 0; k < ins.size(); ++k) {
+      int64_t count = inR[k] * inC[k];
+      os << "  for (@range(i16, " << count << ")) |i| { " << O << "[" << off
+         << " + i] = " << ins[k] << "[i]; }\n";
+      off += count;
+    }
+  } else {
+    os << "  for (@range(i16, " << outRows << ")) |r| {\n";
+    int64_t cbase = 0;
+    for (size_t k = 0; k < ins.size(); ++k) {
+      os << "    for (@range(i16, " << inC[k] << ")) |c| { " << O << "[r*"
+         << outCols << " + " << cbase << " + c] = " << ins[k] << "[r*"
+         << inC[k] << " + c]; }\n";
+      cbase += inC[k];
+    }
+    os << "  }\n";
+  }
+  os << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -4423,6 +4482,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), attnTk(n, 0);
   SmallVector<int64_t> inElems(n, 0); // operand-0 element count (@broadcast)
   SmallVector<std::string> actKind(n); // op_kind of an @activation kernel
+  SmallVector<SmallVector<int64_t>> sliceWin(n); // {r0,rs,c0,cs,inCols}
+  SmallVector<int64_t> concatAx(n, 0);           // @concat join axis
   SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
@@ -4431,10 +4492,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "mul" && callee != "div" && callee != "softmax" &&
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
-        callee != "rope") {
+        callee != "rope" && callee != "slice" && callee != "concat") {
       Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
                         "@sub/@mul/@div/@gelu/@softmax/@reshape/@transpose/"
-                        "@broadcast/@activation/@rope/@attention");
+                        "@broadcast/@activation/@rope/@slice/@concat/"
+                        "@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4445,14 +4507,20 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     outRows[i] = rowsOf(ot); // per-band row count
     outCols[i] = ot.getShape()[1];
     outSharded[i] = rowShardFactor(ot) > 0;
-    // gelu/softmax, the activation kernel and the shape ops are unary;
-    // attention and rope are ternary; the rest are binary.
+    // gelu/softmax, the activation kernel, the shape ops and slice are
+    // unary; attention and rope are ternary; concat is variadic (2 or 3);
+    // the rest are binary.
     bool unary = callee == "gelu" || callee == "softmax" ||
                  callee == "reshape" || callee == "transpose" ||
-                 callee == "broadcast" || callee == "activation";
+                 callee == "broadcast" || callee == "activation" ||
+                 callee == "slice";
     bool ternary = callee == "attention" || callee == "rope";
-    unsigned arity = unary ? 1 : ternary ? 3 : 2;
-    if (Ks[i].getInputs().size() != arity) {
+    unsigned arity = callee == "concat" ? Ks[i].getInputs().size()
+                     : unary            ? 1
+                     : ternary          ? 3
+                                        : 2;
+    if (Ks[i].getInputs().size() != arity ||
+        (callee == "concat" && (arity < 2 || arity > 3))) {
       Ks[i].emitOpError("graph composer kernel arity mismatch");
       return failure();
     }
@@ -4475,6 +4543,22 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         return failure();
       }
       actKind[i] = k.getValue().str();
+    }
+    if (callee == "slice") {
+      auto w = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("slice_window");
+      if (!w || w.size() != 5) {
+        Ks[i].emitOpError("@slice kernel needs a 5-entry slice_window");
+        return failure();
+      }
+      sliceWin[i].assign(w.asArrayRef().begin(), w.asArrayRef().end());
+    }
+    if (callee == "concat") {
+      auto a = Ks[i]->getAttrOfType<IntegerAttr>("concat_axis");
+      if (!a) {
+        Ks[i].emitOpError("@concat kernel needs a concat_axis attribute");
+        return failure();
+      }
+      concatAx[i] = a.getInt();
     }
     if (callee == "attention") {
       // O[Tq,D] = softmax(Q Kᵀ/√D) V — Tk is the K operand's row count.
@@ -4809,7 +4893,24 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitRopeComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
                           std::to_string(outRows[i]),
                           std::to_string(outCols[i]));
-      else
+      else if (callee == "slice")
+        emitSliceComputeFn(os, fn, op0[i], "Cout", sliceWin[i][0],
+                           sliceWin[i][1], sliceWin[i][2], sliceWin[i][3],
+                           sliceWin[i][4], outRows[i], outCols[i]);
+      else if (callee == "concat") {
+        // gather each input's buffer name and 2-D collapsed extents.
+        std::string *slot[3] = {&op0[i], &op1[i], &op2[i]};
+        SmallVector<std::string> cins;
+        SmallVector<int64_t> cinR, cinC;
+        for (unsigned k = 0; k < Ks[i].getInputs().size(); ++k) {
+          cins.push_back(*slot[k]);
+          DTensorType t = dt(Ks[i].getInputs()[k]);
+          cinR.push_back(t ? rowsOf(t) : 0);
+          cinC.push_back(t && t.getShape().size() == 2 ? t.getShape()[1] : 1);
+        }
+        emitConcatComputeFn(os, fn, cins, cinR, cinC, concatAx[i], "Cout",
+                            outRows[i], outCols[i]);
+      } else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),
                          std::to_string(outCols[i]));

@@ -560,6 +560,16 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   the trailing (head) dimension splits in half and each half mixes with the
   other through the per-position `cos`/`sin` tables. Input, cos, sin and the
   result must share a shape with an even head dimension.
+- **`xern.slice`** — a strided window. `@slice` lowers a per-dimension
+  `start`/`limit`/`stride` to a window on the 2-D collapsed `[R,C]` view:
+  either a rank-2 input (an arbitrary row+column window) or a rank-N input
+  with every leading dimension taken whole (a trailing-axis window — the
+  fused-QKV split). A window that the collapse cannot express is a typed
+  error.
+- **`xern.concatenate`** — `@concat` joins 2 or 3 inputs along the collapsed
+  view's row axis (the first dimension — a flat buffer stack) or its column
+  axis (the last dimension — a per-row interleave, e.g. re-fusing QKV). A
+  join along a middle dimension is a typed error.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -582,9 +592,10 @@ End-to-end examples: `p2_collective` (an FSDP-all-gathered weight),
 D = P-gate; G = D*gate; Y = G+S` — exercising `xern.reduce` and the
 `xern.elementwise` sub/mul/add ops), `p2_shape_ops` (`Xf = reshape(X);
 S = Xf@W; Sb = S + broadcast(bias); Y = transpose(Sb)` — the three shape
-ops), and `p2_rope` (`Q = X@Wq; Qr = rope(Q,cos,sin); Y = tanh(Qr) +
-silu(Q)` — RoPE and the unary activations). All run end-to-end on the
-simulator.
+ops), `p2_rope` (`Q = X@Wq; Qr = rope(Q,cos,sin); Y = tanh(Qr) +
+silu(Q)` — RoPE and the unary activations), and `p2_qkv_split`
+(`QKV = X@Wqkv; Q,K = slice(QKV); Y = concat(Q+K, K)` — slice and
+concatenate). All run end-to-end on the simulator.
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a
