@@ -218,6 +218,8 @@ StringRef calleeFor(Operation *op) {
     return "concat";
   if (xernName == "xern.gather")
     return "gather";
+  if (xernName == "xern.scatter")
+    return "scatter";
   return "";
 }
 
@@ -232,7 +234,7 @@ unsigned arityFor(StringRef callee) {
   if (callee == "swiglu")
     return 4;
   if (callee == "attention" || callee == "layernorm" ||
-      callee == "linear" || callee == "rope")
+      callee == "linear" || callee == "rope" || callee == "scatter")
     return 3;
   return 2;
 }
@@ -264,7 +266,7 @@ bool rowActivationOperand(StringRef callee, unsigned idx) {
 bool rowReplicableKernel(StringRef callee) {
   return callee != "attention" && callee != "reshape" &&
          callee != "transpose" && callee != "broadcast" &&
-         callee != "slice" && callee != "concat";
+         callee != "slice" && callee != "concat" && callee != "scatter";
 }
 
 /// Auto layout selection (DESIGN.md §17.2 — the layout is re-decided here,
@@ -756,7 +758,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           o->emitError("P2 importer: unsupported Xern op '")
               << xn << "' (expected contract/rmsnorm/add/gelu/unary/"
                        "elementwise/reduce/reshape/transpose/broadcast/"
-                       "slice/concatenate/gather/attention)";
+                       "slice/concatenate/gather/scatter/attention)";
         }
         return signalPassFailure();
       }
@@ -1046,6 +1048,42 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
       }
+
+      // @scatter — the row-scatter pattern (the mirror of the gather): a
+      // rank-2 base [V,D] with whole rows overwritten at indexed positions,
+      // result[v,:] = operand[v,:] except result[ids[t],:] = updates[t,:].
+      // That is `inserted_window_dims = [0]`, `scatter_dims_to_operand_dims
+      // = [0]`; an accumulating or windowed scatter is not supported.
+      if (callee == "scatter") {
+        SmallVector<int64_t> base =
+            resolvedShape(cast<xern::TensorType>(o->getOperand(0).getType()));
+        SmallVector<int64_t> upd =
+            resolvedShape(cast<xern::TensorType>(o->getOperand(2).getType()));
+        SmallVector<int64_t> res =
+            resolvedShape(cast<xern::TensorType>(o->getResult(0).getType()));
+        int64_t ids = elemCount(o->getOperand(1));
+        auto iw = dyn_cast_or_null<ArrayAttr>(opAttr(o, "inserted_window_dims"));
+        auto sd = dyn_cast_or_null<ArrayAttr>(
+            opAttr(o, "scatter_dims_to_operand_dims"));
+        bool ok = base.size() == 2 && res == base && !upd.empty() &&
+                  upd.back() == base[1] && iw && iw.size() == 1 &&
+                  cast<IntegerAttr>(iw[0]).getInt() == 0 && sd &&
+                  sd.size() == 1 && cast<IntegerAttr>(sd[0]).getInt() == 0;
+        // the updates' leading dimensions collapse to one id per update row.
+        int64_t updRows = 1;
+        for (size_t d = 0; ok && d + 1 < upd.size(); ++d)
+          updRows *= upd[d];
+        if (ok && updRows != ids)
+          ok = false;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.scatter — @scatter "
+                       "supports only the row-scatter pattern (a rank-2 base "
+                       "[V,D] with whole rows overwritten at indexed "
+                       "positions, inserted_window_dims [0], "
+                       "scatter_dims_to_operand_dims [0])");
+          return signalPassFailure();
+        }
+      }
     }
 
     // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor
@@ -1276,10 +1314,10 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
             DTensorType dt = (rowTile && shardedInput.count(xop))
                                  ? dtensorRow(t)
                                  : dtensor(t);
-            // @gather's index operand is host-supplied as f32 (embedding
-            // ids are small integers, exact in f32) — the device has no
-            // integer host buffer.
-            if (callee == "gather" && opIdx == 1)
+            // @gather / @scatter's index operand is host-supplied as f32
+            // (the indices are small integers, exact in f32) — the device
+            // has no integer host buffer.
+            if ((callee == "gather" || callee == "scatter") && opIdx == 1)
               dt = DTensorType::get(ctx, b.getF32Type(), dt.getShape(),
                                     dt.getLayout());
             kops.push_back(

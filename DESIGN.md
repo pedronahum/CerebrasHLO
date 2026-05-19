@@ -582,6 +582,14 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   as f32 (embedding ids are small integers, exact in f32 — the device has
   no integer host buffer); the kernel truncates each to a row index. Any
   other gather shape is a typed error.
+- **`xern.scatter`** — the mirror of the gather, supported for the
+  **row-scatter pattern**: a rank-2 base `[V,D]` with whole rows overwritten
+  at indexed positions, `result[v,:] = operand[v,:]` except
+  `result[ids[t],:] = updates[t,:]` (`inserted_window_dims [0]`,
+  `scatter_dims_to_operand_dims [0]`). `@scatter` is a single-PE kernel — it
+  copies the base, then writes the update rows; the indices are f32 like the
+  gather's. The KV-cache write. An accumulating or windowed scatter is a
+  typed error.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -608,9 +616,10 @@ ops), `p2_rope` (`Q = X@Wq; Qr = rope(Q,cos,sin); Y = tanh(Qr) +
 silu(Q)` — RoPE and the unary activations), `p2_qkv_split`
 (`QKV = X@Wqkv; Q,K = slice(QKV); Y = concat(Q+K, K)` — slice and
 concatenate), `p2_embedding` (`E = gather(table,ids); Y = E@W1 +
-E@W2` — an embedding lookup), and `p2_head_split` (`Xt = transpose(X,
-[0,2,1,3]); Y = Xt@W1 + Xt@W2` — a rank-4 head-split transpose). All run
-end-to-end on the simulator.
+E@W2` — an embedding lookup), `p2_head_split` (`Xt = transpose(X,
+[0,2,1,3]); Y = Xt@W1 + Xt@W2` — a rank-4 head-split transpose), and
+`p2_kv_scatter` (`P = X@W; updated = scatter(base,pos,P); Y = updated +
+base` — a KV-cache write). All run end-to-end on the simulator.
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a

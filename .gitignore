@@ -181,3 +181,7 @@ examples/p2_embedding/*.fabric.mlir
 # head-split (N-D transpose) P2 example: generated CSL and lowered IR
 examples/p2_head_split/csl/
 examples/p2_head_split/*.fabric.mlir
+
+# KV-cache scatter P2 example: generated CSL and lowered IR
+examples/p2_kv_scatter/csl/
+examples/p2_kv_scatter/*.fabric.mlir

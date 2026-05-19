@@ -393,6 +393,10 @@ void emitConcatComputeFn(llvm::raw_ostream &os, StringRef fn,
 void emitGatherComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Table,
                          StringRef Ids, StringRef O, StringRef rows,
                          StringRef cols);
+void emitScatterComputeFn(llvm::raw_ostream &os, StringRef fn,
+                          StringRef Operand, StringRef Ids, StringRef Updates,
+                          StringRef O, StringRef rows, StringRef cols,
+                          StringRef updRows);
 
 /// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
 /// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
@@ -2843,6 +2847,32 @@ void emitGatherComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Table,
      << "}\n";
 }
 
+/// scatter: O = Operand with whole rows overwritten — O[Ids[t],:] =
+/// Updates[t,:]. The mirror of the gather: the base [rows,cols] is copied,
+/// then the updRows update rows are written at their indexed positions.
+/// Ids are host-supplied as f32; the kernel truncates each to a row index.
+void emitScatterComputeFn(llvm::raw_ostream &os, StringRef fn,
+                          StringRef Operand, StringRef Ids, StringRef Updates,
+                          StringRef O, StringRef rows, StringRef cols,
+                          StringRef updRows) {
+  os << "// stage body: scatter — " << O << " = " << Operand << ", then "
+     << O << "[" << Ids << "[t],:] = " << Updates << "[t,:]\n"
+     << "fn " << fn << "() void {\n"
+     << "  const base = @get_dsd(mem1d_dsd, .{ .base_address = &" << Operand
+     << ", .extent = " << rows << "*" << cols << " });\n"
+     << "  const dst = @get_dsd(mem1d_dsd, .{ .base_address = &" << O
+     << ", .extent = " << rows << "*" << cols << " });\n"
+     << "  @fmovs(dst, base);\n"
+     << "  for (@range(i16, " << updRows << ")) |t| {\n"
+     << "    const row: i16 = @as(i16, " << Ids << "[t]);\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      " << O << "[row*" << cols << " + c] = " << Updates << "[t*"
+     << cols << " + c];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -4551,11 +4581,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
         callee != "rope" && callee != "slice" && callee != "concat" &&
-        callee != "gather") {
+        callee != "gather" && callee != "scatter") {
       Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
                         "@sub/@mul/@div/@gelu/@softmax/@reshape/@transpose/"
                         "@broadcast/@activation/@rope/@slice/@concat/"
-                        "@gather/@attention");
+                        "@gather/@scatter/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4573,7 +4603,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                  callee == "reshape" || callee == "transpose" ||
                  callee == "broadcast" || callee == "activation" ||
                  callee == "slice";
-    bool ternary = callee == "attention" || callee == "rope";
+    bool ternary = callee == "attention" || callee == "rope" ||
+                   callee == "scatter";
     unsigned arity = callee == "concat" ? Ks[i].getInputs().size()
                      : unary            ? 1
                      : ternary          ? 3
@@ -4982,7 +5013,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitGatherComputeFn(os, fn, op0[i], op1[i], "Cout",
                             std::to_string(outRows[i]),
                             std::to_string(outCols[i]));
-      else
+      else if (callee == "scatter") {
+        DTensorType u = dt(Ks[i].getInputs()[2]); // updates [T,D]
+        emitScatterComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
+                             std::to_string(outRows[i]),
+                             std::to_string(outCols[i]),
+                             std::to_string(u ? rowsOf(u) : 0));
+      } else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),
                          std::to_string(outCols[i]));
