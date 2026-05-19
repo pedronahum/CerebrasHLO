@@ -13,10 +13,12 @@ add_mlir_dialect_library(CerebrasHLOFabricTransforms
   DEPENDS
   CerebrasHLOFabricTransformsPassIncGen
   CerebrasHLOXernImportIncGen
+  CerebrasHLOSdyImportIncGen
 
   LINK_LIBS PUBLIC
   CerebrasHLOFabric
   CerebrasHLOXernImport
+  CerebrasHLOSdyImport
   MLIRIR
   MLIRPass
   MLIRSupport

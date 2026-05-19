@@ -1,0 +1,21 @@
+-- sharded_matmul.xern -- a flat matmul with a tensor-parallel weight shard.
+
+index M : M_dim
+index K : K_dim
+index N : N_dim
+
+mesh cluster {
+    data:  dim(size: 2),
+    model: dim(size: 4),
+}
+
+kernel sharded_matmul(
+    A: f32[M, K],
+    B: f32[K, N] @ Shard(cluster.model, over: N)
+) -> f32[M, N] {
+    A * B
+}
+
+let A = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0, 14.0, 15.0, 16.0]]
+let B = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+let C = sharded_matmul(A, B)

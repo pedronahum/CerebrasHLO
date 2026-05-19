@@ -15,18 +15,34 @@
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
-// Named indices collapse to static shapes; SDY sharding attributes are ignored.
+// Named indices collapse to static shapes.
+//
+// SDY ingestion (DESIGN.md §10). A real XERN dump keeps the full `sdy.mesh`
+// op and the SDY sharding attributes — XERN feeds many backends and never
+// strips sharding. CerebrasHLO does *not* transcribe a logical device mesh
+// into a within-wafer `dtensor` layout: the mapping is semantic, not
+// mechanical (see the execution-model note). Cerebras scales by weight
+// streaming + pure data parallelism — one layer on the whole wafer, no
+// tensor/model parallelism — so XERN's mesh axes live at a different
+// abstraction level than CerebrasHLO's PE-grid layout. This pass therefore
+// *classifies* each sharded graph input from XERN's native `arg_shardings`
+// (plain builtin attrs, named indices; the friendlier source), records the
+// classification as a `xern.sharding_intent` attribute on the program, and
+// deliberately leaves every dtensor unsharded — `fabric-assign-layouts`
+// re-decides the within-wafer layout from the PE rectangle.
 //
 //===----------------------------------------------------------------------===//
 #include "cerebrashlo/Dialect/Fabric/IR/FabricOps.h"
 #include "cerebrashlo/Dialect/Fabric/IR/FabricTypes.h"
 #include "cerebrashlo/Dialect/Fabric/Transforms/Passes.h"
+#include "cerebrashlo/Dialect/SdyImport/IR/SdyImport.h"
 #include "cerebrashlo/Dialect/XernImport/IR/XernImport.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 
 using namespace mlir;
 
@@ -68,6 +84,26 @@ unsigned arityFor(StringRef callee) {
   if (callee == "attention")
     return 3;
   return 2;
+}
+
+/// How XERN's `arg_shardings` `kind` classifies a mesh axis: an `fsdp` axis is
+/// data-parallel (a cross-system / SwarmX orchestration concern); any other
+/// `shard` is tensor/model-parallel. CerebrasHLO drops both from the layout
+/// (DESIGN.md §10 — the mapping is semantic, not mechanical).
+StringRef classifyKind(StringRef kind) {
+  return kind == "fsdp" ? "data_parallel" : "tensor_parallel";
+}
+
+/// An attribute of a generically-parsed `xern.kernel` — looked up in both the
+/// `<{...}>` properties and the trailing discardable dictionary, since which
+/// one carries `arg_shardings` depends on whether the op was registered.
+Attribute kernelAttr(Operation *op, StringRef name) {
+  if (Attribute a = op->getDiscardableAttr(name))
+    return a;
+  if (auto props = dyn_cast_or_null<DictionaryAttr>(
+          op->getPropertiesAsAttribute()))
+    return props.get(name);
+  return {};
 }
 
 struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
@@ -218,11 +254,88 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         rectResult[o->getResult(0)] = rect.getResult(0);
     }
 
+    // SDY ingestion (DESIGN.md §10). Classify each sharded graph input from
+    // XERN's native `arg_shardings` and record the intent on the program.
+    // The layout itself stays unsharded — CerebrasHLO re-decides it; the
+    // record exists so the deliberate drop is auditable, not silent.
+    if (auto argShardings =
+            dyn_cast_or_null<ArrayAttr>(kernelAttr(kernelOp, "arg_shardings"))) {
+      // The SDY meshes, by symbol name, for axis sizes (the shard factor).
+      DenseMap<StringRef, sdy::MeshAttr> meshes;
+      for (Operation &op : *module.getBody()) {
+        if (op.getName().getStringRef() != "sdy.mesh")
+          continue;
+        auto mp =
+            dyn_cast_or_null<DictionaryAttr>(op.getPropertiesAsAttribute());
+        if (!mp)
+          continue;
+        auto sym = dyn_cast_or_null<StringAttr>(mp.get("sym_name"));
+        auto mesh = dyn_cast_or_null<sdy::MeshAttr>(mp.get("mesh"));
+        if (sym && mesh)
+          meshes[sym.getValue()] = mesh;
+      }
+
+      SmallVector<Attribute> intent;
+      unsigned n =
+          std::min<unsigned>(argShardings.size(), body.getNumArguments());
+      for (unsigned i = 0; i < n; ++i) {
+        auto sh = dyn_cast<DictionaryAttr>(argShardings[i]);
+        if (!sh)
+          continue;
+        auto kind = dyn_cast_or_null<StringAttr>(sh.get("kind"));
+        if (!kind || kind.getValue() == "none")
+          continue; // an unsharded input — nothing to record.
+        StringRef cls = classifyKind(kind.getValue());
+
+        SmallVector<NamedAttribute> rec;
+        auto add = [&](StringRef k, Attribute v) {
+          rec.emplace_back(StringAttr::get(ctx, k), v);
+        };
+        add("arg", StringAttr::get(ctx, "g" + std::to_string(i)));
+        add("class", StringAttr::get(ctx, cls));
+        if (auto axis = dyn_cast_or_null<StringAttr>(sh.get("mesh_dim"))) {
+          add("mesh_axis", axis);
+          // The shard factor is the named axis's size in the named mesh
+          // (or the sole mesh, if the entry omits `device_set`).
+          sdy::MeshAttr mesh;
+          if (auto ds = dyn_cast_or_null<StringAttr>(sh.get("device_set")))
+            mesh = meshes.lookup(ds.getValue());
+          if (!mesh && meshes.size() == 1)
+            mesh = meshes.begin()->second;
+          if (mesh)
+            if (int64_t factor = mesh.getAxisSize(axis.getValue()))
+              add("factor", IntegerAttr::get(IntegerType::get(ctx, 64),
+                                             factor));
+        }
+        if (auto over = dyn_cast_or_null<StringAttr>(sh.get("over_index")))
+          add("over_index", over);
+        add("decision",
+            StringAttr::get(
+                ctx, cls == "data_parallel"
+                         ? "dropped: data-parallel/FSDP sharding is a "
+                           "cross-system orchestration concern, not a "
+                           "within-wafer layout"
+                         : "dropped: tensor-parallel sharding is subsumed by "
+                           "within-wafer spatial parallelism; layout "
+                           "re-decided by fabric-assign-layouts"));
+        intent.push_back(DictionaryAttr::get(ctx, rec));
+      }
+      if (!intent.empty())
+        program->setAttr("xern.sharding_intent", ArrayAttr::get(ctx, intent));
+    }
+
     // The Fabric program is the whole lowered module — drop every original
     // op (compute kernel, `main`, sdy.mesh, ...). They have no SSA uses
     // outside their own regions, so erase order does not matter.
     for (Operation *op : originalOps)
       op->erase();
+    // Drop XERN/SDY-only module attributes — they carry no meaning for the
+    // Fabric program (DESIGN.md §10).
+    for (NamedAttribute na : llvm::to_vector(module->getDiscardableAttrs())) {
+      StringRef nm = na.getName().strref();
+      if (nm.starts_with("xern.") || nm.starts_with("sdy."))
+        module->removeDiscardableAttr(na.getName());
+    }
   }
 };
 

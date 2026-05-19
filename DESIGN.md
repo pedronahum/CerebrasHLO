@@ -499,10 +499,36 @@ consuming PE and routes such a program to the generic graph composer. Examples:
 sublayers with norms and residuals, 12 ops) run end to end from Xern MLIR. The front door preserves the tensor element type; a bf16
 dtensor routes the program to the generic composer, which records the
 per-tensor host dtype in the manifest while the device CSL stays f32 (§5.4 —
-bf16 is widened on-device, the runtime rounds at the host boundary). SDY
-sharding attributes are still ignored (spatial sharding is a later
-workstream). Remaining P2 item: the
-XERN-side dump hook above (a change in the `XERN/` repo, not this one).
+bf16 is widened on-device, the runtime rounds at the host boundary).
+
+**SDY ingestion — done.** A real `xernc` dump is *faithful*: it keeps the full
+`sdy.mesh` op and the `#sdy.sharding` attributes (XERN feeds many backends and
+never strips sharding). Two things follow. First, a sharded dump must *parse*:
+`-allow-unregistered-dialect` covers unknown ops but not pretty-form dialect
+*attributes*, so CerebrasHLO registers a minimal `sdy` import dialect (D12,
+mirroring `xern`) — the `sdy.mesh` op is parsed generically, and `#sdy.mesh`
+/ `#sdy.sharding` are real attributes with hand-written parsers (their nested
+grammar — `"name"=N` pairs, brace-delimited per-dimension axis lists — cannot
+be a TableGen `assemblyFormat`). Second, `--xern-to-fabric` *consumes* the
+sharding — but the mapping is **semantic, not mechanical** (§17.2,
+[[cerebras-execution-model]]): Cerebras scales by weight streaming + pure data
+parallelism (one layer on the whole wafer, no tensor/model parallelism), so
+XERN's logical device-mesh axes live at a different abstraction level than the
+within-wafer `dtensor` layout. The front door reads XERN's native
+`arg_shardings` (plain builtin attrs, named indices — the friendlier source)
+with axis sizes from `sdy.mesh`, **classifies** each sharded graph input
+(`kind="fsdp"` → data-parallel; any other `shard` → tensor/model-parallel),
+records the classification, factor and decision as a `xern.sharding_intent`
+attribute on the `fabric.program`, and deliberately leaves every dtensor
+**unsharded** — `fabric-assign-layouts` re-decides the within-wafer layout.
+The recorded intent makes the drop auditable rather than silent. Example:
+`p2_sharded` (a `model`-axis tensor-parallel matmul) runs end to end from a
+real sharded XERN dump. Honouring a shard as a within-wafer tiling hint is a
+later workstream.
+
+Real dumps also carry `xern.call` (kernel composition), `xern.unary`,
+`xern.collective` and `xern.constant`, which the flat `--xern-to-fabric`
+importer does not yet handle — separate gaps tracked outside SDY ingestion.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
@@ -794,14 +820,33 @@ row-tiled strip; `[Tr,Tc]` is a 2-D output tiling. This is D9 ("layout in the
 types") finally cashed in — the `.td` for `Fabric_DTensorType` already
 reserved the word.
 
-### 17.2 SDY is the source of truth
+### 17.2 SDY is sharding *intent*, not a layout to transcribe
 
 CerebrasHLO intercepts Xern MLIR **after `LowerShardingToSdy`** (§10) — by
 design, the SDY sharding attributes are present at the interception point.
-XERN has *already decided* how every tensor is sharded across its mesh. The
-front door currently discards that. It should not: `--xern-to-fabric` reads
-the SDY attributes and lowers them to the `dtensor` layout. Where XERN has not
-sharded a tensor, a **layout-assignment pass** infers one.
+XERN has *already decided* how every tensor is sharded across its mesh.
+
+An earlier draft of this section said the front door should "read the SDY
+attributes and lower them to the `dtensor` layout." The execution-model
+investigation (see [[cerebras-execution-model]]) showed that is **wrong as a
+mechanical mapping**. XERN's SDY mesh expresses GPU/TPU-style *multi-device*
+tensor/model/data parallelism — a logical device mesh. CerebrasHLO's `dtensor`
+`layout` is a *within-one-wafer* PE tiling — a different abstraction level.
+Cerebras scales by weight streaming + pure data parallelism: one layer maps
+onto the *whole* wafer, no tensor/model parallelism, weights stream layer by
+layer from MemoryX rather than living resident-and-sharded. So a
+`mesh_dim="model", size 4` axis is **not** a `layout [4,1]` fact CerebrasHLO
+must honour.
+
+The front door therefore treats SDY as **intent/metadata**: `--xern-to-fabric`
+classifies each sharded input (data-parallel/FSDP axes — a cross-system
+orchestration concern — vs tensor/model-parallel axes — at most a within-wafer
+tiling *hint*), records the classification as `xern.sharding_intent`, and
+drops it from the layout. Layout assignment then **re-decides** the
+within-wafer layout per the WSE model (§17.3, §17.5 step 4), driven by the PE
+rectangle rather than by transcribing XERN's mesh. SDY ingestion is done; see
+§10. Honouring a tensor-parallel hint as an actual `[T,1]`/`[Tr,Tc]` tiling is
+a later workstream.
 
 ### 17.3 Spatial kernels and layout assignment
 
@@ -841,11 +886,12 @@ passing:
    row-tiled path from the `shard [T,1]` layout on the kernel's output
    dtensor; a non-square `[T,1]` rect is the legacy selector; `[1,1]` /
    unsharded stays the scalar single-PE path.
-4. **Layout assignment** — *done* (the CerebrasHLO half). `fabric-assign-layouts`
-   infers a `[T,1]` layout for a kernel on a `[T,1]` PE strip and makes it
-   explicit in the IR for step 3 to consume. **SDY → layout** in
-   `--xern-to-fabric` is the front-door half, gated on the XERN dump hook
-   (remaining P2 work).
+4. **Layout assignment** — *done*. `fabric-assign-layouts` infers a `[T,1]`
+   layout for a kernel on a `[T,1]` PE strip and makes it explicit in the IR
+   for step 3 to consume. The front-door half is **SDY ingestion** (§10,
+   §17.2): `--xern-to-fabric` classifies and records XERN's sharding as
+   `xern.sharding_intent` rather than transcribing it into a layout — the
+   layout is re-decided here, from the PE rectangle. Done.
 5. **The composer consumes layouts** — *done*. The composer reads each
    program's shard layouts. A uniformly `shard [T,1]` program composes onto
    T independent row-replicated PE bands, each running the whole graph on

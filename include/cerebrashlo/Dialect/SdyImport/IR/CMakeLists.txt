@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS SdyImport.td)
+mlir_tablegen(SdyImportDialect.h.inc -gen-dialect-decls -dialect=sdy)
+mlir_tablegen(SdyImportDialect.cpp.inc -gen-dialect-defs -dialect=sdy)
+mlir_tablegen(SdyImportAttrs.h.inc -gen-attrdef-decls -attrdefs-dialect=sdy)
+mlir_tablegen(SdyImportAttrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=sdy)
+add_public_tablegen_target(CerebrasHLOSdyImportIncGen)

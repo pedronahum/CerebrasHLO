@@ -84,6 +84,10 @@ examples/p2_ffn_bf16/*.fabric.mlir
 examples/p2_transformer/csl/
 examples/p2_transformer/*.fabric.mlir
 
+# SDY-ingestion P2 example: generated CSL and lowered IR
+examples/p2_sharded/csl/
+examples/p2_sharded/*.fabric.mlir
+
 examples/p3_tiled_gemm/csl/
 
 examples/p3_tiled_rmsnorm/csl/
