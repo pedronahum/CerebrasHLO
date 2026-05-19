@@ -103,3 +103,7 @@ examples/p2_call/*.fabric.mlir
 # shape-polymorphic P2 example: generated CSL and lowered IR
 examples/p2_polymorphic/csl/
 examples/p2_polymorphic/*.fabric.mlir
+
+# megatron-FFN P2 example: generated CSL and lowered IR
+examples/p2_megatron/csl/
+examples/p2_megatron/*.fabric.mlir

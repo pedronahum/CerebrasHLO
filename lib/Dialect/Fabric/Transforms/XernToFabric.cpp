@@ -44,6 +44,12 @@
 // any dump-concrete sizes must agree, and an unbound dynamic index is a typed
 // error naming it.
 //
+// CSL kernels are 2-D. A tensor with batched leading dimensions
+// (`[Batch, Seq, Dim]`) collapses to `[prod(leading), last]` — a contract or
+// elementwise op on it is the same op on that 2-D view, the row-major element
+// order unchanged. A `xern.contract` is thus a batched matmul: operand 0's
+// leading dims fold into the gemm M, operand 1 is the 2-D weight.
+//
 // SDY ingestion (DESIGN.md §10). A real XERN dump keeps the full `sdy.mesh`
 // op and the SDY sharding attributes — XERN feeds many backends and never
 // strips sharding. CerebrasHLO does *not* transcribe a logical device mesh
@@ -490,13 +496,56 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         o->emitError("P2 importer: result must be !xern.tensor");
         return signalPassFailure();
       }
+
+      // A `xern.contract` lowers to @gemm, a 2-D matmul. Operand 0 may carry
+      // batched leading dimensions (they collapse into the gemm M); operand 1
+      // is the 2-D weight [K, N]. The contraction must be over operand 0's
+      // trailing index against operand 1's leading index — one shared index.
+      if (o->getName().getStringRef() == "xern.contract") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        auto t1 = cast<xern::TensorType>(o->getOperand(1).getType());
+        auto ci = dyn_cast_or_null<ArrayAttr>(opAttr(o, "contracted_indices"));
+        bool ok = ci && ci.size() == 1 && t0.getIndices().size() >= 2 &&
+                  t1.getIndices().size() == 2;
+        if (ok) {
+          StringRef cn = cast<StringAttr>(ci[0]).getValue();
+          ok = cn == t0.getIndices().back().getName().getValue() &&
+               cn == t1.getIndices().front().getName().getValue();
+        }
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.contract — @gemm needs "
+                       "a matmul contracting operand 0's trailing index "
+                       "against a 2-D operand 1's leading index (operand 0 "
+                       "may carry batched leading dimensions)");
+          return signalPassFailure();
+        }
+      }
+      // @attention has no batched form: collapsing batch into the rows would
+      // mix sequences.
+      if (callee == "attention")
+        for (Value v : o->getOperands())
+          if (cast<xern::TensorType>(v.getType()).getIndices().size() > 2) {
+            o->emitError("P2 importer: batched (>2-D) xern.attention is not "
+                         "supported");
+            return signalPassFailure();
+          }
     }
 
+    // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor
+    // with batched leading dimensions collapses to [prod(leading), last]: a
+    // contract or elementwise op on an N-D tensor is the same op on that 2-D
+    // view — row-major element order is unchanged, so it is a free reshape.
     auto dtensor = [&](xern::TensorType t) {
       // An unsharded dtensor (empty layout) — sharding is assigned later
       // by the layout-aware passes (DESIGN.md §17).
-      return DTensorType::get(ctx, t.getElementType(), resolvedShape(t),
-                              /*layout=*/{});
+      SmallVector<int64_t> shape = resolvedShape(t);
+      if (shape.size() > 2) {
+        int64_t rows = 1;
+        for (size_t i = 0; i + 1 < shape.size(); ++i)
+          rows *= shape[i];
+        shape = {rows, shape.back()};
+      }
+      return DTensorType::get(ctx, t.getElementType(), shape, /*layout=*/{});
     };
 
     // Snapshot the original module body — the compute kernel, the `main`
