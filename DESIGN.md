@@ -583,6 +583,24 @@ With this, the front door handles a real, unmodified xernc dump of XERN's
 `14_megatron_tp` — shape-polymorphic, call-structured, SDY-sharded *and*
 batched. `examples/p2_megatron` runs it end to end on the simulator.
 
+**xat ingestion (stage 1).** Attention is not a single op at the interception
+point: XERN's `xat-decompose` pass runs *before* it, so a real attention dump
+arrives as the **`xat` dialect** — XERN's transformer-accelerator dialect. A
+minimal `xat` import dialect (just `allowUnknownOperations()` — `xat` ops
+reuse `!xern.tensor`, no mirrored types) lets such a dump parse. Stage 1 then
+handles the decomposed-attention path: `xat.quantize` (a KV-cache precision
+op — the device is f32) folds to identity, and the `xat.qk_contract →
+xat.softmax_reduce → xat.sv_contract` triple fuses into one `xat.attention`,
+lowered to the `@attention` kernel. The QK^T `scale` rides onto the
+`fabric.kernel`; the emitter bakes it in (default `1/sqrt(D)`) and records it
+in the manifest. With BatchHeads bound to 1 (via `--index-sizes`), the 3-D
+`[BatchHeads,Seq,HeadDim]` tensors collapse to plain 2-D attention;
+`examples/p2_attention` runs XERN's `44_attention_smoke` end to end. Batched
+attention (BatchHeads > 1) is a typed error — collapsing batch into the rows
+would mix sequences; the unroll is stage 1b. The remaining `xat` ops
+(`fused_attention`/`fused_matmul`/`fused_swiglu`/`layernorm_reduce`) are
+later stages.
+
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
 
