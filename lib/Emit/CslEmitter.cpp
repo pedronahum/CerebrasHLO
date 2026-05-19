@@ -4533,6 +4533,13 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
       if (in0 != rectRes(rects[i - 1]))
         linear = false;
     }
+    // The linear composer's stage model is binary (a streamed intermediate +
+    // a host parameter); a unary @gelu stage only the generic composer
+    // handles — so a chain containing one takes the graph path, exactly as
+    // the non-row-replicated dispatch below does.
+    for (KernelOp k : ks)
+      if (k.getCallee() == "gelu")
+        linear = false;
     if (linear)
       return emitLinearPipeline(rects, ks, program, tiles);
     return emitGraphPipeline(rects, ks, program, tiles);

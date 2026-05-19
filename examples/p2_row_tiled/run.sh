@@ -1,25 +1,26 @@
 #!/usr/bin/env bash
 # CerebrasHLO P2 row-replicated composed graph end-to-end orchestrator.
 #
-# A composed multi-op XERN program (matmul -> rmsnorm) row-replicated across
-# T PE bands (DESIGN.md §10, §17.5):
+# A composed feed-forward block — y = gelu(x @ W1) @ W2 — row-replicated
+# across T PE bands (DESIGN.md §10, §17.5):
 #   1. cerebras-hlo-opt --xern-to-fabric='row-tiles=4'  : Xern MLIR -> Fabric IR
 #   2. cerebras-hlo-translate                           : Fabric IR -> composed CSL
 #   3. cslc driver                                      : CSL -> artifact   [cs_sdk VM]
 #   4. CerebrasHLO runtime                              : run + verify      [cs_sdk VM]
 #
 # `--row-tiles=4` gives every activation a `shard [4,1]` layout; the §17
-# composer spreads the whole graph across 4 independent PE bands, each running
-# it on M/4 rows. Weights are replicated onto every band, intermediates stay
-# on-fabric within a band — no inter-band routing (batch parallelism).
+# composer spreads the gemm -> gelu -> gemm chain across 4 independent PE
+# bands, each running it on M/4 rows. Weights are replicated onto every band,
+# intermediates stay on-fabric within a band (batch parallelism). The unary
+# @gelu stage takes the generic graph composer.
 set -euo pipefail
 
 VM=${CEREBRAS_VM:-cs_sdk}
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 OPT="${REPO}/build/bin/cerebras-hlo-opt"
 TRANSLATE="${REPO}/build/bin/cerebras-hlo-translate"
-XERN_MLIR="examples/p2_row_tiled/mlp_block.xern.mlir"
-FABRIC_MLIR="examples/p2_row_tiled/mlp_block.fabric.mlir"
+XERN_MLIR="examples/p2_row_tiled/ffn_block.xern.mlir"
+FABRIC_MLIR="examples/p2_row_tiled/ffn_block.fabric.mlir"
 CSL_DIR="examples/p2_row_tiled/csl"
 MANIFEST="${REPO}/${CSL_DIR}/manifest.json"
 
@@ -44,7 +45,7 @@ limactl shell "${VM}" -- bash -lc "cd '${REPO}' && python3 runtime/cerebrashlo/c
   ${PFLAG} --channels 1"
 
 echo "[p2-rowtile] step 4/4: run + verify"
-limactl shell "${VM}" -- bash -lc "cd '${REPO}' && cs_python examples/p5_tiled_pipeline/run_tiled_pipeline.py \
+limactl shell "${VM}" -- bash -lc "cd '${REPO}' && cs_python examples/p2_row_tiled/run_row_tiled.py \
   --artifact '${CSL_DIR}/out' --manifest '${CSL_DIR}/manifest.json'"
 
 echo "[p2-rowtile] done."
