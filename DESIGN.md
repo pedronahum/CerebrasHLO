@@ -644,10 +644,21 @@ front door's kernels had all been single-PE — correct, but the wafer idle.
 compute kernel is one `xern.contract`) is emitted on a P×P PE rectangle
 running the SUMMA template — the SDK `gemm-collectives_2d` kernel verbatim
 (D5) — so the P3 exit metric (≥80 % of SDK GEMM) is met by construction.
-`examples/p2_spatial_gemm` runs a 64×64 matmul across 64 PEs. `P` is supplied
-explicitly today; driving it automatically from layout assignment and the SDY
-sharding intent — and extending spatial layouts to composed multi-op graphs —
-is the workstream from here.
+`examples/p2_spatial_gemm` runs a 64×64 matmul across 64 PEs.
+
+`--row-tiles=T` is the composed-graph counterpart: a multi-op graph is
+**row-replicated** — every activation dtensor gains a `shard [T,1]` layout,
+and the §17 composer spreads the whole graph across T independent PE bands,
+each running it on M/T rows (weights replicated, intermediates on-fabric
+within a band). This is batch parallelism — how the WSE scales. The front
+door classifies operands (activation vs replicated weight); a graph
+containing attention is a typed error, since attention couples rows (a
+batch-aware split is a later increment). `examples/p2_row_tiled` runs a
+matmul→rmsnorm graph across 4 PE bands.
+
+`P` and `T` are supplied explicitly today; driving them automatically from
+layout assignment and the SDY sharding intent — and 2-D spatial *stages*
+inside a composed graph — is the workstream from here.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
