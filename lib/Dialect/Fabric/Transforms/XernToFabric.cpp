@@ -40,6 +40,9 @@
 // (a host-boundary precision op — the device is f32) folds to identity; the
 // `xat.qk_contract -> xat.softmax_reduce -> xat.sv_contract` triple fuses into
 // one `xat.attention` -> the @attention kernel, carrying the QK^T `scale`.
+// The fused ops `xat.fused_attention` / `xat.fused_attention_masked` collapse
+// to `xat.attention` the same way (Q/K/V are operands 0..2; a masked op with
+// `mask_pattern = "causal"` sets a `causal` flag, masking key > query).
 // A batched attention — operands with a BatchHeads leading dimension > 1 —
 // is N independent 2-D attentions, emitted on a `[T,1]` PE strip (one slice
 // per PE); only BatchHeads == 1 stays a `[1,1]` rectangle. A 4-D attention
@@ -396,6 +399,52 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       if (qk->use_empty())
         qk->erase();
     }
+    // The *fused* attention ops — `xat.fused_attention` and
+    // `xat.fused_attention_masked` — collapse to `xat.attention` directly:
+    // Q/K/V are operands 0..2 (a masked op's mask/bias operands 3..4 are
+    // redundant for a `causal` pattern, the only one supported), and only
+    // result #0 (the attention output) is used by a forward kernel — the
+    // `lse`/`max` stats feed only the backward pass.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      StringRef nm = op.getName().getStringRef();
+      bool masked = nm == "xat.fused_attention_masked";
+      if (nm != "xat.fused_attention" && !masked)
+        continue;
+      if (op.getNumOperands() < 3 || op.getNumResults() < 1) {
+        op.emitError("P2 importer: ")
+            << nm << " expects >= 3 operands and >= 1 result";
+        return signalPassFailure();
+      }
+      for (unsigned r = 1; r < op.getNumResults(); ++r)
+        if (!op.getResult(r).use_empty()) {
+          op.emitError("P2 importer: ")
+              << nm << " stats outputs (lse/max) must be unused — only the "
+                       "attention output is supported";
+          return signalPassFailure();
+        }
+      bool causal = false;
+      if (masked) {
+        auto mp = dyn_cast_or_null<StringAttr>(opAttr(&op, "mask_pattern"));
+        if (!mp || mp.getValue() != "causal") {
+          op.emitError("P2 importer: xat.fused_attention_masked supports "
+                       "only mask_pattern = \"causal\"");
+          return signalPassFailure();
+        }
+        causal = true;
+      }
+      OperationState st(op.getLoc(), "xat.attention");
+      st.addOperands(
+          {op.getOperand(0), op.getOperand(1), op.getOperand(2)});
+      st.addTypes(op.getResult(0).getType());
+      if (auto sc = dyn_cast_or_null<FloatAttr>(opAttr(&op, "scale")))
+        st.addAttribute("scale", sc);
+      if (causal)
+        st.addAttribute("causal", UnitAttr::get(ctx));
+      OpBuilder ab(&op);
+      Operation *attn = ab.create(st);
+      op.getResult(0).replaceAllUsesWith(attn->getResult(0));
+      op.erase();
+    }
 
     // Monomorphisation. A CSL kernel is fixed-size, so every tensor index
     // needs a concrete size. A dump produced from a program with a concrete
@@ -736,6 +785,9 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         if (bhBatch)
           kernel->setAttr("xat.batch_heads",
                           b.getDenseI64ArrayAttr({bhBatch, bhHeads}));
+        // A causal attention masks scores where key index > query index.
+        if (auto c = opAttr(o, "causal"))
+          kernel->setAttr("causal", c);
         if (isOut) {
           b.create<CollectOp>(loc, "Y", kernel.getResult(0));
           b.create<YieldOp>(loc);

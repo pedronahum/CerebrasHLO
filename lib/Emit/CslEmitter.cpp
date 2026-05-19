@@ -558,7 +558,8 @@ FailureOr<EmitResult> emitRowTiledKernel(ProgramOp program, RectOp rect,
 void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
                             StringRef K, StringRef V, StringRef O,
                             StringRef Tq, StringRef Tk, StringRef D,
-                            StringRef Srow, StringRef scaleExpr);
+                            StringRef Srow, StringRef scaleExpr = {},
+                            bool causal = false);
 
 /// Batched attention on a 1xT PE strip (DESIGN.md §10 — xat ingestion stage
 /// 1b). Each of T (batch x head) slices is an *independent* 2-D attention;
@@ -613,6 +614,7 @@ FailureOr<EmitResult> emitBatchedAttention(ProgramOp program, RectOp rect,
     llvm::raw_string_ostream ss(scaleExpr);
     ss << llvm::format("%.8e", effScale);
   }
+  const bool causal = kernel->hasAttr("causal");
 
   EmitResult result;
   // ---- layout.csl: a 1xT strip, every PE identical ----
@@ -654,7 +656,7 @@ FailureOr<EmitResult> emitBatchedAttention(ProgramOp program, RectOp rect,
        << "var " << V << "_ptr: [*]f32 = &" << V << ";\n"
        << "var " << O << "_ptr: [*]f32 = &" << O << ";\n\n";
     emitAttentionComputeFn(os, "compute", Q, K, V, O, "Sq", "Sk", "D", "Srow",
-                           scaleExpr);
+                           scaleExpr, causal);
     os << "\nfn main() void {\n  compute();\n"
        << "  sys_mod.unblock_cmd_stream();\n}\n\n"
        << "comptime {\n"
@@ -915,6 +917,7 @@ struct AttentionSpec {
   // the front door from a xat.qk_contract's `scale`).
   bool hasScale = false;
   double scale = 0.0;
+  bool causal = false; // mask scores where key index > query index
 
   double effScale() const { return hasScale ? scale : 1.0 / std::sqrt((double)d); }
 
@@ -1003,6 +1006,7 @@ FailureOr<AttentionSpec> matchAttention(ProgramOp program) {
     s.hasScale = true;
     s.scale = sc.getValueAsDouble();
   }
+  s.causal = kernel->hasAttr("causal");
   return s;
 }
 
@@ -1048,8 +1052,10 @@ std::string buildAttentionPeCsl(const AttentionSpec &s) {
      << "      for (@range(i16, D)) |dd| {\n"
      << "        acc += " << Q << "[q*D + dd] * " << K << "[kk*D + dd];\n"
      << "      }\n"
-     << "      acc *= scale;\n"
-     << "      Srow[kk] = acc;\n"
+     << "      acc *= scale;\n";
+  if (s.causal)
+    os << "      if (kk > q) { acc = -3.0e38; }  // causal mask\n";
+  os << "      Srow[kk] = acc;\n"
      << "      if (acc > maxv) { maxv = acc; }\n"
      << "    }\n"
      << "    // softmax: e = exp(Srow - maxv) via 1/sig(-y) - 1\n"
@@ -2134,7 +2140,7 @@ void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
                             StringRef K, StringRef V, StringRef O,
                             StringRef Tq, StringRef Tk, StringRef D,
-                            StringRef Srow, StringRef scaleExpr = {}) {
+                            StringRef Srow, StringRef scaleExpr, bool causal) {
   std::string scaleInit = scaleExpr.empty()
                               ? ("math.invsqrt_f32(@as(f32, " + D.str() + "))")
                               : scaleExpr.str();
@@ -2156,6 +2162,10 @@ void emitAttentionComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
      << "      @fmacs(s_dsd, s_dsd, kcol, " << Q << "[q*" << D << " + d]);\n"
      << "    }\n"
      << "    @fmuls(s_dsd, scale, s_dsd);\n"
+     << (causal ? "    for (@range(i16, " + Tk.str() +
+                      ")) |t| { if (t > q) { " + Srow.str() +
+                      "[t] = -3.0e38; } }  // causal mask\n"
+                : "")
      << "    var maxv: f32 = -3.0e38;\n"
      << "    for (@range(i16, " << Tk << ")) |t| {\n"
      << "      if (" << Srow << "[t] > maxv) { maxv = " << Srow << "[t]; }\n"
