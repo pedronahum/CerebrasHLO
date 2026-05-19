@@ -627,8 +627,16 @@ strided in that layout, so the front door extends the stage-1b strip to rank
 4 — `T = Batch*Heads` slabs — and tags the kernel `xat.batch_heads`; the
 runtime transposes Q/K/V to a contiguous `[Batch,Heads,Seq,HeadDim]` batch
 before the slab distribute. `examples/p2_fused_attention` runs XERN's
-`01_attention` end to end. Still to come: `xat.fused_attention_masked`
-(4-D attention + a causal mask).
+`01_attention` end to end. Finally **`xat.fused_attention_masked`**: it and
+`xat.fused_attention` collapse to `@attention` (Q/K/V are operands 0..2;
+only result #0 is used — the `lse`/`max` stats feed only the backward pass).
+A `mask_pattern = "causal"` masked op carries a `causal` flag onto the kernel
+— the attention emitters mask scores where the key index exceeds the query
+index — and its redundant explicit mask/bias operands are dropped.
+`examples/p2_masked_attention` runs a causal-masked attention end to end.
+
+This completes **xat ingestion**: the front door consumes every `xat` op a
+real XERN transformer dump carries.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
