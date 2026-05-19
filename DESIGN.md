@@ -552,6 +552,23 @@ End-to-end examples: `p2_collective` (an FSDP-all-gathered weight) and
 `p2_call` (a feed-forward block written as a composite kernel,
 `ffn`→`proj_in`/`proj_out`, inlining to a gemm→gelu→gemm graph).
 
+**Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
+tensor index needs a concrete size. A dump produced from a program with a
+concrete entry point already carries them (XERN's shape propagation
+concretises a kernel called with concrete operands — the `00_matmul` path);
+a shape-polymorphic dump — XERN named indices left dynamic (size `-1`), e.g. a
+kernel library checked but never run — does not. The `--xern-to-fabric` pass
+takes an `--index-sizes=Name=Size,…` option that binds each free index name
+to its deployment size. Indices resolve **by name** — one size per name across
+the whole program — so the importer also unifies the concrete sizes already
+in the dump, reports a conflict if the flag and the dump disagree, and emits
+a typed error naming any still-unbound dynamic index. `examples/p2_polymorphic`
+is a megatron-style FFN of shape-polymorphic kernels that `--index-sizes`
+monomorphises and runs end to end. (A real *workload* dump is already
+concrete — a deployment fixes batch/seq/hidden — so the flag is for genuinely
+polymorphic library/demo dumps. The longer-term ideal is a `xernc`
+shape-binding option, so XERN's type checker validates the bound shapes.)
+
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
 
