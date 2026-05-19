@@ -42,7 +42,10 @@
 // one `xat.attention` -> the @attention kernel, carrying the QK^T `scale`.
 // A batched attention — operands with a BatchHeads leading dimension > 1 —
 // is N independent 2-D attentions, emitted on a `[T,1]` PE strip (one slice
-// per PE); only BatchHeads == 1 stays a `[1,1]` rectangle.
+// per PE); only BatchHeads == 1 stays a `[1,1]` rectangle. A 4-D attention
+// (`[Batch,Seq,Heads,HeadDim]`) is `T = Batch*Heads` slices on the strip;
+// `xat.batch_heads` on the kernel tells the runtime to transpose the inputs
+// into the contiguous `[Batch,Heads,Seq,HeadDim]` batch first.
 //
 // `xat.layernorm_reduce` -> the @layernorm kernel (a 3-operand norm — X,
 // gamma, beta — with its `epsilon` carried onto the kernel). The norm is
@@ -606,20 +609,15 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
       }
-      // @attention has no batched form: unlike a contract, collapsing the
-      // leading dimensions into the rows would let attention mix sequences.
-      // A 3-D operand whose leading BatchHeads resolves to 1 is fine — that
-      // size-1 dimension just drops — but BatchHeads > 1 needs the unroll
-      // (stage 1b), and a rank above 3 is unsupported.
-      // Attention operands are 2-D [Seq,HeadDim] or 3-D [BatchHeads,Seq,
-      // HeadDim]. A 3-D operand is a batched attention — emitted on a [T,1]
-      // PE strip, one independent attention per (batch x head) slice (the
-      // generic 2-D collapse [T,S,D]->[T*S,D] folds the batch into the rows
-      // and the strip splits it back). Rank above 3 is unsupported.
+      // Attention operands are 2-D `[Seq,HeadDim]`, 3-D `[BatchHeads,Seq,
+      // HeadDim]` (a contiguous batch, stage 1b) or 4-D `[Batch,Seq,Heads,
+      // HeadDim]` (heads at dim 2 — non-contiguous; the host transposes to
+      // `[Batch,Heads,Seq,HeadDim]` so (Batch x Heads) becomes a contiguous
+      // batch). Rank above 4 is unsupported.
       if (callee == "attention")
         for (Value v : o->getOperands())
-          if (resolvedShape(cast<xern::TensorType>(v.getType())).size() > 3) {
-            o->emitError("P2 importer: attention operand rank > 3 is not "
+          if (resolvedShape(cast<xern::TensorType>(v.getType())).size() > 4) {
+            o->emitError("P2 importer: attention operand rank > 4 is not "
                          "supported");
             return signalPassFailure();
           }
@@ -688,13 +686,21 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
 
       // Batched attention runs on a [T,1] PE strip — one independent
       // attention per (batch x head) slice; every other kernel is a [1,1]
-      // rectangle.
-      int64_t rectT = 1;
+      // rectangle. A 3-D result `[BatchHeads,Seq,HeadDim]` gives T directly;
+      // a 4-D result `[Batch,Heads,Seq,HeadDim]` gives T = Batch*Heads (the
+      // host transposes the `[Batch,Seq,Heads,HeadDim]` inputs so the slabs
+      // line up — recorded as `xat.batch_heads`).
+      int64_t rectT = 1, bhBatch = 0, bhHeads = 0;
       if (callee == "attention") {
         SmallVector<int64_t> rs =
             resolvedShape(cast<xern::TensorType>(o->getResult(0).getType()));
         if (rs.size() == 3)
           rectT = rs[0];
+        else if (rs.size() == 4) {
+          bhBatch = rs[0];
+          bhHeads = rs[1];
+          rectT = rs[0] * rs[1];
+        }
       }
       auto rect = b.create<RectOp>(
           loc, isOut ? TypeRange{} : TypeRange{resDt},
@@ -725,6 +731,11 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           kernel->setAttr("eps", e);
         if (auto act = dyn_cast_or_null<StringAttr>(opAttr(o, "activation_kind")))
           kernel->setAttr("activation", act);
+        // A 4-D attention: record (Batch, Heads) so the runtime transposes
+        // the `[Batch,Seq,Heads,HeadDim]` inputs into the contiguous batch.
+        if (bhBatch)
+          kernel->setAttr("xat.batch_heads",
+                          b.getDenseI64ArrayAttr({bhBatch, bhHeads}));
         if (isOut) {
           b.create<CollectOp>(loc, "Y", kernel.getResult(0));
           b.create<YieldOp>(loc);

@@ -679,8 +679,13 @@ FailureOr<EmitResult> emitBatchedAttention(ProgramOp program, RectOp rect,
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
        << "  \"tiles\": " << T << ",\n"
-       << "  \"scale\": " << llvm::format("%.8e", effScale) << ",\n"
-       << "  \"inputs\": [\n";
+       << "  \"scale\": " << llvm::format("%.8e", effScale) << ",\n";
+    // A 4-D attention: the host holds Q/K/V as [Batch,Seq,Heads,HeadDim] and
+    // must transpose to [Batch,Heads,Seq,HeadDim] before the slab distribute.
+    if (auto bh = kernel->getAttrOfType<DenseI64ArrayAttr>("xat.batch_heads"))
+      if (bh.size() == 2)
+        os << "  \"batch_heads\": [" << bh[0] << ", " << bh[1] << "],\n";
+    os << "  \"inputs\": [\n";
     in(Q, q.getShape()[0]);
     os << ",\n";
     in(K, k.getShape()[0]);
