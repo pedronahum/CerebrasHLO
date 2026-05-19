@@ -595,11 +595,20 @@ lowered to the `@attention` kernel. The QK^T `scale` rides onto the
 `fabric.kernel`; the emitter bakes it in (default `1/sqrt(D)`) and records it
 in the manifest. With BatchHeads bound to 1 (via `--index-sizes`), the 3-D
 `[BatchHeads,Seq,HeadDim]` tensors collapse to plain 2-D attention;
-`examples/p2_attention` runs XERN's `44_attention_smoke` end to end. Batched
-attention (BatchHeads > 1) is a typed error — collapsing batch into the rows
-would mix sequences; the unroll is stage 1b. The remaining `xat` ops
-(`fused_attention`/`fused_matmul`/`fused_swiglu`/`layernorm_reduce`) are
-later stages.
+`examples/p2_attention` runs XERN's `44_attention_smoke` end to end.
+
+**Batched attention (stage 1b).** A `xat.attention` whose operands carry a
+BatchHeads leading dimension > 1 is N independent 2-D attentions — one per
+(batch × head) slice. It is emitted on a `[T,1]` PE strip: the generic 2-D
+collapse folds the batch into the rows (`[T,S,D] → [T*S,D]`), the importer
+puts the kernel on a `[T,1]` rectangle, and the emitter's `emitBatchedAttention`
+splits it back — PE *t* runs the proven 2-D attention body on slice *t*, no
+inter-PE routing. Every operand is `tiling: "rows"`, so the host slab
+distribute/gather is the row-tiled path. `examples/p2_attention_batched` runs
+`44_attention_smoke` with BatchHeads = 4 across a 1×4 PE strip.
+
+The remaining `xat` ops (`fused_attention`/`fused_matmul`/`fused_swiglu`/
+`layernorm_reduce`) are later stages.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
