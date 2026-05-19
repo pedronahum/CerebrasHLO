@@ -123,3 +123,7 @@ examples/p2_layernorm/*.fabric.mlir
 # fused-matmul P2 example: generated CSL and lowered IR
 examples/p2_linear/csl/
 examples/p2_linear/*.fabric.mlir
+
+# SwiGLU P2 example: generated CSL and lowered IR
+examples/p2_swiglu/csl/
+examples/p2_swiglu/*.fabric.mlir

@@ -15,6 +15,7 @@
 //   xern.attention          -> @attention  (3 operands)
 //   xat.layernorm_reduce    -> @layernorm  (3 operands: X, gamma, beta)
 //   xat.fused_matmul        -> @linear     (3 operands: A, W, bias)
+//   xat.fused_swiglu        -> @swiglu     (4 operands: X, Wg, Wu, Wd)
 //
 // XERN emits activations as a single `xern.unary` op tagged with an `op_kind`
 // (`gelu`, ...), not a distinct op per activation; the importer dispatches on
@@ -50,6 +51,9 @@
 // `xat.fused_matmul` -> the @linear kernel: `Y = activation(A @ W + bias)`,
 // a 3-operand fused matmul. The `activation_kind` is carried onto the kernel
 // (`none`/`gelu`); the 1-D bias broadcasts over the rows in the epilogue.
+//
+// `xat.fused_swiglu` -> the @swiglu kernel: a 4-operand SwiGLU feed-forward,
+// `Y = (silu(X @ W_gate) * (X @ W_up)) @ W_down`.
 //
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
@@ -141,6 +145,8 @@ StringRef calleeFor(Operation *op) {
     return "layernorm";
   if (xernName == "xat.fused_matmul")
     return "linear";
+  if (xernName == "xat.fused_swiglu")
+    return "swiglu";
   if (xernName == "xern.unary") {
     auto kind = dyn_cast_or_null<StringAttr>(opAttr(op, "op_kind"));
     if (kind && kind.getValue() == "gelu")
@@ -151,10 +157,13 @@ StringRef calleeFor(Operation *op) {
 }
 
 /// Operand count of a Fabric kernel (gelu is unary; attention, layernorm
-/// (X, gamma, beta) and linear (A, W, bias) are ternary).
+/// (X, gamma, beta) and linear (A, W, bias) are ternary; swiglu — X and three
+/// weight matrices — is 4-ary).
 unsigned arityFor(StringRef callee) {
   if (callee == "gelu")
     return 1;
+  if (callee == "swiglu")
+    return 4;
   if (callee == "attention" || callee == "layernorm" || callee == "linear")
     return 3;
   return 2;

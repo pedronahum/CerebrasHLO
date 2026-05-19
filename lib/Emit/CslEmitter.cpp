@@ -1848,6 +1848,211 @@ FailureOr<EmitResult> emitLinear(ProgramOp program) {
 }
 
 //===----------------------------------------------------------------------===//
+// @swiglu — single-PE fused SwiGLU feed-forward (DESIGN.md §10 — xat stage 2).
+// Y = (silu(X @ W_gate) * (X @ W_up)) @ W_down,  silu(z) = z * sigmoid(z).
+// A 4-operand kernel: the gate/up projections and the down projection are
+// fused into one PE body via a [B*I] intermediate.
+//===----------------------------------------------------------------------===//
+
+struct SwigluSpec {
+  int64_t b = 0, h = 0, i = 0, hout = 0;
+  std::string xName, wgName, wuName, wdName, yName;
+  std::string kernelLoc;
+};
+
+FailureOr<SwigluSpec> matchSwiglu(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) {
+    program.emitOpError("swiglu emitter supports exactly one fabric.rect");
+    return failure();
+  }
+  RectOp rect = rects.front();
+  if (!rect.getOrigin()) {
+    rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
+    return failure();
+  }
+  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
+    rect.emitOpError("swiglu emitter supports only a 1x1 rectangle");
+    return failure();
+  }
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op))
+      kernel = k;
+  if (!kernel || kernel.getInputs().size() != 4 ||
+      kernel.getOutputs().size() != 1) {
+    rect.emitOpError("@swiglu expects 4 inputs (X, W_gate, W_up, W_down) "
+                     "and 1 output");
+    return failure();
+  }
+  auto x = dyn_cast<DTensorType>(kernel.getInputs()[0].getType());
+  auto wg = dyn_cast<DTensorType>(kernel.getInputs()[1].getType());
+  auto wu = dyn_cast<DTensorType>(kernel.getInputs()[2].getType());
+  auto wd = dyn_cast<DTensorType>(kernel.getInputs()[3].getType());
+  auto y = dyn_cast<DTensorType>(kernel.getOutputs()[0].getType());
+  for (DTensorType t : {x, wg, wu, wd, y})
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2) {
+      kernel.emitOpError("@swiglu operands must be f32 2-D dtensors");
+      return failure();
+    }
+  int64_t b = x.getShape()[0], h = x.getShape()[1], i = wg.getShape()[1],
+          hout = wd.getShape()[1];
+  if (wg.getShape()[0] != h || wu.getShape()[0] != h ||
+      wu.getShape()[1] != i || wd.getShape()[0] != i ||
+      y.getShape()[0] != b || y.getShape()[1] != hout) {
+    kernel.emitOpError("@swiglu shapes must be X[B,H], W_gate[H,I], "
+                       "W_up[H,I], W_down[I,H_out] -> Y[B,H_out]");
+    return failure();
+  }
+  auto dX = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto dWg = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  auto dWu = kernel.getInputs()[2].getDefiningOp<DistOp>();
+  auto dWd = kernel.getInputs()[3].getDefiningOp<DistOp>();
+  if (!dX || !dWg || !dWu || !dWd) {
+    kernel.emitOpError("@swiglu inputs must come from fabric.dist");
+    return failure();
+  }
+  CollectOp collectY;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u))
+      collectY = c;
+  if (!collectY) {
+    kernel.emitOpError("@swiglu output must be consumed by fabric.collect");
+    return failure();
+  }
+  SwigluSpec s;
+  s.b = b;
+  s.h = h;
+  s.i = i;
+  s.hout = hout;
+  s.xName = dX.getName().str();
+  s.wgName = dWg.getName().str();
+  s.wuName = dWu.getName().str();
+  s.wdName = dWd.getName().str();
+  s.yName = collectY.getName().str();
+  s.kernelLoc = locStr(kernel);
+  return s;
+}
+
+std::string buildSwigluPeCsl(const SwigluSpec &s) {
+  const std::string &X = s.xName, &Wg = s.wgName, &Wu = s.wuName,
+                     &Wd = s.wdName, &Y = s.yName;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO emitted kernel — generated, do not edit.\n"
+     << "// Source: fabric.kernel @swiglu on a 1x1 PE rectangle.\n"
+     << "// Y = (silu(" << X << " @ " << Wg << ") * (" << X << " @ " << Wu
+     << ")) @ " << Wd << ",  silu(z) = z * sigmoid(z).\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math = @import_module(\"<math>\");\n\n"
+     << "const B:    i16 = " << s.b << ";\n"
+     << "const H:    i16 = " << s.h << ";\n"
+     << "const I:    i16 = " << s.i << ";\n"
+     << "const Hout: i16 = " << s.hout << ";\n\n"
+     << "var " << X << ": [B*H]f32;\n"
+     << "var " << Wg << ": [H*I]f32;\n"
+     << "var " << Wu << ": [H*I]f32;\n"
+     << "var " << Wd << ": [I*Hout]f32;\n"
+     << "var " << Y << ": [B*Hout]f32;\n"
+     << "var gu: [B*I]f32;  // silu(X@W_gate) * (X@W_up)\n\n"
+     << "var " << X << "_ptr: [*]f32 = &" << X << ";\n"
+     << "var " << Wg << "_ptr: [*]f32 = &" << Wg << ";\n"
+     << "var " << Wu << "_ptr: [*]f32 = &" << Wu << ";\n"
+     << "var " << Wd << "_ptr: [*]f32 = &" << Wd << ";\n"
+     << "var " << Y << "_ptr: [*]f32 = &" << Y << ";\n\n"
+     << "fn main() void {\n"
+     << "  // gate/up projections fused into the SwiGLU activation\n"
+     << "  for (@range(i16, B)) |bb| {\n"
+     << "    for (@range(i16, I)) |ii| {\n"
+     << "      var gate: f32 = 0.0;\n"
+     << "      var up:   f32 = 0.0;\n"
+     << "      for (@range(i16, H)) |hh| {\n"
+     << "        const xv: f32 = " << X << "[bb*H + hh];\n"
+     << "        gate += xv * " << Wg << "[hh*I + ii];\n"
+     << "        up   += xv * " << Wu << "[hh*I + ii];\n"
+     << "      }\n"
+     << "      gu[bb*I + ii] = (gate * math.sig(gate)) * up;\n"
+     << "    }\n"
+     << "  }\n"
+     << "  // down projection\n"
+     << "  for (@range(i16, B)) |bb| {\n"
+     << "    for (@range(i16, Hout)) |o| {\n"
+     << "      var acc: f32 = 0.0;\n"
+     << "      for (@range(i16, I)) |ii| {\n"
+     << "        acc += gu[bb*I + ii] * " << Wd << "[ii*Hout + o];\n"
+     << "      }\n"
+     << "      " << Y << "[bb*Hout + o] = acc;\n"
+     << "    }\n"
+     << "  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << X << "_ptr, \"" << X << "\");\n"
+     << "  @export_symbol(" << Wg << "_ptr, \"" << Wg << "\");\n"
+     << "  @export_symbol(" << Wu << "_ptr, \"" << Wu << "\");\n"
+     << "  @export_symbol(" << Wd << "_ptr, \"" << Wd << "\");\n"
+     << "  @export_symbol(" << Y << "_ptr, \"" << Y << "\");\n"
+     << "  @export_symbol(main);\n}\n";
+  return out;
+}
+
+std::string buildSwigluLayoutCsl(const SwigluSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO emitted layout — generated, do not edit.\n"
+     << "// Source: fabric.program / fabric.rect (1x1).\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", .{\n"
+     << "  .width = 1,\n  .height = 1,\n});\n\n"
+     << "layout {\n  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n  });\n\n"
+     << "  @export_name(\"" << s.xName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.wgName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.wuName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.wdName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.yName << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n}\n";
+  return out;
+}
+
+std::string buildSwigluManifest(const SwigluSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"swiglu\",\n"
+     << "  \"launch\": \"main\",\n  \"grid\": [1, 1],\n"
+     << "  \"fabric_dims\": [8, 3],\n  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n  \"inputs\": [\n"
+     << "    { \"name\": \"" << s.xName << "\", \"shape\": [" << s.b << ", "
+     << s.h << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.wgName << "\", \"shape\": [" << s.h << ", "
+     << s.i << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.wuName << "\", \"shape\": [" << s.h << ", "
+     << s.i << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.wdName << "\", \"shape\": [" << s.i << ", "
+     << s.hout << "], \"dtype\": \"f32\" }\n  ],\n  \"outputs\": [\n"
+     << "    { \"name\": \"" << s.yName << "\", \"shape\": [" << s.b << ", "
+     << s.hout << "], \"dtype\": \"f32\" }\n  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitSwiglu(ProgramOp program) {
+  FailureOr<SwigluSpec> s = matchSwiglu(program);
+  if (failed(s))
+    return failure();
+  EmitResult result;
+  result.peCsl = buildSwigluPeCsl(*s);
+  result.layoutCsl = buildSwigluLayoutCsl(*s);
+  result.manifestJson = buildSwigluManifest(*s);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(s->kernelLoc) + "\", \"detail\": \"swiglu\" }\n  ]\n}\n";
+  return result;
+}
+
+//===----------------------------------------------------------------------===//
 // Composed pipeline — a multi-rectangle program (B-2, DESIGN.md §3).
 //===----------------------------------------------------------------------===//
 
@@ -4492,6 +4697,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     return emitLayerNorm(program);
   if (callee == "linear")
     return emitLinear(program);
+  if (callee == "swiglu")
+    return emitSwiglu(program);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }
