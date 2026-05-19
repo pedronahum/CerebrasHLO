@@ -14,6 +14,7 @@
 //   xern.unary{op_kind=gelu} -> @gelu      (1 operand)
 //   xern.attention          -> @attention  (3 operands)
 //   xat.layernorm_reduce    -> @layernorm  (3 operands: X, gamma, beta)
+//   xat.fused_matmul        -> @linear     (3 operands: A, W, bias)
 //
 // XERN emits activations as a single `xern.unary` op tagged with an `op_kind`
 // (`gelu`, ...), not a distinct op per activation; the importer dispatches on
@@ -45,6 +46,10 @@
 // `xat.layernorm_reduce` -> the @layernorm kernel (a 3-operand norm — X,
 // gamma, beta — with its `epsilon` carried onto the kernel). The norm is
 // per-row, so a 3-D `[BatchHeads,Seq,FeatureDim]` input collapses cleanly.
+//
+// `xat.fused_matmul` -> the @linear kernel: `Y = activation(A @ W + bias)`,
+// a 3-operand fused matmul. The `activation_kind` is carried onto the kernel
+// (`none`/`gelu`); the 1-D bias broadcasts over the rows in the epilogue.
 //
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
@@ -134,6 +139,8 @@ StringRef calleeFor(Operation *op) {
     return "attention";
   if (xernName == "xern.layernorm" || xernName == "xat.layernorm_reduce")
     return "layernorm";
+  if (xernName == "xat.fused_matmul")
+    return "linear";
   if (xernName == "xern.unary") {
     auto kind = dyn_cast_or_null<StringAttr>(opAttr(op, "op_kind"));
     if (kind && kind.getValue() == "gelu")
@@ -143,12 +150,12 @@ StringRef calleeFor(Operation *op) {
   return "";
 }
 
-/// Operand count of a Fabric kernel (gelu is unary; attention and layernorm
-/// — X, gamma, beta — are ternary).
+/// Operand count of a Fabric kernel (gelu is unary; attention, layernorm
+/// (X, gamma, beta) and linear (A, W, bias) are ternary).
 unsigned arityFor(StringRef callee) {
   if (callee == "gelu")
     return 1;
-  if (callee == "attention" || callee == "layernorm")
+  if (callee == "attention" || callee == "layernorm" || callee == "linear")
     return 3;
   return 2;
 }
@@ -707,6 +714,8 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           kernel->setAttr("scale", sc);
         if (auto e = dyn_cast_or_null<FloatAttr>(opAttr(o, "epsilon")))
           kernel->setAttr("eps", e);
+        if (auto act = dyn_cast_or_null<StringAttr>(opAttr(o, "activation_kind")))
+          kernel->setAttr("activation", act);
         if (isOut) {
           b.create<CollectOp>(loc, "Y", kernel.getResult(0));
           b.create<YieldOp>(loc);

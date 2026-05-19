@@ -1658,6 +1658,196 @@ FailureOr<EmitResult> emitLayerNorm(ProgramOp program) {
 }
 
 //===----------------------------------------------------------------------===//
+// @linear — single-PE fused matmul (DESIGN.md §10 — xat stage 2).
+// Y = activation(A @ W + bias).  XERN's `xat.fused_matmul` carries a 1-D bias
+// (broadcast over the rows) and an `activation_kind`; the fused kernel adds
+// the bias and the activation in the gemm epilogue.
+//===----------------------------------------------------------------------===//
+
+struct LinearSpec {
+  int64_t m = 0, k = 0, n = 0;
+  std::string activation = "none"; // "none" or "gelu"
+  std::string aName, wName, bName, yName;
+  std::string kernelLoc;
+};
+
+FailureOr<LinearSpec> matchLinear(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) {
+    program.emitOpError("linear emitter supports exactly one fabric.rect");
+    return failure();
+  }
+  RectOp rect = rects.front();
+  if (!rect.getOrigin()) {
+    rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
+    return failure();
+  }
+  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
+    rect.emitOpError("linear emitter supports only a 1x1 rectangle");
+    return failure();
+  }
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op))
+      kernel = k;
+  if (!kernel || kernel.getInputs().size() != 3 ||
+      kernel.getOutputs().size() != 1) {
+    rect.emitOpError("@linear expects 3 inputs (A, W, bias) and 1 output");
+    return failure();
+  }
+  auto a = dyn_cast<DTensorType>(kernel.getInputs()[0].getType());
+  auto w = dyn_cast<DTensorType>(kernel.getInputs()[1].getType());
+  auto b = dyn_cast<DTensorType>(kernel.getInputs()[2].getType());
+  auto y = dyn_cast<DTensorType>(kernel.getOutputs()[0].getType());
+  for (DTensorType t : {a, w, b, y})
+    if (!t || !t.getElementType().isF32()) {
+      kernel.emitOpError("@linear operands must be f32 dtensors");
+      return failure();
+    }
+  if (a.getShape().size() != 2 || w.getShape().size() != 2 ||
+      b.getShape().size() != 1 || y.getShape().size() != 2) {
+    kernel.emitOpError("@linear expects A[M,K], W[K,N], bias[N] -> Y[M,N]");
+    return failure();
+  }
+  int64_t m = a.getShape()[0], k = a.getShape()[1], n = w.getShape()[1];
+  if (w.getShape()[0] != k || b.getShape()[0] != n || y.getShape()[0] != m ||
+      y.getShape()[1] != n) {
+    kernel.emitOpError("@linear operand shapes are inconsistent");
+    return failure();
+  }
+  auto distA = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto distW = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  auto distB = kernel.getInputs()[2].getDefiningOp<DistOp>();
+  if (!distA || !distW || !distB) {
+    kernel.emitOpError("@linear inputs must come from fabric.dist");
+    return failure();
+  }
+  CollectOp collectY;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u))
+      collectY = c;
+  if (!collectY) {
+    kernel.emitOpError("@linear output must be consumed by fabric.collect");
+    return failure();
+  }
+  LinearSpec s;
+  s.m = m;
+  s.k = k;
+  s.n = n;
+  s.aName = distA.getName().str();
+  s.wName = distW.getName().str();
+  s.bName = distB.getName().str();
+  s.yName = collectY.getName().str();
+  s.kernelLoc = locStr(kernel);
+  if (auto act = kernel->getAttrOfType<StringAttr>("activation"))
+    s.activation = act.getValue().str();
+  if (s.activation != "none" && s.activation != "gelu") {
+    kernel.emitOpError("@linear activation '")
+        << s.activation << "' is unsupported (only none/gelu)";
+    return failure();
+  }
+  return s;
+}
+
+std::string buildLinearPeCsl(const LinearSpec &s) {
+  const std::string &A = s.aName, &W = s.wName, &B = s.bName, &Y = s.yName;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO emitted kernel — generated, do not edit.\n"
+     << "// Source: fabric.kernel @linear on a 1x1 PE rectangle.\n"
+     << "// Y = " << (s.activation == "gelu" ? "gelu(" : "(") << A << " @ "
+     << W << " + " << B << ")  (fused matmul + bias)\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math = @import_module(\"<math>\");\n\n"
+     << "const M: i16 = " << s.m << ";\n"
+     << "const K: i16 = " << s.k << ";\n"
+     << "const N: i16 = " << s.n << ";\n\n"
+     << "var " << A << ": [M*K]f32;\n"
+     << "var " << W << ": [K*N]f32;\n"
+     << "var " << B << ": [N]f32;\n"
+     << "var " << Y << ": [M*N]f32;\n\n"
+     << "var " << A << "_ptr: [*]f32 = &" << A << ";\n"
+     << "var " << W << "_ptr: [*]f32 = &" << W << ";\n"
+     << "var " << B << "_ptr: [*]f32 = &" << B << ";\n"
+     << "var " << Y << "_ptr: [*]f32 = &" << Y << ";\n\n"
+     << "fn main() void {\n"
+     << "  for (@range(i16, M)) |m| {\n"
+     << "    for (@range(i16, N)) |n| {\n"
+     << "      var acc: f32 = " << B << "[n];\n"
+     << "      for (@range(i16, K)) |kk| {\n"
+     << "        acc += " << A << "[m*K + kk] * " << W << "[kk*N + n];\n"
+     << "      }\n";
+  if (s.activation == "gelu")
+    os << "      " << Y << "[m*N + n] = acc * math.sig(1.702 * acc);\n";
+  else
+    os << "      " << Y << "[m*N + n] = acc;\n";
+  os << "    }\n  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << A << "_ptr, \"" << A << "\");\n"
+     << "  @export_symbol(" << W << "_ptr, \"" << W << "\");\n"
+     << "  @export_symbol(" << B << "_ptr, \"" << B << "\");\n"
+     << "  @export_symbol(" << Y << "_ptr, \"" << Y << "\");\n"
+     << "  @export_symbol(main);\n}\n";
+  return out;
+}
+
+std::string buildLinearLayoutCsl(const LinearSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO emitted layout — generated, do not edit.\n"
+     << "// Source: fabric.program / fabric.rect (1x1).\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", .{\n"
+     << "  .width = 1,\n  .height = 1,\n});\n\n"
+     << "layout {\n  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n  });\n\n"
+     << "  @export_name(\"" << s.aName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.wName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.bName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.yName << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n}\n";
+  return out;
+}
+
+std::string buildLinearManifest(const LinearSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"linear\",\n"
+     << "  \"launch\": \"main\",\n  \"grid\": [1, 1],\n"
+     << "  \"fabric_dims\": [8, 3],\n  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"activation\": \"" << s.activation << "\",\n  \"inputs\": [\n"
+     << "    { \"name\": \"" << s.aName << "\", \"shape\": [" << s.m << ", "
+     << s.k << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.wName << "\", \"shape\": [" << s.k << ", "
+     << s.n << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.bName << "\", \"shape\": [" << s.n
+     << "], \"dtype\": \"f32\" }\n  ],\n  \"outputs\": [\n"
+     << "    { \"name\": \"" << s.yName << "\", \"shape\": [" << s.m << ", "
+     << s.n << "], \"dtype\": \"f32\" }\n  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitLinear(ProgramOp program) {
+  FailureOr<LinearSpec> s = matchLinear(program);
+  if (failed(s))
+    return failure();
+  EmitResult result;
+  result.peCsl = buildLinearPeCsl(*s);
+  result.layoutCsl = buildLinearLayoutCsl(*s);
+  result.manifestJson = buildLinearManifest(*s);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(s->kernelLoc) + "\", \"detail\": \"linear\" }\n  ]\n}\n";
+  return result;
+}
+
+//===----------------------------------------------------------------------===//
 // Composed pipeline — a multi-rectangle program (B-2, DESIGN.md §3).
 //===----------------------------------------------------------------------===//
 
@@ -4300,6 +4490,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     return emitRmsNorm(program);
   if (callee == "layernorm")
     return emitLayerNorm(program);
+  if (callee == "linear")
+    return emitLinear(program);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }
