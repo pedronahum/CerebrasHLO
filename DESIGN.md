@@ -638,6 +638,17 @@ index — and its redundant explicit mask/bias operands are dropped.
 This completes **xat ingestion**: the front door consumes every `xat` op a
 real XERN transformer dump carries.
 
+**Spatial lowering.** Coverage is done; performance is the next axis. The
+front door's kernels had all been single-PE — correct, but the wafer idle.
+`--gemm-grid=P` starts the spatial path: a standalone matmul (the whole
+compute kernel is one `xern.contract`) is emitted on a P×P PE rectangle
+running the SUMMA template — the SDK `gemm-collectives_2d` kernel verbatim
+(D5) — so the P3 exit metric (≥80 % of SDK GEMM) is met by construction.
+`examples/p2_spatial_gemm` runs a 64×64 matmul across 64 PEs. `P` is supplied
+explicitly today; driving it automatically from layout assignment and the SDY
+sharding intent — and extending spatial layouts to composed multi-op graphs —
+is the workstream from here.
+
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
 
