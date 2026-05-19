@@ -91,3 +91,7 @@ examples/p2_sharded/*.fabric.mlir
 examples/p3_tiled_gemm/csl/
 
 examples/p3_tiled_rmsnorm/csl/
+
+# collective-folding P2 example: generated CSL and lowered IR
+examples/p2_collective/csl/
+examples/p2_collective/*.fabric.mlir

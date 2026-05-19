@@ -18,6 +18,10 @@
 // (`gelu`, ...), not a distinct op per activation; the importer dispatches on
 // `op_kind`. `gelu` is the only activation with a kernel template today.
 //
+// A `xern.collective` (FSDP all-gather, gradient all-reduce) is folded to
+// identity: it is a cross-system orchestration op, and CerebrasHLO compiles
+// one wafer where the tensor is already whole (DESIGN.md §10).
+//
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
@@ -156,7 +160,15 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     Block &body = kernelOp->getRegion(0).front();
 
     // The op graph, in program order, plus the xern.return.
+    //
+    // A `xern.collective` is folded out here. FSDP collectives (all-gather of
+    // a sharded weight, gradient all-reduce) are cross-system orchestration
+    // ops — a SwarmX-level concern, the same classification SDY ingestion
+    // applies to data-parallel sharding (DESIGN.md §10). CerebrasHLO compiles
+    // one wafer, where the tensor is whole, so a shape-preserving collective
+    // is identity: its result is aliased to its operand and the op vanishes.
     SmallVector<Operation *> ops;
+    DenseMap<Value, Value> aliased; // a folded op's result -> its source value
     Operation *retOp = nullptr;
     for (Operation &op : body) {
       StringRef nm = op.getName().getStringRef();
@@ -164,8 +176,26 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         retOp = &op;
         continue;
       }
+      if (nm == "xern.collective") {
+        if (op.getNumOperands() != 1 || op.getNumResults() != 1 ||
+            op.getOperand(0).getType() != op.getResult(0).getType()) {
+          op.emitError("P2 importer: only a shape-preserving xern.collective "
+                       "(e.g. an FSDP all-gather) is supported — it folds to "
+                       "identity on a single wafer");
+          return signalPassFailure();
+        }
+        aliased[op.getResult(0)] = op.getOperand(0);
+        continue;
+      }
       ops.push_back(&op);
     }
+    // Chase the alias chain: a value, past any folded collectives, to its
+    // real producer (a block argument or a surviving op result).
+    auto resolve = [&](Value v) {
+      while (Value next = aliased.lookup(v))
+        v = next;
+      return v;
+    };
     if (ops.empty()) {
       kernelOp->emitError("P2 importer: xern.kernel has no operations");
       return signalPassFailure();
@@ -174,7 +204,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       kernelOp->emitError("P2 importer: xern.kernel must xern.return a value");
       return signalPassFailure();
     }
-    Value returnedVal = retOp->getOperand(0);
+    Value returnedVal = resolve(retOp->getOperand(0));
 
     // Validate every op: a known kernel, the right arity, all-tensor operands.
     for (Operation *o : ops) {
@@ -252,7 +282,8 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
 
         SmallVector<Value> kops;
-        for (Value xop : o->getOperands()) {
+        for (Value rawOp : o->getOperands()) {
+          Value xop = resolve(rawOp); // past any folded collectives
           if (auto it = rectResult.find(xop); it != rectResult.end()) {
             kops.push_back(it->second); // a prior op's result — a cross-rect use
           } else {
