@@ -26,6 +26,12 @@
 // the WSE has no device-resident constant, weights stream from the host — and
 // its value is recorded on the program as `xern.host_constants`.
 //
+// A `xern.call` is inlined: the callee kernel's body is spliced in at the call
+// site, recursively, so a call-structured composite kernel (XERN's
+// `megatron_ffn` -> `column_parallel`/`row_parallel` pattern) flattens to one
+// graph of primitive ops. The `main` driver kernel is unwrapped to the
+// compute kernel it calls.
+//
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
@@ -54,7 +60,9 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -130,39 +138,167 @@ StringRef classifyKind(StringRef kind) {
   return kind == "fsdp" ? "data_parallel" : "tensor_parallel";
 }
 
+/// The single body block of a `xern.kernel`, or null if it has none.
+Block *kernelBody(Operation *k) {
+  if (k && k->getNumRegions() == 1 && !k->getRegion(0).empty())
+    return &k->getRegion(0).front();
+  return nullptr;
+}
+
+/// Inline the body of `target` (a `xern.kernel`) in place of `call` (a
+/// `xern.call`): clone each callee op just before the call, with the callee's
+/// block arguments mapped to the call operands, then forward the callee's
+/// returned values onto the call's results. The caller erases `call`.
+void inlineXernCall(Operation *call, Operation *target) {
+  Block &tbody = *kernelBody(target);
+  IRMapping map;
+  for (auto [arg, val] :
+       llvm::zip(tbody.getArguments(), call->getOperands()))
+    map.map(arg, val);
+  OpBuilder b(call); // insert the clones just before the call site
+  Operation *tret = nullptr;
+  for (Operation &top : tbody) {
+    if (top.getName().getStringRef() == "xern.return") {
+      tret = &top;
+      continue;
+    }
+    b.insert(top.clone(map));
+  }
+  if (tret)
+    for (auto [res, rv] :
+         llvm::zip(call->getResults(), tret->getOperands()))
+      res.replaceAllUsesWith(map.lookupOrDefault(rv));
+}
+
 struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *ctx = module.getContext();
 
-    // Locate the compute xern.kernel and its body block (graph inputs are its
-    // args). A xernc dump pairs the compute kernel — whose entry block takes
-    // the graph inputs as arguments — with a `main` entry kernel that has no
-    // block arguments (host constants + a xern.call). CerebrasHLO compiles
-    // the compute kernel; selecting by "entry block has arguments" picks it
-    // without depending on the `sym_name`.
-    Operation *kernelOp = nullptr;
-    Operation *anyKernel = nullptr;
+    // Index every kernel by symbol, and collect the symbols that are the
+    // target of some `xern.call` anywhere in the module.
+    DenseMap<StringRef, Operation *> kernelBySym;
+    SmallVector<Operation *> kernels;
+    DenseSet<StringRef> called;
     for (Operation &op : *module.getBody()) {
       if (op.getName().getStringRef() != "xern.kernel")
         continue;
-      anyKernel = &op;
-      if (op.getNumRegions() == 1 && !op.getRegion(0).empty() &&
-          op.getRegion(0).front().getNumArguments() > 0)
-        kernelOp = &op;
+      kernels.push_back(&op);
+      if (auto sym = dyn_cast_or_null<StringAttr>(opAttr(&op, "sym_name")))
+        kernelBySym[sym.getValue()] = &op;
     }
-    // A lone argument-less kernel (a self-contained program) is used as-is.
-    if (!kernelOp)
-      kernelOp = anyKernel;
-    if (!kernelOp) {
+    module.walk([&](Operation *op) {
+      if (op->getName().getStringRef() == "xern.call")
+        if (auto c = dyn_cast_or_null<FlatSymbolRefAttr>(opAttr(op, "callee")))
+          called.insert(c.getValue());
+    });
+    if (kernels.empty()) {
       module.emitError("P2 importer: no xern.kernel in the module");
       return signalPassFailure();
     }
-    if (kernelOp->getNumRegions() != 1 || kernelOp->getRegion(0).empty()) {
+
+    // Count the `xern.call`s directly in a kernel body.
+    auto numCalls = [](Operation *k) {
+      unsigned n = 0;
+      if (Block *bb = kernelBody(k))
+        for (Operation &o : *bb)
+          if (o.getName().getStringRef() == "xern.call")
+            ++n;
+      return n;
+    };
+
+    // Select the compute kernel. An "entry" kernel is one no `xern.call`
+    // targets. A xernc dump's entry is the `main` driver — argument-less, its
+    // body just host constants plus one `xern.call`; the real compute kernel
+    // is that call's callee, so a driver is unwrapped to it. Otherwise (a
+    // dump with no `main`, or a hand-written single kernel) the entry with
+    // block arguments and the highest `diff_order` — the forward/primal
+    // kernel, over a `_vjp` backward kernel — is the compute kernel.
+    SmallVector<Operation *> entries;
+    for (Operation *k : kernels) {
+      auto sym = dyn_cast_or_null<StringAttr>(opAttr(k, "sym_name"));
+      if (!sym || !called.contains(sym.getValue()))
+        entries.push_back(k);
+    }
+    Operation *kernelOp = nullptr;
+    for (Operation *e : entries) {
+      Block *bb = kernelBody(e);
+      if (!bb || bb->getNumArguments() != 0 || numCalls(e) != 1)
+        continue; // not a driver
+      for (Operation &o : *bb)
+        if (o.getName().getStringRef() == "xern.call")
+          if (auto c = dyn_cast_or_null<FlatSymbolRefAttr>(
+                  opAttr(&o, "callee")))
+            kernelOp = kernelBySym.lookup(c.getValue());
+      if (kernelOp)
+        break;
+    }
+    if (!kernelOp) {
+      int bestDiff = -1;
+      for (Operation *e : entries) {
+        Block *bb = kernelBody(e);
+        if (!bb || bb->getNumArguments() == 0)
+          continue;
+        int d = 0;
+        if (auto da = dyn_cast_or_null<IntegerAttr>(opAttr(e, "diff_order")))
+          d = static_cast<int>(da.getInt());
+        if (d > bestDiff) {
+          bestDiff = d;
+          kernelOp = e;
+        }
+      }
+    }
+    // Last resort: any kernel with block arguments, else the first kernel.
+    if (!kernelOp)
+      for (Operation *k : kernels)
+        if (Block *bb = kernelBody(k); bb && bb->getNumArguments() > 0) {
+          kernelOp = k;
+          break;
+        }
+    if (!kernelOp)
+      kernelOp = kernels.front();
+    if (!kernelBody(kernelOp)) {
       kernelOp->emitError("P2 importer: xern.kernel must have a body");
       return signalPassFailure();
     }
-    Block &body = kernelOp->getRegion(0).front();
+    Block &body = *kernelBody(kernelOp);
+
+    // Inline `xern.call` recursively: a call-structured program — a composite
+    // kernel calling primitive kernels (XERN's megatron_ffn -> column/row
+    // parallel pattern) — flattens to one graph of primitive ops. Each call's
+    // callee body is spliced in (DESIGN.md §10).
+    {
+      unsigned guard = 0;
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (Operation &op : llvm::make_early_inc_range(body)) {
+          if (op.getName().getStringRef() != "xern.call")
+            continue;
+          auto callee =
+              dyn_cast_or_null<FlatSymbolRefAttr>(opAttr(&op, "callee"));
+          Operation *target =
+              callee ? kernelBySym.lookup(callee.getValue()) : nullptr;
+          if (!target) {
+            op.emitError("P2 importer: xern.call to an unknown kernel");
+            return signalPassFailure();
+          }
+          if (target == kernelOp || !kernelBody(target)) {
+            op.emitError("P2 importer: xern.call target is recursive or has "
+                         "no body");
+            return signalPassFailure();
+          }
+          inlineXernCall(&op, target);
+          op.erase();
+          changed = true;
+          if (++guard > 100000) {
+            kernelOp->emitError("P2 importer: xern.call inlining did not "
+                                "converge (mutually recursive kernels?)");
+            return signalPassFailure();
+          }
+        }
+      }
+    }
 
     // The op graph, in program order, plus the xern.return.
     //

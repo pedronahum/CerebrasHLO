@@ -1,0 +1,24 @@
+-- g4_ffn.xern -- a feed-forward block built by kernel composition.
+-- ffn() calls proj_in() and proj_out() -- exercising xern.call.
+
+index B : B_dim
+index D : D_dim
+index H : H_dim
+
+kernel proj_in(X: f32[B, D], W: f32[D, H]) -> f32[B, H] {
+    X * W
+}
+
+kernel proj_out(Hin: f32[B, H], W: f32[H, D]) -> f32[B, D] {
+    Hin * W
+}
+
+kernel ffn(X: f32[B, D], W1: f32[D, H], W2: f32[H, D]) -> f32[B, D] {
+    let h = gelu(proj_in(X, W1))
+    proj_out(h, W2)
+}
+
+let X  = [[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8], [0.9, 1.0, 1.1, 1.2], [1.3, 1.4, 1.5, 1.6]]
+let W1 = [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1]]
+let W2 = [[0.1, 0.2, 0.3, 0.4], [0.2, 0.3, 0.4, 0.5], [0.3, 0.4, 0.5, 0.6], [0.4, 0.5, 0.6, 0.7], [0.5, 0.6, 0.7, 0.8], [0.6, 0.7, 0.8, 0.9], [0.7, 0.8, 0.9, 1.0], [0.8, 0.9, 1.0, 1.1]]
+let Y = ffn(X, W1, W2)
