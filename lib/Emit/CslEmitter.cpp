@@ -1468,6 +1468,196 @@ FailureOr<EmitResult> emitRmsNorm(ProgramOp program) {
 }
 
 //===----------------------------------------------------------------------===//
+// @layernorm — single-PE layer normalisation (DESIGN.md §10 — xat stage 2).
+// Y[r,:] = (X[r,:] - mean) / sqrt(var + eps) * gamma + beta.  Unlike RMS norm
+// it mean-centres and adds a beta bias; a 3-D [BatchHeads,Seq,FeatureDim]
+// input collapses to [rows, FeatureDim] since the norm is per-row.
+//===----------------------------------------------------------------------===//
+
+struct LayerNormSpec {
+  int64_t rows = 0, d = 0;
+  double eps = 1.0e-5;
+  std::string xName, gName, bName, yName;
+  std::string kernelLoc;
+};
+
+FailureOr<LayerNormSpec> matchLayerNorm(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) {
+    program.emitOpError("layernorm emitter supports exactly one fabric.rect");
+    return failure();
+  }
+  RectOp rect = rects.front();
+  if (!rect.getOrigin()) {
+    rect.emitOpError("rectangle is unplaced — run --fabric-placement first");
+    return failure();
+  }
+  if (rect.getShape() != ArrayRef<int64_t>{1, 1}) {
+    rect.emitOpError("layernorm emitter supports only a 1x1 rectangle");
+    return failure();
+  }
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op))
+      kernel = k;
+  if (!kernel || kernel.getInputs().size() != 3 ||
+      kernel.getOutputs().size() != 1) {
+    rect.emitOpError("@layernorm expects 3 inputs (X, gamma, beta), 1 output");
+    return failure();
+  }
+  auto x = dyn_cast<DTensorType>(kernel.getInputs()[0].getType());
+  auto g = dyn_cast<DTensorType>(kernel.getInputs()[1].getType());
+  auto b = dyn_cast<DTensorType>(kernel.getInputs()[2].getType());
+  auto y = dyn_cast<DTensorType>(kernel.getOutputs()[0].getType());
+  for (DTensorType t : {x, g, b, y})
+    if (!t || !t.getElementType().isF32()) {
+      kernel.emitOpError("@layernorm operands must be f32 dtensors");
+      return failure();
+    }
+  if (x.getShape().size() != 2 || y.getShape().size() != 2 ||
+      g.getShape().size() != 1 || b.getShape().size() != 1) {
+    kernel.emitOpError("@layernorm expects X[Rows,D], gamma[D], beta[D]");
+    return failure();
+  }
+  int64_t rows = x.getShape()[0], d = x.getShape()[1];
+  if (g.getShape()[0] != d || b.getShape()[0] != d ||
+      y.getShape()[0] != rows || y.getShape()[1] != d) {
+    kernel.emitOpError("@layernorm operand shapes are inconsistent");
+    return failure();
+  }
+  auto distX = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto distG = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  auto distB = kernel.getInputs()[2].getDefiningOp<DistOp>();
+  if (!distX || !distG || !distB) {
+    kernel.emitOpError("@layernorm inputs must come from fabric.dist");
+    return failure();
+  }
+  CollectOp collectY;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u))
+      collectY = c;
+  if (!collectY) {
+    kernel.emitOpError("@layernorm output must be consumed by fabric.collect");
+    return failure();
+  }
+  LayerNormSpec s;
+  s.rows = rows;
+  s.d = d;
+  s.xName = distX.getName().str();
+  s.gName = distG.getName().str();
+  s.bName = distB.getName().str();
+  s.yName = collectY.getName().str();
+  s.kernelLoc = locStr(kernel);
+  if (auto e = kernel->getAttrOfType<FloatAttr>("eps"))
+    s.eps = e.getValueAsDouble();
+  return s;
+}
+
+std::string buildLayerNormPeCsl(const LayerNormSpec &s) {
+  const std::string &X = s.xName, &G = s.gName, &B = s.bName, &Y = s.yName;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO emitted kernel — generated, do not edit.\n"
+     << "// Source: fabric.kernel @layernorm on a 1x1 PE rectangle.\n"
+     << "// Y[r,:] = (X[r,:] - mean) / sqrt(var + eps) * gamma + beta.\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n"
+     << "const math = @import_module(\"<math>\");\n\n"
+     << "const Rows: i16 = " << s.rows << ";\n"
+     << "const D:    i16 = " << s.d << ";\n"
+     << "const eps:  f32 = " << llvm::format("%.8e", s.eps) << ";\n\n"
+     << "var " << X << ": [Rows*D]f32;\n"
+     << "var " << G << ": [D]f32;\n"
+     << "var " << B << ": [D]f32;\n"
+     << "var " << Y << ": [Rows*D]f32;\n\n"
+     << "var " << X << "_ptr: [*]f32 = &" << X << ";\n"
+     << "var " << G << "_ptr: [*]f32 = &" << G << ";\n"
+     << "var " << B << "_ptr: [*]f32 = &" << B << ";\n"
+     << "var " << Y << "_ptr: [*]f32 = &" << Y << ";\n\n"
+     << "fn main() void {\n"
+     << "  const invD: f32 = 1.0 / @as(f32, D);\n"
+     << "  for (@range(i16, Rows)) |r| {\n"
+     << "    var mean: f32 = 0.0;\n"
+     << "    for (@range(i16, D)) |d| { mean += " << X << "[r*D + d]; }\n"
+     << "    mean *= invD;\n"
+     << "    var varr: f32 = 0.0;\n"
+     << "    for (@range(i16, D)) |d| {\n"
+     << "      const c: f32 = " << X << "[r*D + d] - mean;\n"
+     << "      varr += c * c;\n"
+     << "    }\n"
+     << "    const inv: f32 = math.invsqrt_f32(varr * invD + eps);\n"
+     << "    for (@range(i16, D)) |d| {\n"
+     << "      " << Y << "[r*D + d] = (" << X << "[r*D + d] - mean) * inv * "
+     << G << "[d] + " << B << "[d];\n"
+     << "    }\n"
+     << "  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << X << "_ptr, \"" << X << "\");\n"
+     << "  @export_symbol(" << G << "_ptr, \"" << G << "\");\n"
+     << "  @export_symbol(" << B << "_ptr, \"" << B << "\");\n"
+     << "  @export_symbol(" << Y << "_ptr, \"" << Y << "\");\n"
+     << "  @export_symbol(main);\n}\n";
+  return out;
+}
+
+std::string buildLayerNormLayoutCsl(const LayerNormSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO emitted layout — generated, do not edit.\n"
+     << "// Source: fabric.program / fabric.rect (1x1).\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", .{\n"
+     << "  .width = 1,\n  .height = 1,\n});\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n  });\n\n"
+     << "  @export_name(\"" << s.xName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.gName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.bName << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.yName << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildLayerNormManifest(const LayerNormSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"layernorm\",\n"
+     << "  \"launch\": \"main\",\n  \"grid\": [1, 1],\n"
+     << "  \"fabric_dims\": [8, 3],\n  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n  \"inputs\": [\n"
+     << "    { \"name\": \"" << s.xName << "\", \"shape\": [" << s.rows << ", "
+     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.gName << "\", \"shape\": [" << s.d
+     << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.bName << "\", \"shape\": [" << s.d
+     << "], \"dtype\": \"f32\" }\n  ],\n  \"outputs\": [\n"
+     << "    { \"name\": \"" << s.yName << "\", \"shape\": [" << s.rows << ", "
+     << s.d << "], \"dtype\": \"f32\" }\n  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitLayerNorm(ProgramOp program) {
+  FailureOr<LayerNormSpec> s = matchLayerNorm(program);
+  if (failed(s))
+    return failure();
+  EmitResult result;
+  result.peCsl = buildLayerNormPeCsl(*s);
+  result.layoutCsl = buildLayerNormLayoutCsl(*s);
+  result.manifestJson = buildLayerNormManifest(*s);
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.kernel\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(s->kernelLoc) + "\", \"detail\": \"layernorm\" }\n  ]\n}\n";
+  return result;
+}
+
+//===----------------------------------------------------------------------===//
 // Composed pipeline — a multi-rectangle program (B-2, DESIGN.md §3).
 //===----------------------------------------------------------------------===//
 
@@ -4108,6 +4298,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     return emitFlashAttention(program);
   if (callee == "rmsnorm")
     return emitRmsNorm(program);
+  if (callee == "layernorm")
+    return emitLayerNorm(program);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }

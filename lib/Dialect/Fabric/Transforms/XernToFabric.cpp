@@ -13,6 +13,7 @@
 //   xern.gelu               -> @gelu       (1 operand)
 //   xern.unary{op_kind=gelu} -> @gelu      (1 operand)
 //   xern.attention          -> @attention  (3 operands)
+//   xat.layernorm_reduce    -> @layernorm  (3 operands: X, gamma, beta)
 //
 // XERN emits activations as a single `xern.unary` op tagged with an `op_kind`
 // (`gelu`, ...), not a distinct op per activation; the importer dispatches on
@@ -40,6 +41,10 @@
 // A batched attention — operands with a BatchHeads leading dimension > 1 —
 // is N independent 2-D attentions, emitted on a `[T,1]` PE strip (one slice
 // per PE); only BatchHeads == 1 stays a `[1,1]` rectangle.
+//
+// `xat.layernorm_reduce` -> the @layernorm kernel (a 3-operand norm — X,
+// gamma, beta — with its `epsilon` carried onto the kernel). The norm is
+// per-row, so a 3-D `[BatchHeads,Seq,FeatureDim]` input collapses cleanly.
 //
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
@@ -127,6 +132,8 @@ StringRef calleeFor(Operation *op) {
     return "gelu";
   if (xernName == "xern.attention" || xernName == "xat.attention")
     return "attention";
+  if (xernName == "xern.layernorm" || xernName == "xat.layernorm_reduce")
+    return "layernorm";
   if (xernName == "xern.unary") {
     auto kind = dyn_cast_or_null<StringAttr>(opAttr(op, "op_kind"));
     if (kind && kind.getValue() == "gelu")
@@ -136,11 +143,12 @@ StringRef calleeFor(Operation *op) {
   return "";
 }
 
-/// Operand count of a Fabric kernel (gelu is unary; attention is ternary).
+/// Operand count of a Fabric kernel (gelu is unary; attention and layernorm
+/// — X, gamma, beta — are ternary).
 unsigned arityFor(StringRef callee) {
   if (callee == "gelu")
     return 1;
-  if (callee == "attention")
+  if (callee == "attention" || callee == "layernorm")
     return 3;
   return 2;
 }
@@ -693,10 +701,12 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         }
         auto kernel = b.create<KernelOp>(
             loc, TypeRange{resDt}, FlatSymbolRefAttr::get(ctx, callee), kops);
-        // Carry a fused attention's QK^T scale onto the kernel; the emitter
-        // bakes it in (default 1/sqrt(D) when absent).
+        // Carry a fused attention's QK^T scale / a layernorm's epsilon onto
+        // the kernel; the emitter bakes them in (sensible defaults if absent).
         if (auto sc = dyn_cast_or_null<FloatAttr>(opAttr(o, "scale")))
           kernel->setAttr("scale", sc);
+        if (auto e = dyn_cast_or_null<FloatAttr>(opAttr(o, "epsilon")))
+          kernel->setAttr("eps", e);
         if (isOut) {
           b.create<CollectOp>(loc, "Y", kernel.getResult(0));
           b.create<YieldOp>(loc);
