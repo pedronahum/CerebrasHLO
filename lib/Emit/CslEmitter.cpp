@@ -370,6 +370,12 @@ void emitElementwiseComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                               StringRef rows, StringRef cols);
 void emitSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                           StringRef O, StringRef rows, StringRef cols);
+void emitReshapeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef O, StringRef count);
+void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                            StringRef O, StringRef R, StringRef C);
+void emitBroadcastComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                            StringRef O, StringRef inCount, StringRef outCount);
 
 /// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
 /// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
@@ -2607,6 +2613,52 @@ void emitSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// reshape: O = X — a `xern.reshape` is a pure relabel; row-major element
+/// order is unchanged, so the kernel is a flat buffer copy of `count`
+/// elements (input and result element counts are equal).
+void emitReshapeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef O, StringRef count) {
+  os << "// stage body: reshape — " << O << " = " << X << "  (flat copy)\n"
+     << "fn " << fn << "() void {\n"
+     << "  const x_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << X
+     << ", .extent = " << count << " });\n"
+     << "  const o_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << O
+     << ", .extent = " << count << " });\n"
+     << "  @fmovs(o_dsd, x_dsd);\n"
+     << "}\n";
+}
+
+/// transpose: O[C,R] = X[R,C]ᵀ — a rank-2 matrix transpose. Element (r,c) of
+/// the row-major input lands at (c,r) of the output.
+void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                            StringRef O, StringRef R, StringRef C) {
+  os << "// stage body: transpose — " << O << " = " << X << "ᵀ  [" << R << "x"
+     << C << " -> " << C << "x" << R << "]\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << R << ")) |r| {\n"
+     << "    for (@range(i16, " << C << ")) |c| {\n"
+     << "      " << O << "[c*" << R << " + r] = " << X << "[r*" << C
+     << " + c];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// broadcast: O = X tiled — a `xern.broadcast` adding leading axes. The
+/// input's indices are the trailing suffix of the result's, so the flat
+/// buffer tiles: O[i] = X[i % inCount].
+void emitBroadcastComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                            StringRef O, StringRef inCount,
+                            StringRef outCount) {
+  os << "// stage body: broadcast — " << O << " = " << X << " tiled to "
+     << outCount << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << outCount << ")) |i| {\n"
+     << "    " << O << "[i] = " << X << "[i % " << inCount << "];\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -4301,14 +4353,18 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<DistInfo> dists;
   SmallVector<std::string> op0(n), op1(n), op2(n);
   SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), attnTk(n, 0);
+  SmallVector<int64_t> inElems(n, 0); // operand-0 element count (@broadcast)
   SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
     if (callee != "gemm" && callee != "rmsnorm" && callee != "add" &&
         callee != "gelu" && callee != "attention" && callee != "sub" &&
-        callee != "mul" && callee != "div" && callee != "softmax") {
+        callee != "mul" && callee != "div" && callee != "softmax" &&
+        callee != "reshape" && callee != "transpose" &&
+        callee != "broadcast") {
       Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
-                        "@sub/@mul/@div/@gelu/@softmax/@attention");
+                        "@sub/@mul/@div/@gelu/@softmax/@reshape/@transpose/"
+                        "@broadcast/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4319,11 +4375,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     outRows[i] = rowsOf(ot); // per-band row count
     outCols[i] = ot.getShape()[1];
     outSharded[i] = rowShardFactor(ot) > 0;
-    // gelu and softmax are unary; attention is ternary (Q,K,V); the rest are
-    // binary.
-    unsigned arity = (callee == "gelu" || callee == "softmax") ? 1
-                     : callee == "attention"                   ? 3
-                                                               : 2;
+    // gelu/softmax and the shape ops are unary; attention is ternary
+    // (Q,K,V); the rest are binary.
+    bool unary = callee == "gelu" || callee == "softmax" ||
+                 callee == "reshape" || callee == "transpose" ||
+                 callee == "broadcast";
+    unsigned arity = unary ? 1 : callee == "attention" ? 3 : 2;
     if (Ks[i].getInputs().size() != arity) {
       Ks[i].emitOpError("graph composer kernel arity mismatch");
       return failure();
@@ -4331,6 +4388,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     if (callee == "gemm") {
       DTensorType a = dt(Ks[i].getInputs()[0]);
       gemmK[i] = a ? a.getShape()[1] : 0;
+    }
+    if (callee == "broadcast") {
+      // operand 0's element count — the tile period of the broadcast.
+      DTensorType a = dt(Ks[i].getInputs()[0]);
+      inElems[i] = 1;
+      if (a)
+        for (int64_t d : a.getShape())
+          inElems[i] *= d;
     }
     if (callee == "attention") {
       // O[Tq,D] = softmax(Q Kᵀ/√D) V — Tk is the K operand's row count.
@@ -4646,6 +4711,18 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitElementwiseComputeFn(os, fn, op0[i], op1[i], "Cout", callee,
                                  std::to_string(outRows[i]),
                                  std::to_string(outCols[i]));
+      else if (callee == "reshape")
+        emitReshapeComputeFn(os, fn, op0[i], "Cout",
+                             std::to_string(outRows[i] * outCols[i]));
+      else if (callee == "transpose")
+        // input is [R,C], output [C,R]: R = outCols, C = outRows.
+        emitTransposeComputeFn(os, fn, op0[i], "Cout",
+                               std::to_string(outCols[i]),
+                               std::to_string(outRows[i]));
+      else if (callee == "broadcast")
+        emitBroadcastComputeFn(os, fn, op0[i], "Cout",
+                               std::to_string(inElems[i]),
+                               std::to_string(outRows[i] * outCols[i]));
       else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),

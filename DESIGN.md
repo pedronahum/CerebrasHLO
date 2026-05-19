@@ -544,6 +544,13 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   max-shifted softmax (CSL `<math>` has no `exp`, so `exp(z) = 1/sig(-z) - 1`,
   the form the attention kernel already uses). A rank-reducing kind, or a
   reduction over a non-trailing index, is a typed error.
+- **The shape ops** — `xern.reshape`, `xern.transpose`, `xern.broadcast` —
+  each lowers to a single-PE buffer transform: `@reshape` is a flat copy (a
+  reshape preserves row-major order, so the only requirement is an equal
+  element count); `@transpose` is a rank-2 matrix transpose (`permutation
+  [1,0]` — higher-rank permutations are a typed error); `@broadcast` tiles
+  the input buffer over leading new axes (`result[i] = input[i % inCount]`,
+  valid when the input's indices are the trailing suffix of the result's).
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -564,7 +571,9 @@ End-to-end examples: `p2_collective` (an FSDP-all-gathered weight),
 `ffn`→`proj_in`/`proj_out`, inlining to a gemm→gelu→gemm graph), and
 `p2_softmax_gate` (a gated-softmax graph — `S = X@W; P = softmax(S);
 D = P-gate; G = D*gate; Y = G+S` — exercising `xern.reduce` and the
-`xern.elementwise` sub/mul/add ops, run end-to-end on the simulator).
+`xern.elementwise` sub/mul/add ops), and `p2_shape_ops` (`Xf = reshape(X);
+S = Xf@W; Sb = S + broadcast(bias); Y = transpose(Sb)` — the three shape
+ops). All run end-to-end on the simulator.
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a

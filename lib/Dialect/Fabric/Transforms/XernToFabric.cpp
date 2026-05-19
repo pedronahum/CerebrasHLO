@@ -192,6 +192,13 @@ StringRef calleeFor(Operation *op) {
       return "softmax";
     return "";
   }
+  // The shape ops — each a single-PE buffer transform (DESIGN.md §10).
+  if (xernName == "xern.reshape")
+    return "reshape";
+  if (xernName == "xern.transpose")
+    return "transpose";
+  if (xernName == "xern.broadcast")
+    return "broadcast";
   return "";
 }
 
@@ -199,7 +206,8 @@ StringRef calleeFor(Operation *op) {
 /// (X, gamma, beta) and linear (A, W, bias) are ternary; swiglu — X and three
 /// weight matrices — is 4-ary).
 unsigned arityFor(StringRef callee) {
-  if (callee == "gelu" || callee == "softmax")
+  if (callee == "gelu" || callee == "softmax" || callee == "reshape" ||
+      callee == "transpose" || callee == "broadcast")
     return 1;
   if (callee == "swiglu")
     return 4;
@@ -701,7 +709,8 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         } else {
           o->emitError("P2 importer: unsupported Xern op '")
               << xn << "' (expected contract/rmsnorm/add/gelu/unary/"
-                       "elementwise/reduce/attention)";
+                       "elementwise/reduce/reshape/transpose/broadcast/"
+                       "attention)";
         }
         return signalPassFailure();
       }
@@ -773,6 +782,56 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           o->emitError("P2 importer: unsupported xern.reduce — @softmax needs "
                        "a shape-preserving softmax over the tensor's trailing "
                        "index");
+          return signalPassFailure();
+        }
+      }
+
+      // The shape ops lower to single-PE buffer transforms. Each is validated
+      // against the row-major flat-buffer view a CSL kernel operates on:
+      auto elemCount = [&](Value v) {
+        int64_t n = 1;
+        for (int64_t d : resolvedShape(cast<xern::TensorType>(v.getType())))
+          n *= d;
+        return n;
+      };
+      // @reshape — a free relabel: the flat buffer is unchanged, so the only
+      // requirement is that the element count is preserved.
+      if (callee == "reshape" &&
+          elemCount(o->getOperand(0)) != elemCount(o->getResult(0))) {
+        o->emitError("P2 importer: unsupported xern.reshape — input and "
+                     "result must have the same element count");
+        return signalPassFailure();
+      }
+      // @transpose — a 2-D matrix transpose only: a rank-2 operand with the
+      // permutation [1, 0]. Higher-rank permutations are not supported.
+      if (callee == "transpose") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        auto perm = dyn_cast_or_null<ArrayAttr>(opAttr(o, "permutation"));
+        bool ok = t0.getIndices().size() == 2 && perm && perm.size() == 2 &&
+                  cast<IntegerAttr>(perm[0]).getInt() == 1 &&
+                  cast<IntegerAttr>(perm[1]).getInt() == 0;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.transpose — only a "
+                       "rank-2 transpose (permutation [1, 0]) has a kernel");
+          return signalPassFailure();
+        }
+      }
+      // @broadcast — leading new axes only: the input's named indices must be
+      // the trailing suffix of the result's, so the flat buffer tiles
+      // (result[i] = input[i % inCount]).
+      if (callee == "broadcast") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        auto tr = cast<xern::TensorType>(o->getResult(0).getType());
+        ArrayRef<xern::IndexAttr> in = t0.getIndices(), out = tr.getIndices();
+        bool ok = !in.empty() && in.size() <= out.size() &&
+                  elemCount(o->getResult(0)) % elemCount(o->getOperand(0)) == 0;
+        for (size_t i = 0; ok && i < in.size(); ++i)
+          ok = in[in.size() - 1 - i].getName() ==
+               out[out.size() - 1 - i].getName();
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.broadcast — the input's "
+                       "indices must be the trailing suffix of the result's "
+                       "(only leading new axes are supported)");
           return signalPassFailure();
         }
       }
