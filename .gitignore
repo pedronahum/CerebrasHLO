@@ -165,3 +165,7 @@ examples/p2_softmax_gate/*.fabric.mlir
 # shape-ops P2 example: generated CSL and lowered IR
 examples/p2_shape_ops/csl/
 examples/p2_shape_ops/*.fabric.mlir
+
+# RoPE + activation P2 example: generated CSL and lowered IR
+examples/p2_rope/csl/
+examples/p2_rope/*.fabric.mlir

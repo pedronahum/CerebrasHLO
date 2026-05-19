@@ -531,8 +531,12 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
 
 - **`xern.unary`** — XERN emits an activation as one `xern.unary` op tagged
   with an `op_kind`, not a distinct op per activation. The importer dispatches
-  on `op_kind`; `gelu` lowers to `@gelu` (the only activation with a kernel
-  template), any other kind is a typed error.
+  on `op_kind`: `gelu` keeps its own `@gelu` kernel (every composer path uses
+  it), and `relu`/`silu`/`sigmoid`/`tanh`/`exp`/`neg`/`abs`/`rsqrt`/`sqrt`
+  share one parametrised `@activation` kernel that carries the `op_kind`. CSL
+  `<math>` has only `sig` and `invsqrt_f32`, so `tanh`/`exp` use the sigmoid
+  identities (`tanh z = 2·sig(2z)−1`, `exp z = 1/sig(−z)−1`); a kind with no
+  CSL form (`log`, `sin`, `cos`, …) is a typed error.
 - **`xern.elementwise`** — a binary elementwise op dispatched on `op_kind`:
   `add` reuses the `@add` kernel, `sub`/`mul`/`div` take new `@sub`/`@mul`/
   `@div` graph-composer kernels (a per-element scalar pass; both operands are
@@ -551,6 +555,11 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   [1,0]` — higher-rank permutations are a typed error); `@broadcast` tiles
   the input buffer over leading new axes (`result[i] = input[i % inCount]`,
   valid when the input's indices are the trailing suffix of the result's).
+- **`xat.rope_apply`** — rotary positional encoding (rotate-half). The
+  ternary op `(input, cos, sin)` lowers to a `@rope` graph-composer kernel:
+  the trailing (head) dimension splits in half and each half mixes with the
+  other through the per-position `cos`/`sin` tables. Input, cos, sin and the
+  result must share a shape with an even head dimension.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -571,9 +580,11 @@ End-to-end examples: `p2_collective` (an FSDP-all-gathered weight),
 `ffn`→`proj_in`/`proj_out`, inlining to a gemm→gelu→gemm graph), and
 `p2_softmax_gate` (a gated-softmax graph — `S = X@W; P = softmax(S);
 D = P-gate; G = D*gate; Y = G+S` — exercising `xern.reduce` and the
-`xern.elementwise` sub/mul/add ops), and `p2_shape_ops` (`Xf = reshape(X);
+`xern.elementwise` sub/mul/add ops), `p2_shape_ops` (`Xf = reshape(X);
 S = Xf@W; Sb = S + broadcast(bias); Y = transpose(Sb)` — the three shape
-ops). All run end-to-end on the simulator.
+ops), and `p2_rope` (`Q = X@Wq; Qr = rope(Q,cos,sin); Y = tanh(Qr) +
+silu(Q)` — RoPE and the unary activations). All run end-to-end on the
+simulator.
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a

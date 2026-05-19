@@ -376,6 +376,11 @@ void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                             StringRef O, StringRef R, StringRef C);
 void emitBroadcastComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                             StringRef O, StringRef inCount, StringRef outCount);
+void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                        StringRef O, StringRef kind, StringRef count);
+void emitRopeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                       StringRef Cos, StringRef Sin, StringRef O,
+                       StringRef rows, StringRef cols);
 
 /// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
 /// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
@@ -2659,6 +2664,69 @@ void emitBroadcastComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// activation: O = act(X), elementwise — the parametrised `xern.unary`
+/// kernel. CSL <math> has `sig` and `invsqrt_f32` but no `exp`/`tanh`, so
+/// those use the sigmoid identities exp(z)=1/sig(-z)-1, tanh(z)=2·sig(2z)-1.
+void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                        StringRef O, StringRef kind, StringRef count) {
+  // the per-element expression for `kind`, in terms of `x`.
+  std::string expr;
+  if (kind == "relu")
+    expr = "if (x > 0.0) x else 0.0";
+  else if (kind == "silu" || kind == "swish")
+    expr = "x * math.sig(x)";
+  else if (kind == "sigmoid" || kind == "logistic")
+    expr = "math.sig(x)";
+  else if (kind == "tanh")
+    expr = "2.0 * math.sig(2.0 * x) - 1.0";
+  else if (kind == "exp")
+    expr = "1.0 / math.sig(-x) - 1.0";
+  else if (kind == "neg")
+    expr = "-x";
+  else if (kind == "abs")
+    expr = "if (x < 0.0) -x else x";
+  else if (kind == "rsqrt")
+    expr = "math.invsqrt_f32(x)";
+  else // sqrt — 1/rsqrt(x); rsqrt(0)=+inf so sqrt(0)=0 falls out cleanly
+    expr = "1.0 / math.invsqrt_f32(x)";
+  os << "// stage body: " << kind << " — " << O << " = " << kind << "(" << X
+     << ")  elementwise\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << count << ")) |i| {\n"
+     << "    const x: f32 = " << X << "[i];\n"
+     << "    " << O << "[i] = " << expr << ";\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// rope: O = rotate_half(X, cos, sin) — rotary positional encoding. The
+/// trailing (head) dimension D is split in half; for d < D/2
+///   O[d]       = X[d]*cos[d]       - X[d+D/2]*sin[d]
+///   O[d+D/2]   = X[d+D/2]*cos[d+D/2] + X[d]*sin[d+D/2]
+/// cos/sin are per-position tables the same [rows,D] shape as the input.
+void emitRopeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                       StringRef Cos, StringRef Sin, StringRef O,
+                       StringRef rows, StringRef cols) {
+  os << "// stage body: rope — " << O << " = rotate_half(" << X << ", " << Cos
+     << ", " << Sin << ")\n"
+     << "fn " << fn << "() void {\n"
+     << "  const half: i16 = " << cols << " / 2;\n"
+     << "  for (@range(i16, " << rows << ")) |r| {\n"
+     << "    const base: i16 = r * " << cols << ";\n"
+     << "    for (@range(i16, half)) |d| {\n"
+     << "      const lo: i16 = base + d;\n"
+     << "      const hi: i16 = base + d + half;\n"
+     << "      const a: f32 = " << X << "[lo];\n"
+     << "      const b: f32 = " << X << "[hi];\n"
+     << "      " << O << "[lo] = a * " << Cos << "[lo] - b * " << Sin
+     << "[lo];\n"
+     << "      " << O << "[hi] = b * " << Cos << "[hi] + a * " << Sin
+     << "[hi];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -4354,6 +4422,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<std::string> op0(n), op1(n), op2(n);
   SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), attnTk(n, 0);
   SmallVector<int64_t> inElems(n, 0); // operand-0 element count (@broadcast)
+  SmallVector<std::string> actKind(n); // op_kind of an @activation kernel
   SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
@@ -4361,10 +4430,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "gelu" && callee != "attention" && callee != "sub" &&
         callee != "mul" && callee != "div" && callee != "softmax" &&
         callee != "reshape" && callee != "transpose" &&
-        callee != "broadcast") {
+        callee != "broadcast" && callee != "activation" &&
+        callee != "rope") {
       Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
                         "@sub/@mul/@div/@gelu/@softmax/@reshape/@transpose/"
-                        "@broadcast/@attention");
+                        "@broadcast/@activation/@rope/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4375,12 +4445,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     outRows[i] = rowsOf(ot); // per-band row count
     outCols[i] = ot.getShape()[1];
     outSharded[i] = rowShardFactor(ot) > 0;
-    // gelu/softmax and the shape ops are unary; attention is ternary
-    // (Q,K,V); the rest are binary.
+    // gelu/softmax, the activation kernel and the shape ops are unary;
+    // attention and rope are ternary; the rest are binary.
     bool unary = callee == "gelu" || callee == "softmax" ||
                  callee == "reshape" || callee == "transpose" ||
-                 callee == "broadcast";
-    unsigned arity = unary ? 1 : callee == "attention" ? 3 : 2;
+                 callee == "broadcast" || callee == "activation";
+    bool ternary = callee == "attention" || callee == "rope";
+    unsigned arity = unary ? 1 : ternary ? 3 : 2;
     if (Ks[i].getInputs().size() != arity) {
       Ks[i].emitOpError("graph composer kernel arity mismatch");
       return failure();
@@ -4396,6 +4467,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       if (a)
         for (int64_t d : a.getShape())
           inElems[i] *= d;
+    }
+    if (callee == "activation") {
+      auto k = Ks[i]->getAttrOfType<StringAttr>("op_kind");
+      if (!k) {
+        Ks[i].emitOpError("@activation kernel needs an op_kind attribute");
+        return failure();
+      }
+      actKind[i] = k.getValue().str();
     }
     if (callee == "attention") {
       // O[Tq,D] = softmax(Q Kᵀ/√D) V — Tk is the K operand's row count.
@@ -4723,6 +4802,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitBroadcastComputeFn(os, fn, op0[i], "Cout",
                                std::to_string(inElems[i]),
                                std::to_string(outRows[i] * outCols[i]));
+      else if (callee == "activation")
+        emitUnaryComputeFn(os, fn, op0[i], "Cout", actKind[i],
+                           std::to_string(outRows[i] * outCols[i]));
+      else if (callee == "rope")
+        emitRopeComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
+                          std::to_string(outRows[i]),
+                          std::to_string(outCols[i]));
       else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),

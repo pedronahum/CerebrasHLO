@@ -167,12 +167,25 @@ StringRef calleeFor(Operation *op) {
     return "linear";
   if (xernName == "xat.fused_swiglu")
     return "swiglu";
+  // `xern.unary` is an elementwise activation tagged with `op_kind`. `gelu`
+  // keeps its own `@gelu` kernel (every composer path uses it); the other
+  // supported activations share one parametrised `@activation` kernel.
   if (xernName == "xern.unary") {
     auto kind = dyn_cast_or_null<StringAttr>(opAttr(op, "op_kind"));
-    if (kind && kind.getValue() == "gelu")
-      return "gelu"; // the only activation with a kernel template
+    if (!kind)
+      return "";
+    StringRef k = kind.getValue();
+    if (k == "gelu")
+      return "gelu";
+    if (k == "relu" || k == "silu" || k == "swish" || k == "sigmoid" ||
+        k == "logistic" || k == "tanh" || k == "exp" || k == "neg" ||
+        k == "abs" || k == "rsqrt" || k == "sqrt")
+      return "activation";
     return "";
   }
+  // `xat.rope_apply` — rotary positional encoding (rotate-half).
+  if (xernName == "xat.rope_apply")
+    return "rope";
   // `xern.elementwise` is a binary op dispatched on `op_kind`: an `add`
   // reuses the @add kernel; sub/mul/div take the @sub/@mul/@div templates.
   if (xernName == "xern.elementwise") {
@@ -207,11 +220,13 @@ StringRef calleeFor(Operation *op) {
 /// weight matrices — is 4-ary).
 unsigned arityFor(StringRef callee) {
   if (callee == "gelu" || callee == "softmax" || callee == "reshape" ||
-      callee == "transpose" || callee == "broadcast")
+      callee == "transpose" || callee == "broadcast" ||
+      callee == "activation")
     return 1;
   if (callee == "swiglu")
     return 4;
-  if (callee == "attention" || callee == "layernorm" || callee == "linear")
+  if (callee == "attention" || callee == "layernorm" ||
+      callee == "linear" || callee == "rope")
     return 3;
   return 2;
 }
@@ -224,6 +239,9 @@ unsigned arityFor(StringRef callee) {
 /// K/V are replicated onto every band.
 bool rowActivationOperand(StringRef callee, unsigned idx) {
   if (idx == 0)
+    return true;
+  // RoPE's cos/sin tables are per-position — row-aligned with the input.
+  if (callee == "rope")
     return true;
   return idx == 1 && (callee == "add" || callee == "sub" ||
                       callee == "mul" || callee == "div");
@@ -835,6 +853,25 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
       }
+      // @rope — rotate-half RoPE. The input and the cos/sin tables share a
+      // shape, and the rotated head dimension (the trailing index) is even.
+      if (callee == "rope") {
+        SmallVector<int64_t> si =
+            resolvedShape(cast<xern::TensorType>(o->getOperand(0).getType()));
+        bool ok = !si.empty() && si.back() % 2 == 0;
+        for (unsigned k = 1; k < 3 && ok; ++k)
+          ok = resolvedShape(
+                   cast<xern::TensorType>(o->getOperand(k).getType())) == si;
+        if (ok)
+          ok = resolvedShape(
+                   cast<xern::TensorType>(o->getResult(0).getType())) == si;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xat.rope_apply — input, cos, "
+                       "sin and the result must share a shape whose trailing "
+                       "(head) dimension is even");
+          return signalPassFailure();
+        }
+      }
     }
 
     // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor
@@ -1078,6 +1115,11 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           kernel->setAttr("eps", e);
         if (auto act = dyn_cast_or_null<StringAttr>(opAttr(o, "activation_kind")))
           kernel->setAttr("activation", act);
+        // A `xern.unary` mapped to the parametrised @activation kernel
+        // carries its `op_kind` for the emitter to dispatch on.
+        if (callee == "activation")
+          if (auto k = dyn_cast_or_null<StringAttr>(opAttr(o, "op_kind")))
+            kernel->setAttr("op_kind", k);
         // A 4-D attention: record (Batch, Heads) so the runtime transposes
         // the `[Batch,Seq,Heads,HeadDim]` inputs into the contiguous batch.
         if (bhBatch)
