@@ -257,6 +257,16 @@ bool rowActivationOperand(StringRef callee, unsigned idx) {
                       callee == "mul" || callee == "div");
 }
 
+/// Whether a kernel is safe to row-replicate — its output row r depends only
+/// on input row r, so splitting the rows across PE bands is correct. The
+/// shape ops (reshape/transpose/broadcast/slice/concat) re-arrange or
+/// re-stride rows, and attention couples them; none can be row-replicated.
+bool rowReplicableKernel(StringRef callee) {
+  return callee != "attention" && callee != "reshape" &&
+         callee != "transpose" && callee != "broadcast" &&
+         callee != "slice" && callee != "concat";
+}
+
 /// Auto layout selection (DESIGN.md §17.2 — the layout is re-decided here,
 /// from the problem dimensions). A worthwhile spatial split leaves each PE a
 /// real slab of work; below `kMinTile` the SUMMA / routing overhead dominates
@@ -722,6 +732,9 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     // for the rect builder to carry onto the kernel.
     DenseMap<Operation *, SmallVector<int64_t, 4>> sliceWindow;
     DenseMap<Operation *, int64_t> concatAxis;
+    // A `xern.transpose` records its permutation and original input shape.
+    DenseMap<Operation *, SmallVector<int64_t, 6>> transposePerm;
+    DenseMap<Operation *, SmallVector<int64_t, 6>> transposeInShape;
     for (Operation *o : ops) {
       StringRef callee = calleeFor(o);
       if (callee.empty()) {
@@ -846,19 +859,41 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                      "result must have the same element count");
         return signalPassFailure();
       }
-      // @transpose — a 2-D matrix transpose only: a rank-2 operand with the
-      // permutation [1, 0]. Higher-rank permutations are not supported.
+      // @transpose — an N-D permutation (rank 2..6). The kernel walks the
+      // result's coordinates and re-strides into the input, so any valid
+      // permutation is supported; the per-op permutation and original input
+      // shape are recorded for the rect builder.
       if (callee == "transpose") {
         auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        SmallVector<int64_t> si = resolvedShape(t0),
+                             so = resolvedShape(
+                                 cast<xern::TensorType>(
+                                     o->getResult(0).getType()));
         auto perm = dyn_cast_or_null<ArrayAttr>(opAttr(o, "permutation"));
-        bool ok = t0.getIndices().size() == 2 && perm && perm.size() == 2 &&
-                  cast<IntegerAttr>(perm[0]).getInt() == 1 &&
-                  cast<IntegerAttr>(perm[1]).getInt() == 0;
+        unsigned rank = si.size();
+        bool ok = rank >= 2 && rank <= 6 && so.size() == rank && perm &&
+                  perm.size() == rank;
+        SmallVector<int64_t> p(ok ? rank : 0);
+        if (ok) {
+          SmallVector<bool> seen(rank, false);
+          for (unsigned d = 0; d < rank && ok; ++d) {
+            int64_t pv = cast<IntegerAttr>(perm[d]).getInt();
+            if (pv < 0 || pv >= (int64_t)rank || seen[pv] || so[d] != si[pv])
+              ok = false;
+            else {
+              seen[pv] = true;
+              p[d] = pv;
+            }
+          }
+        }
         if (!ok) {
-          o->emitError("P2 importer: unsupported xern.transpose — only a "
-                       "rank-2 transpose (permutation [1, 0]) has a kernel");
+          o->emitError("P2 importer: unsupported xern.transpose — @transpose "
+                       "needs a valid permutation of a rank-2..6 tensor with "
+                       "result dimension d == input dimension permutation[d]");
           return signalPassFailure();
         }
+        transposePerm[o] = p;
+        transposeInShape[o].assign(si.begin(), si.end());
       }
       // @broadcast — leading new axes only: the input's named indices must be
       // the trailing suffix of the result's, so the flat buffer tiles
@@ -1035,24 +1070,25 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     // graph row-replicates; a standalone op uses the spatial / single-PE
     // path. `--row-tiles` overrides; otherwise T is auto-selected — the
     // largest factor (<=8) of the leading dimension leaving each band a
-    // worthwhile slab (>=16 rows). Attention couples rows, so a graph with
-    // attention is not row-replicated (an explicit `--row-tiles` is an error;
-    // the auto path simply leaves it single-band).
+    // worthwhile slab (>=16 rows). A graph with an op that couples or
+    // re-arranges rows (attention, or any shape op) cannot be row-replicated
+    // — an explicit `--row-tiles` is an error; the auto path leaves it
+    // single-band.
     int64_t rowT = 0;
     if (ops.size() > 1) {
-      Operation *attnOp = nullptr;
+      Operation *blockerOp = nullptr;
       for (Operation *o : ops)
-        if (calleeFor(o) == "attention")
-          attnOp = o;
+        if (!rowReplicableKernel(calleeFor(o)))
+          blockerOp = o;
       if (rowTiles > 1) {
-        if (attnOp) {
-          attnOp->emitError("P2 importer: --row-tiles cannot row-replicate "
-                            "a graph containing attention — attention "
-                            "couples rows");
+        if (blockerOp) {
+          blockerOp->emitError("P2 importer: --row-tiles cannot row-replicate "
+                               "a graph containing this op — it couples or "
+                               "re-arranges rows");
           return signalPassFailure();
         }
         rowT = rowTiles;
-      } else if (!attnOp) {
+      } else if (!blockerOp) {
         int64_t M = dtensor(cast<xern::TensorType>(
                                 ops[0]->getResult(0).getType()))
                         .getShape()[0];
@@ -1273,6 +1309,14 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         if (auto it = concatAxis.find(o); it != concatAxis.end())
           kernel->setAttr("concat_axis",
                           b.getI64IntegerAttr(it->second));
+        // A @transpose carries its permutation and original input shape;
+        // the kernel re-strides the N-D buffer from them.
+        if (auto it = transposePerm.find(o); it != transposePerm.end()) {
+          kernel->setAttr("transpose_perm",
+                          b.getDenseI64ArrayAttr(it->second));
+          kernel->setAttr("transpose_in_shape",
+                          b.getDenseI64ArrayAttr(transposeInShape[o]));
+        }
         // A 4-D attention: record (Batch, Heads) so the runtime transposes
         // the `[Batch,Seq,Heads,HeadDim]` inputs into the contiguous batch.
         if (bhBatch)

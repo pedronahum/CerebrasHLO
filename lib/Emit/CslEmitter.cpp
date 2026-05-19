@@ -373,7 +373,8 @@ void emitSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 void emitReshapeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                           StringRef O, StringRef count);
 void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
-                            StringRef O, StringRef R, StringRef C);
+                            StringRef O, ArrayRef<int64_t> inShape,
+                            ArrayRef<int64_t> perm);
 void emitBroadcastComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                             StringRef O, StringRef inCount, StringRef outCount);
 void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
@@ -2644,20 +2645,54 @@ void emitReshapeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
-/// transpose: O[C,R] = X[R,C]ᵀ — a rank-2 matrix transpose. Element (r,c) of
-/// the row-major input lands at (c,r) of the output.
+/// transpose: O = permute(X) — an N-D transpose. The kernel walks the
+/// result's coordinates with a rank-deep loop nest and re-strides into the
+/// row-major input: output axis d corresponds to input axis perm[d], so
+/// out_flat = Σ oₐ·ostrideₐ and in_flat = Σ oₐ·istride[perm[d]].
 void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
-                            StringRef O, StringRef R, StringRef C) {
-  os << "// stage body: transpose — " << O << " = " << X << "ᵀ  [" << R << "x"
-     << C << " -> " << C << "x" << R << "]\n"
-     << "fn " << fn << "() void {\n"
-     << "  for (@range(i16, " << R << ")) |r| {\n"
-     << "    for (@range(i16, " << C << ")) |c| {\n"
-     << "      " << O << "[c*" << R << " + r] = " << X << "[r*" << C
-     << " + c];\n"
-     << "    }\n"
-     << "  }\n"
-     << "}\n";
+                            StringRef O, ArrayRef<int64_t> inShape,
+                            ArrayRef<int64_t> perm) {
+  unsigned n = inShape.size();
+  SmallVector<int64_t> so(n), istride(n), ostride(n);
+  for (unsigned d = 0; d < n; ++d)
+    so[d] = inShape[perm[d]];
+  istride[n - 1] = ostride[n - 1] = 1;
+  for (int d = (int)n - 2; d >= 0; --d) {
+    istride[d] = istride[d + 1] * inShape[d + 1];
+    ostride[d] = ostride[d + 1] * so[d + 1];
+  }
+  // a flat index Σ oₐ·strideₐ over the loop variables o0..o{n-1}.
+  auto flat = [&](ArrayRef<int64_t> str) {
+    std::string s;
+    for (unsigned d = 0; d < n; ++d) {
+      int64_t coeff = str[d];
+      if (d)
+        s += " + ";
+      s += "o" + std::to_string(d);
+      if (coeff != 1)
+        s += "*" + std::to_string(coeff);
+    }
+    return s;
+  };
+  // the input coefficient for output loop var o_d is istride[perm[d]].
+  SmallVector<int64_t> instr(n);
+  for (unsigned d = 0; d < n; ++d)
+    instr[d] = istride[perm[d]];
+  os << "// stage body: transpose — " << O << " = permute(" << X << ")  rank "
+     << n << "\n"
+     << "fn " << fn << "() void {\n";
+  std::string ind = "  ";
+  for (unsigned d = 0; d < n; ++d) {
+    os << ind << "for (@range(i16, " << so[d] << ")) |o" << d << "| {\n";
+    ind += "  ";
+  }
+  os << ind << O << "[" << flat(ostride) << "] = " << X << "["
+     << flat(instr) << "];\n";
+  for (unsigned d = 0; d < n; ++d) {
+    ind.resize(ind.size() - 2);
+    os << ind << "}\n";
+  }
+  os << "}\n";
 }
 
 /// broadcast: O = X tiled — a `xern.broadcast` adding leading axes. The
@@ -4506,6 +4541,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<std::string> actKind(n); // op_kind of an @activation kernel
   SmallVector<SmallVector<int64_t>> sliceWin(n); // {r0,rs,c0,cs,inCols}
   SmallVector<int64_t> concatAx(n, 0);           // @concat join axis
+  SmallVector<SmallVector<int64_t>> transPerm(n), transInShape(n); // @transpose
   SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
@@ -4582,6 +4618,17 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         return failure();
       }
       concatAx[i] = a.getInt();
+    }
+    if (callee == "transpose") {
+      auto p = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("transpose_perm");
+      auto s = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("transpose_in_shape");
+      if (!p || !s || p.size() != s.size() || p.empty()) {
+        Ks[i].emitOpError("@transpose kernel needs matching transpose_perm "
+                          "and transpose_in_shape attributes");
+        return failure();
+      }
+      transPerm[i].assign(p.asArrayRef().begin(), p.asArrayRef().end());
+      transInShape[i].assign(s.asArrayRef().begin(), s.asArrayRef().end());
     }
     if (callee == "attention") {
       // O[Tq,D] = softmax(Q Kᵀ/√D) V — Tk is the K operand's row count.
@@ -4901,10 +4948,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitReshapeComputeFn(os, fn, op0[i], "Cout",
                              std::to_string(outRows[i] * outCols[i]));
       else if (callee == "transpose")
-        // input is [R,C], output [C,R]: R = outCols, C = outRows.
-        emitTransposeComputeFn(os, fn, op0[i], "Cout",
-                               std::to_string(outCols[i]),
-                               std::to_string(outRows[i]));
+        emitTransposeComputeFn(os, fn, op0[i], "Cout", transInShape[i],
+                               transPerm[i]);
       else if (callee == "broadcast")
         emitBroadcastComputeFn(os, fn, op0[i], "Cout",
                                std::to_string(inElems[i]),

@@ -9,7 +9,7 @@
        %K: !xern.tensor<[<"S", 16>, <"D", 16>], f32>,
        %V: !xern.tensor<[<"S", 16>, <"D", 16>], f32>,
        %W: !xern.tensor<[<"D", 16>, <"D", 16>], f32>):
-  // expected-error @+1 {{--row-tiles cannot row-replicate a graph containing attention}}
+  // expected-error @+1 {{--row-tiles cannot row-replicate a graph containing this op}}
   %a = "xern.attention"(%Q, %K, %V)
       : (!xern.tensor<[<"S", 16>, <"D", 16>], f32>,
          !xern.tensor<[<"S", 16>, <"D", 16>], f32>,

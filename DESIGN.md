@@ -551,10 +551,14 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
 - **The shape ops** — `xern.reshape`, `xern.transpose`, `xern.broadcast` —
   each lowers to a single-PE buffer transform: `@reshape` is a flat copy (a
   reshape preserves row-major order, so the only requirement is an equal
-  element count); `@transpose` is a rank-2 matrix transpose (`permutation
-  [1,0]` — higher-rank permutations are a typed error); `@broadcast` tiles
-  the input buffer over leading new axes (`result[i] = input[i % inCount]`,
+  element count); `@transpose` is an N-D permutation (rank 2–6) — the kernel
+  walks the result's coordinates with a rank-deep loop nest and re-strides
+  into the row-major input, so any valid permutation works, including the
+  attention head-split swap `[B,S,H,D] → [B,H,S,D]`; `@broadcast` tiles the
+  input buffer over leading new axes (`result[i] = input[i % inCount]`,
   valid when the input's indices are the trailing suffix of the result's).
+  A graph with any shape op is not row-replicated — the shape ops re-arrange
+  or re-stride rows, so splitting rows across PE bands would be incorrect.
 - **`xat.rope_apply`** — rotary positional encoding (rotate-half). The
   ternary op `(input, cos, sin)` lowers to a `@rope` graph-composer kernel:
   the trailing (head) dimension splits in half and each half mixes with the
@@ -603,8 +607,10 @@ S = Xf@W; Sb = S + broadcast(bias); Y = transpose(Sb)` — the three shape
 ops), `p2_rope` (`Q = X@Wq; Qr = rope(Q,cos,sin); Y = tanh(Qr) +
 silu(Q)` — RoPE and the unary activations), `p2_qkv_split`
 (`QKV = X@Wqkv; Q,K = slice(QKV); Y = concat(Q+K, K)` — slice and
-concatenate), and `p2_embedding` (`E = gather(table,ids); Y = E@W1 +
-E@W2` — an embedding lookup). All run end-to-end on the simulator.
+concatenate), `p2_embedding` (`E = gather(table,ids); Y = E@W1 +
+E@W2` — an embedding lookup), and `p2_head_split` (`Xt = transpose(X,
+[0,2,1,3]); Y = Xt@W1 + Xt@W2` — a rank-4 head-split transpose). All run
+end-to-end on the simulator.
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a
