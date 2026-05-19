@@ -526,9 +526,31 @@ The recorded intent makes the drop auditable rather than silent. Example:
 real sharded XERN dump. Honouring a shard as a within-wafer tiling hint is a
 later workstream.
 
-Real dumps also carry `xern.call` (kernel composition), `xern.unary`,
-`xern.collective` and `xern.constant`, which the flat `--xern-to-fabric`
-importer does not yet handle — separate gaps tracked outside SDY ingestion.
+**Real-dump ops — done.** Beyond the primitive compute ops, a real xernc
+dump carries four more op kinds, all now handled by `--xern-to-fabric`:
+
+- **`xern.unary`** — XERN emits an activation as one `xern.unary` op tagged
+  with an `op_kind`, not a distinct op per activation. The importer dispatches
+  on `op_kind`; `gelu` lowers to `@gelu` (the only activation with a kernel
+  template), any other kind is a typed error.
+- **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
+  cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
+  drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
+  tensor is whole, so a shape-preserving collective is folded to identity
+  (its result aliased to its operand); a shape-changing one is a typed error.
+- **`xern.constant`** — the WSE has no device-resident constant (weights
+  stream from the host), so a constant lowers like a graph input — a
+  host-ingest `fabric.dist` named `k0, k1, …` — with its value recorded on
+  the program as `xern.host_constants`.
+- **`xern.call`** — kernel composition. The callee kernel body is inlined at
+  the call site, recursively, flattening a call-structured composite (XERN's
+  `megatron_ffn` → `column_parallel`/`row_parallel` pattern) to one graph of
+  primitive ops. Compute-kernel selection unwraps the `main` driver to the
+  kernel it calls, else picks the highest-`diff_order` entry kernel.
+
+End-to-end examples: `p2_collective` (an FSDP-all-gathered weight) and
+`p2_call` (a feed-forward block written as a composite kernel,
+`ffn`→`proj_in`/`proj_out`, inlining to a gemm→gelu→gemm graph).
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
