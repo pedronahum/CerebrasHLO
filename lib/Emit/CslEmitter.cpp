@@ -906,6 +906,192 @@ FailureOr<EmitResult> emitBlockGather(ProgramOp program, RelayoutOp relayout,
   return result;
 }
 
+/// The pe.csl for an on-fabric relayout *scatter* — the gather chain run in
+/// reverse: PE 0 holds the whole tensor, sends all-but-its-own block on; each
+/// later PE receives the rest, keeps the head block (its own), forwards the
+/// tail. Topology-agnostic, like the gather body.
+std::string relayoutScatterPeCsl(StringRef name, int64_t total, int64_t slab) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO on-fabric relayout scatter — generated, do not edit.\n"
+     << "// PE 0 holds the whole tensor; each PE keeps its head block and\n"
+     << "// forwards the tail to the next snake position.\n\n"
+     << "param memcpy_params;\n"
+     << "param pe_id: i16;\n"
+     << "param recv_ext: i16;\n"
+     << "param send_ext: i16;\n"
+     << "param recv_color: color;\n"
+     << "param send_color: color;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n\n"
+     << "const send_oq = @get_output_queue(2);\n"
+     << "const recv_iq = @get_input_queue(2);\n"
+     << "const exit_task_id: local_task_id = @get_local_task_id(9);\n"
+     << "const recv_task_id: local_task_id = @get_local_task_id(10);\n"
+     << "const SLAB: i16 = " << slab << ";\n\n"
+     << "var buf = @zeros([" << total << "]f32);\n"
+     << "var buf_ptr: [*]f32 = &buf;\n\n"
+     << "fn send_next() void {\n"
+     << "  const m = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &buf[SLAB], .extent = send_ext });\n"
+     << "  const f = @get_dsd(fabout_dsd, if (@is_arch(\"wse3\")) .{\n"
+     << "              .extent = send_ext, .output_queue = send_oq\n"
+     << "            } else .{\n"
+     << "              .fabric_color = send_color, .extent = send_ext,\n"
+     << "              .output_queue = send_oq\n"
+     << "            });\n"
+     << "  @fmovs(f, m, .{ .async = true, .activate = exit_task_id });\n"
+     << "}\n\n"
+     << "fn recv_prev() void {\n"
+     << "  const m = @get_dsd(mem1d_dsd, "
+        ".{ .base_address = &buf, .extent = recv_ext });\n"
+     << "  const f = @get_dsd(fabin_dsd, "
+        ".{ .extent = recv_ext, .input_queue = recv_iq });\n"
+     << "  @fmovs(m, f, .{ .async = true, .activate = recv_task_id });\n"
+     << "}\n\n"
+     << "task recv_task() void {\n"
+     << "  if (send_ext == 0) {\n"
+     << "    sys_mod.unblock_cmd_stream();\n"
+     << "  } else {\n"
+     << "    send_next();\n"
+     << "  }\n"
+     << "}\n\n"
+     << "task exit_task() void {\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "fn main() void {\n"
+     << "  if (recv_ext == 0) {\n"
+     << "    if (send_ext == 0) {\n"
+     << "      sys_mod.unblock_cmd_stream();\n"
+     << "    } else {\n"
+     << "      send_next();\n"
+     << "    }\n"
+     << "  } else {\n"
+     << "    recv_prev();\n"
+     << "  }\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @bind_local_task(recv_task, recv_task_id);\n"
+     << "  @bind_local_task(exit_task, exit_task_id);\n"
+     << "  if (recv_ext > 0) {\n"
+     << "    @initialize_queue(recv_iq, .{ .color = recv_color });\n"
+     << "  }\n"
+     << "  if (send_ext > 0) {\n"
+     << "    @initialize_queue(send_oq,\n"
+     << "      if (@is_arch(\"wse3\")) .{ .color = send_color } else .{});\n"
+     << "  }\n"
+     << "  @export_symbol(buf_ptr, \"" << name << "\");\n"
+     << "  @export_symbol(main);\n}\n";
+  return out;
+}
+
+/// Lower a `[]` -> `[P,P]` relayout: a tensor resident on PE(0,0) is
+/// scattered, block by block, across a P×P PE tile, entirely on-fabric — the
+/// mirror of emitBlockGather. The P² PEs are chained in the same snake order;
+/// the stream flows forward (PE 0 -> 1 -> ...), each PE keeping its block.
+FailureOr<EmitResult> emitBlockScatter(ProgramOp program, RelayoutOp relayout,
+                                       DTensorType res, int P) {
+  int64_t M = res.getShape()[0], N = res.getShape()[1];
+  if (M % P != 0 || N % P != 0) {
+    relayout.emitOpError("block-scatter: M=")
+        << M << " N=" << N << " must be divisible by the grid " << P;
+    return failure();
+  }
+  int n = P * P;
+  if (n - 1 > 24) {
+    relayout.emitOpError("block-scatter needs ")
+        << (n - 1) << " hop colors, exceeding the 24-color WSE budget";
+    return failure();
+  }
+  auto dist = relayout.getSource().getDefiningOp<DistOp>();
+  if (!dist) {
+    relayout.emitOpError("relayout emitter expects the source to be a "
+                         "fabric.dist (a dist -> relayout -> collect program)");
+    return failure();
+  }
+  std::string name = dist.getName().str();
+  int64_t S = (M / P) * (N / P);
+
+  auto snake = [&](int k) -> std::pair<int, int> {
+    int r = k / P, w = k % P;
+    return {(r % 2 == 0) ? w : P - 1 - w, r};
+  };
+  // PE r receives blocks r..n-1 (PE 0 receives none) and forwards r+1..n-1.
+  auto recvExt = [&](int r) { return r == 0 ? int64_t(0) : int64_t(n - r) * S; };
+  auto sendExt = [&](int r) { return int64_t(n - 1 - r) * S; };
+
+  EmitResult result;
+  // ---- layout.csl: the snake, the stream flowing forward ----
+  {
+    llvm::raw_string_ostream os(result.layoutCsl);
+    os << "// CerebrasHLO on-fabric block scatter ([] -> [" << P << "," << P
+       << "]) layout — generated.\n"
+       << "// X[" << M << "," << N << "] resident on PE(0,0) is scattered "
+       << "block by block along the snake across the P×P tile.\n";
+    for (int j = 0; j < n - 1; ++j)
+      os << "const c" << j << ": color = @get_color(" << j << ");\n";
+    os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
+          ".{ .width = "
+       << P << ", .height = " << P << " });\n\n"
+       << "layout {\n  @set_rectangle(" << P << ", " << P << ");\n";
+    for (int k = 0; k < n; ++k) {
+      auto [col, row] = snake(k);
+      int rc = k > 0 ? k - 1 : 0;     // recv colour c_{k-1} (PE 0 receives none)
+      int sc = k < n - 1 ? k : 0;     // send colour c_k (PE n-1 sends none)
+      os << "  @set_tile_code(" << col << ", " << row << ", \"pe.csl\", .{\n"
+         << "    .memcpy_params = memcpy.get_params(" << col << "),\n"
+         << "    .pe_id = " << k << ", .recv_ext = " << recvExt(k)
+         << ", .send_ext = " << sendExt(k) << ",\n"
+         << "    .recv_color = c" << rc << ", .send_color = c" << sc
+         << ",\n  });\n";
+    }
+    // hop j carries snake-j's stream forward to snake-(j+1).
+    for (int j = 0; j < n - 1; ++j) {
+      auto [c0, r0] = snake(j);
+      auto [c1, r1] = snake(j + 1);
+      const char *txJ, *rxJ1;
+      if (r0 == r1) {
+        bool eastOfJ = c1 > c0; // snake-(j+1) east of snake-j
+        txJ = eastOfJ ? "EAST" : "WEST";
+        rxJ1 = eastOfJ ? "WEST" : "EAST";
+      } else {
+        txJ = "SOUTH"; // snake-(j+1) is the row below
+        rxJ1 = "NORTH";
+      }
+      os << "  @set_color_config(" << c0 << ", " << r0 << ", c" << j
+         << ", .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ " << txJ
+         << " } } });\n"
+         << "  @set_color_config(" << c1 << ", " << r1 << ", c" << j
+         << ", .{ .routes = .{ .rx = .{ " << rxJ1 << " }, .tx = .{ RAMP } } });"
+            "\n";
+    }
+    os << "  @export_name(\"" << name << "\", [*]f32, true);\n"
+       << "  @export_name(\"main\", fn()void);\n}\n";
+  }
+  result.peCsl = relayoutScatterPeCsl(name, M * N, S);
+  // ---- manifest.json: X resident on PE 0; result block-distributed ----
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"block_scatter\",\n"
+       << "  \"launch\": \"main\",\n  \"cslc_params\": \"\",\n"
+       << "  \"fabric_dims\": [" << (P + 9) << ", " << (P + 9) << "],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n  \"grid\": " << P << ",\n"
+       << "  \"inputs\": [\n    { \"name\": \"" << name << "\", \"shape\": ["
+       << M << ", " << N << "], \"dtype\": \"f32\", \"pe\": [0, 0] }\n"
+       << "  ],\n  \"outputs\": [\n    { \"name\": \"" << name
+       << "\", \"shape\": [" << M << ", " << N
+       << "], \"dtype\": \"f32\", \"tiling\": \"blocks\" }\n  ]\n}\n";
+  }
+  result.sourcemapJson =
+      std::string("{\n  \"entries\": [\n    { \"file\": \"pe.csl\", "
+                  "\"line\": 1, \"fabric_op\": \"fabric.relayout\", "
+                  "\"fabric_loc\": \"") +
+      jsonEscape(locStr(relayout)) + "\", \"detail\": \"on-fabric block "
+                                     "scatter [] -> [" +
+      std::to_string(P) + "," + std::to_string(P) + "]\" }\n  ]\n}\n";
+  return result;
+}
+
 /// Lower a `fabric.relayout` that re-shards a dtensor on the fabric — the
 /// last §17.5-step-5 increment. A standalone `dist -> relayout -> collect`
 /// program whose relayout takes a `[T,1]` row-sharded tensor to an unsharded
@@ -919,11 +1105,16 @@ FailureOr<EmitResult> emitRelayoutKernel(ProgramOp program,
                                          RelayoutOp relayout) {
   auto src = dyn_cast<DTensorType>(relayout.getSource().getType());
   auto res = dyn_cast<DTensorType>(relayout.getResult().getType());
-  // A `[P,P]` block-distributed source gathered to `[]` — the 2-D path.
+  // The 2-D paths: a `[P,P]` block-distributed source gathered to `[]`, or
+  // an unsharded source scattered to `[P,P]`.
   if (src && res && src.getElementType().isF32() &&
       blockShardFactor(src) && rowShardFactor(res) == 0 &&
       blockShardFactor(res) == 0)
     return emitBlockGather(program, relayout, src, blockShardFactor(src));
+  if (src && res && src.getElementType().isF32() &&
+      blockShardFactor(res) && rowShardFactor(src) == 0 &&
+      blockShardFactor(src) == 0)
+    return emitBlockScatter(program, relayout, res, blockShardFactor(res));
   int T = src ? rowShardFactor(src) : 0;
   if (!src || !res || src.getShape().size() != 2 ||
       !src.getElementType().isF32() || T < 2 || rowShardFactor(res) != 0) {

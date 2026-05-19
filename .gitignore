@@ -150,3 +150,6 @@ examples/p2_auto_layout/*.fabric.mlir
 
 # 2-D block-relayout example: generated CSL
 examples/p2_block_relayout/csl/
+
+# 2-D block-scatter example: generated CSL
+examples/p2_block_scatter/csl/
