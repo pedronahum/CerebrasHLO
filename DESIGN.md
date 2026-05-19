@@ -656,9 +656,18 @@ containing attention is a typed error, since attention couples rows (a
 batch-aware split is a later increment). `examples/p2_row_tiled` runs a
 matmul→rmsnorm graph across 4 PE bands.
 
-`P` and `T` are supplied explicitly today; driving them automatically from
-layout assignment and the SDY sharding intent — and 2-D spatial *stages*
-inside a composed graph — is the workstream from here.
+**Automatic layout selection.** `P` and `T` are no longer flags — the front
+door re-decides the layout from the problem dimensions (§17.2): a standalone
+matmul large enough to be worth it gets a P×P SUMMA rectangle, a composed
+graph gets row-replicated across T bands, with `P`/`T` the largest factor
+leaving each PE a ≥16-wide slab of work (below that the overhead dominates,
+so a small program stays single-PE — no existing example is disturbed).
+`--gemm-grid` / `--row-tiles` are overrides. `examples/p2_auto_layout` is a
+64-row FFN that auto-row-replicates with no flag.
+
+From here: the SDY sharding intent as an extra layout hint, and 2-D spatial
+*stages* inside a composed graph (a P×P GEMM stage in a route DAG, §17's
+inter-tile routing — the remaining hard part).
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
