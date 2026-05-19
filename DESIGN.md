@@ -616,8 +616,12 @@ the `epsilon` rides onto the kernel. `examples/p2_layernorm` runs XERN's
 single-PE `@linear` kernel, `Y = activation(A @ W + bias)` — a 3-operand
 fused matmul whose 1-D bias broadcasts over the rows in the gemm epilogue
 (`activation_kind` carried onto the kernel; `none`/`gelu`). `examples/p2_linear`
-runs XERN's `42_fused_matmul_smoke`. Still to come: `xat.fused_swiglu`,
-`xat.fused_attention` (4-D) and `xat.fused_attention_masked`.
+runs XERN's `42_fused_matmul_smoke`. Then **`xat.fused_swiglu`** → a new
+single-PE `@swiglu` kernel — 4 operands (X and three weight matrices),
+`Y = (silu(X@W_gate) · (X@W_up)) @ W_down`, the two projection stages fused
+through a `[B*I]` intermediate. `examples/p2_swiglu` runs XERN's
+`43_fused_swiglu_smoke`. Still to come: `xat.fused_attention` (4-D) and
+`xat.fused_attention_masked`.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
