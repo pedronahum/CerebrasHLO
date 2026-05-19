@@ -569,6 +569,20 @@ concrete — a deployment fixes batch/seq/hidden — so the flag is for genuinel
 polymorphic library/demo dumps. The longer-term ideal is a `xernc`
 shape-binding option, so XERN's type checker validates the bound shapes.)
 
+**Batched contracts.** A transformer activation is N-D — `[Batch, Seq, Dim]`
+— but a CSL kernel is 2-D. A tensor with batched leading dimensions collapses
+to `[prod(leading), last]`: a contract or elementwise op on it is the same op
+on that 2-D view, the row-major element order unchanged (a free reshape). So
+`[Batch,Seq,Dim] @ [Dim,Hidden]` lowers to a 2-D `[Batch*Seq,Dim] @
+[Dim,Hidden]` gemm. A `xern.contract` is validated as a batched matmul — a
+single contracted index that is operand 0's trailing index and 2-D operand
+1's leading index; a leading-index contraction (a backward-pass weight
+gradient) or a non-2-D weight is a typed error, not a silent miscompile.
+
+With this, the front door handles a real, unmodified xernc dump of XERN's
+`14_megatron_tp` — shape-polymorphic, call-structured, SDY-sharded *and*
+batched. `examples/p2_megatron` runs it end to end on the simulator.
+
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
 
