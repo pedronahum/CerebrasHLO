@@ -620,8 +620,15 @@ runs XERN's `42_fused_matmul_smoke`. Then **`xat.fused_swiglu`** → a new
 single-PE `@swiglu` kernel — 4 operands (X and three weight matrices),
 `Y = (silu(X@W_gate) · (X@W_up)) @ W_down`, the two projection stages fused
 through a `[B*I]` intermediate. `examples/p2_swiglu` runs XERN's
-`43_fused_swiglu_smoke`. Still to come: `xat.fused_attention` (4-D) and
-`xat.fused_attention_masked`.
+`43_fused_swiglu_smoke`. Then **4-D attention**: XERN's forward attention
+kernel is the decomposed triple on 4-D `[Batch,Seq,Heads,HeadDim]` tensors.
+Attention is independent per (batch × head), but a `(batch,head)` slice is
+strided in that layout, so the front door extends the stage-1b strip to rank
+4 — `T = Batch*Heads` slabs — and tags the kernel `xat.batch_heads`; the
+runtime transposes Q/K/V to a contiguous `[Batch,Heads,Seq,HeadDim]` batch
+before the slab distribute. `examples/p2_fused_attention` runs XERN's
+`01_attention` end to end. Still to come: `xat.fused_attention_masked`
+(4-D attention + a causal mask).
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
