@@ -674,9 +674,14 @@ linear gather chain as the 1×T strip relayout, only the colour routes differ.
 `examples/p2_block_relayout` runs a 4×4-tile gather on-fabric. P²−1 hop
 colours bound it to P ≤ 5 (a two-phase gather lifts that).
 
-From here: the `[] → [P,P]` scatter, then a spatial GEMM stage inside a
-composed graph bracketed by these relayouts; and the SDY sharding intent as
-an extra layout hint.
+The mirror — **slice 1b**, the `[] → [P,P]` scatter — streams a tensor from
+PE(0,0) block by block along the same snake; `examples/p2_block_scatter` runs
+it. With both, a tensor moves on-fabric in either direction between a single
+PE and a P×P block tile — the routing primitive a spatial stage needs.
+
+From here: slice 2 — a spatial GEMM stage inside a composed graph, bracketed
+by these scatter/gather relayouts; then slice 3 (stages stay distributed);
+and the SDY sharding intent as an extra layout hint.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
