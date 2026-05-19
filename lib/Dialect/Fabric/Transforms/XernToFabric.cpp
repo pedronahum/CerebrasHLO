@@ -65,16 +65,16 @@
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
 //
-// Spatial lowering. With `--gemm-grid=P`, a standalone matmul (the whole
-// compute kernel is one `xern.contract`) is emitted on a PxP PE rectangle
-// running the SUMMA template — the wafer-scale path — rather than a scalar
-// single-PE kernel. M, K and N must be divisible by P.
-//
-// With `--row-tiles=T`, a composed (multi-op) graph is row-replicated: every
-// activation dtensor gains a `shard [T,1]` layout and the §17 composer spreads
-// the whole graph across T independent PE bands, each running it on rows/T
-// rows (weights replicated onto every band, intermediates on-fabric within a
-// band). This is batch parallelism — how the WSE scales.
+// Spatial lowering — automatic. The layout is re-decided here from the
+// problem dimensions (DESIGN.md §17.2): a standalone matmul large enough to
+// be worth it is emitted on a PxP PE rectangle running the SUMMA template
+// rather than a scalar single-PE kernel; a composed (multi-op) graph is
+// row-replicated — every activation dtensor gains a `shard [T,1]` layout and
+// the §17 composer spreads the whole graph across T independent PE bands,
+// each running it on rows/T rows (weights replicated, intermediates on-fabric
+// within a band — batch parallelism, how the WSE scales). P and T are
+// auto-selected (largest factor leaving each PE a >=16-wide slab of work);
+// `--gemm-grid` / `--row-tiles` override them.
 //
 // Monomorphisation. A CSL kernel is fixed-size, so every named tensor index
 // needs a concrete size. A dump from a program with a concrete entry point
@@ -122,6 +122,7 @@
 #include "llvm/ADT/StringExtras.h"
 
 #include <algorithm>
+#include <numeric>
 
 using namespace mlir;
 
@@ -197,6 +198,36 @@ bool rowActivationOperand(StringRef callee, unsigned idx) {
   if (idx == 0)
     return true;
   return callee == "add" && idx == 1;
+}
+
+/// Auto layout selection (DESIGN.md §17.2 — the layout is re-decided here,
+/// from the problem dimensions). A worthwhile spatial split leaves each PE a
+/// real slab of work; below `kMinTile` the SUMMA / routing overhead dominates
+/// (the bench learnings). `kGridCap` bounds the rectangle.
+constexpr int64_t kMinTile = 16;
+constexpr int64_t kGridCap = 8;
+
+/// The square SUMMA grid for a standalone M×K×N matmul: the largest P
+/// (2..kGridCap) dividing all three dims with every per-PE tile >= kMinTile;
+/// 1 = single-PE (not worth a spatial GEMM).
+int64_t autoGemmGrid(int64_t M, int64_t K, int64_t N) {
+  int64_t g = std::gcd(std::gcd(M, K), N), best = 1;
+  for (int64_t p = 2; p <= kGridCap; ++p)
+    if (g % p == 0 && M / p >= kMinTile && K / p >= kMinTile &&
+        N / p >= kMinTile)
+      best = p;
+  return best;
+}
+
+/// The row-replication factor for a composed graph: the largest T
+/// (2..kGridCap) dividing the leading dimension M with each band >= kMinTile
+/// rows; 1 = a single band (not worth row-replicating).
+int64_t autoRowTiles(int64_t M) {
+  int64_t best = 1;
+  for (int64_t t = 2; t <= kGridCap; ++t)
+    if (M % t == 0 && M / t >= kMinTile)
+      best = t;
+  return best;
 }
 
 /// How XERN's `arg_shardings` `kind` classifies a mesh axis: an `fsdp` axis is
@@ -713,47 +744,66 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       return DTensorType::get(ctx, t.getElementType(), shape, /*layout=*/{});
     };
 
+    // The effective row-replication factor T (DESIGN.md §17.2 — the layout is
+    // re-decided here, from the problem dimensions). Only a composed multi-op
+    // graph row-replicates; a standalone op uses the spatial / single-PE
+    // path. `--row-tiles` overrides; otherwise T is auto-selected — the
+    // largest factor (<=8) of the leading dimension leaving each band a
+    // worthwhile slab (>=16 rows). Attention couples rows, so a graph with
+    // attention is not row-replicated (an explicit `--row-tiles` is an error;
+    // the auto path simply leaves it single-band).
+    int64_t rowT = 0;
+    if (ops.size() > 1) {
+      Operation *attnOp = nullptr;
+      for (Operation *o : ops)
+        if (calleeFor(o) == "attention")
+          attnOp = o;
+      if (rowTiles > 1) {
+        if (attnOp) {
+          attnOp->emitError("P2 importer: --row-tiles cannot row-replicate "
+                            "a graph containing attention — attention "
+                            "couples rows");
+          return signalPassFailure();
+        }
+        rowT = rowTiles;
+      } else if (!attnOp) {
+        int64_t M = dtensor(cast<xern::TensorType>(
+                                ops[0]->getResult(0).getType()))
+                        .getShape()[0];
+        rowT = autoRowTiles(M);
+      }
+    }
+
     // The row-sharded dtensor for a Xern tensor — the same collapsed shape
-    // with a `shard [rowTiles,1,...]` layout, so the §17 composer
-    // row-replicates the graph across `rowTiles` PE bands (DESIGN.md §17.5).
+    // with a `shard [T,1,...]` layout, so the §17 composer row-replicates
+    // the graph across T PE bands (DESIGN.md §17.5).
     auto dtensorRow = [&](xern::TensorType t) {
       DTensorType d = dtensor(t);
       SmallVector<int64_t> layout(d.getShape().size(), 1);
       if (!layout.empty())
-        layout[0] = rowTiles;
+        layout[0] = rowT;
       return DTensorType::get(ctx, d.getElementType(), d.getShape(), layout);
     };
 
-    // Row replication is requested (`--row-tiles=T`) only for a composed
-    // multi-op graph; a standalone op uses the dedicated row-tiled / spatial
-    // paths. Every activation's leading dimension must divide T.
-    bool rowTile = rowTiles > 1 && ops.size() > 1;
+    // Every activation's leading dimension must divide T (auto-T satisfies
+    // this by construction; an explicit `--row-tiles` may not).
+    bool rowTile = rowT > 1;
     if (rowTile) {
-      // Row replication splits the leading dimension T ways and runs each
-      // band independently — correct only for a row-wise graph. Attention
-      // couples rows (a query attends across the sequence), so a graph with
-      // attention cannot be row-replicated without batch-aware splitting.
-      for (Operation *o : ops)
-        if (calleeFor(o) == "attention") {
-          o->emitError("P2 importer: --row-tiles cannot row-replicate a "
-                       "graph containing attention — attention couples rows");
-          return signalPassFailure();
-        }
       auto divides = [&](xern::TensorType t) {
-        return dtensor(t).getShape()[0] % rowTiles == 0;
+        return dtensor(t).getShape()[0] % rowT == 0;
       };
       for (Operation *o : ops) {
         StringRef callee = calleeFor(o);
         if (!divides(cast<xern::TensorType>(o->getResult(0).getType()))) {
-          o->emitError("P2 importer: --row-tiles=")
-              << rowTiles << " does not divide this op's row count";
+          o->emitError("P2 importer: row-tile factor ")
+              << rowT << " does not divide this op's row count";
           return signalPassFailure();
         }
         for (auto [i, v] : llvm::enumerate(o->getOperands()))
           if (rowActivationOperand(callee, i) &&
               !divides(cast<xern::TensorType>(resolve(v).getType()))) {
-            o->emitError("P2 importer: --row-tiles=")
-                << rowTiles << " does not divide an activation's row count";
+            o->emitError("P2 importer: row-tile factor ")
+                << rowT << " does not divide an activation's row count";
             return signalPassFailure();
           }
       }
@@ -781,32 +831,43 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     b.setInsertionPointToStart(module.getBody());
     int numOps = static_cast<int>(ops.size());
 
-    // Spatial GEMM (DESIGN.md §6, §17). With `--gemm-grid=P`, a *standalone*
-    // matmul — the whole compute kernel is one `xern.contract` — is emitted
-    // on a PxP PE rectangle running the SUMMA template, rather than a scalar
-    // single-PE kernel. M, K and N must be divisible by P (f32 only).
+    // Spatial GEMM (DESIGN.md §6, §17). A *standalone* matmul — the whole
+    // compute kernel is one `xern.contract` — is emitted on a PxP PE
+    // rectangle running the SUMMA template rather than a scalar single-PE
+    // kernel. P is auto-selected from M, K, N (the layout is re-decided here,
+    // §17.2); `--gemm-grid=P` overrides it. M, K and N must divide P (f32).
     int64_t spatialP = 0;
-    if (gemmGrid > 1 && ops.size() == 1 && calleeFor(ops[0]) == "gemm") {
+    if (ops.size() == 1 && calleeFor(ops[0]) == "gemm") {
       Operation *g = ops[0];
       DTensorType lhs =
           dtensor(cast<xern::TensorType>(g->getOperand(0).getType()));
       DTensorType res =
           dtensor(cast<xern::TensorType>(g->getResult(0).getType()));
-      int64_t P = gemmGrid;
-      if (lhs.getShape().size() != 2 || res.getShape().size() != 2 ||
-          !lhs.getElementType().isF32()) {
-        g->emitError("P2 importer: --gemm-grid: a spatial GEMM is f32 2-D "
-                     "only");
-        return signalPassFailure();
+      bool f32_2d = lhs.getShape().size() == 2 && res.getShape().size() == 2 &&
+                    lhs.getElementType().isF32();
+      if (!f32_2d) {
+        if (gemmGrid > 1) {
+          g->emitError("P2 importer: --gemm-grid: a spatial GEMM is f32 2-D "
+                       "only");
+          return signalPassFailure();
+        }
+      } else {
+        int64_t M = res.getShape()[0], K = lhs.getShape()[1],
+                N = res.getShape()[1];
+        if (gemmGrid > 1) { // explicit override
+          if (M % gemmGrid || K % gemmGrid || N % gemmGrid) {
+            g->emitError("P2 importer: --gemm-grid=")
+                << gemmGrid << " does not divide M=" << M << " K=" << K
+                << " N=" << N;
+            return signalPassFailure();
+          }
+          spatialP = gemmGrid;
+        } else { // auto
+          int64_t P = autoGemmGrid(M, K, N);
+          if (P > 1)
+            spatialP = P;
+        }
       }
-      int64_t M = res.getShape()[0], K = lhs.getShape()[1],
-              N = res.getShape()[1];
-      if (M % P || K % P || N % P) {
-        g->emitError("P2 importer: --gemm-grid=")
-            << P << " does not divide M=" << M << " K=" << K << " N=" << N;
-        return signalPassFailure();
-      }
-      spatialP = P;
     }
 
     int64_t fabW = numOps + 12, fabH = 3;

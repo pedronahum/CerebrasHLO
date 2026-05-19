@@ -23,12 +23,13 @@ def XernToFabric : Pass<"xern-to-fabric", "::mlir::ModuleOp"> {
            "a comma-separated list of Name=Size pairs. Required when a dump "
            "carries shape-polymorphic (dynamic, size -1) indices.">,
     Option<"gemmGrid", "gemm-grid", "unsigned", /*default=*/"0",
-           "Emit a standalone matmul as a spatial SUMMA GEMM on a PxP PE "
-           "rectangle (0 = single-PE). M, K and N must be divisible by P.">,
+           "Override the spatial SUMMA grid for a standalone matmul (PxP PE "
+           "rectangle). 0 = auto-select P from M, K, N. M, K, N must divide "
+           "P.">,
     Option<"rowTiles", "row-tiles", "unsigned", /*default=*/"0",
-           "Row-replicate a composed (multi-op) graph across T PE bands: "
-           "every activation is shard [T,1] (0 = single band). Each "
-           "activation's leading dimension must be divisible by T.">,
+           "Override the row-replication factor for a composed (multi-op) "
+           "graph (T PE bands, every activation shard [T,1]). 0 = auto-select "
+           "T from the leading dimension. The leading dim must divide T.">,
   ];
 }
 
