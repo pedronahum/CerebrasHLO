@@ -7,10 +7,16 @@
 // Route insertion and the composer then turn that into composed on-fabric CSL.
 //
 // Supported Xern ops (operand order preserved):
-//   xern.contract  -> @gemm       (2 operands)
-//   xern.rmsnorm   -> @rmsnorm    (2 operands)
-//   xern.add       -> @add        (2 operands)
-//   xern.attention -> @attention  (3 operands)
+//   xern.contract           -> @gemm       (2 operands)
+//   xern.rmsnorm            -> @rmsnorm    (2 operands)
+//   xern.add                -> @add        (2 operands)
+//   xern.gelu               -> @gelu       (1 operand)
+//   xern.unary{op_kind=gelu} -> @gelu      (1 operand)
+//   xern.attention          -> @attention  (3 operands)
+//
+// XERN emits activations as a single `xern.unary` op tagged with an `op_kind`
+// (`gelu`, ...), not a distinct op per activation; the importer dispatches on
+// `op_kind`. `gelu` is the only activation with a kernel template today.
 //
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
@@ -62,8 +68,23 @@ SmallVector<int64_t> staticShape(xern::TensorType t) {
   return shape;
 }
 
+/// An attribute of a generically-parsed Xern op — looked up in both the
+/// `<{...}>` properties and the trailing discardable dictionary, since which
+/// one a given attribute lands in depends on whether the op was registered.
+Attribute opAttr(Operation *op, StringRef name) {
+  if (Attribute a = op->getDiscardableAttr(name))
+    return a;
+  if (auto props =
+          dyn_cast_or_null<DictionaryAttr>(op->getPropertiesAsAttribute()))
+    return props.get(name);
+  return {};
+}
+
 /// The Fabric kernel a Xern op lowers to, or "" if the op is unsupported.
-StringRef calleeFor(StringRef xernName) {
+/// `xern.unary` is dispatched on its `op_kind` — XERN emits activations as a
+/// single `xern.unary` op, not a per-activation op.
+StringRef calleeFor(Operation *op) {
+  StringRef xernName = op->getName().getStringRef();
   if (xernName == "xern.contract")
     return "gemm";
   if (xernName == "xern.rmsnorm")
@@ -74,6 +95,12 @@ StringRef calleeFor(StringRef xernName) {
     return "gelu";
   if (xernName == "xern.attention")
     return "attention";
+  if (xernName == "xern.unary") {
+    auto kind = dyn_cast_or_null<StringAttr>(opAttr(op, "op_kind"));
+    if (kind && kind.getValue() == "gelu")
+      return "gelu"; // the only activation with a kernel template
+    return "";
+  }
   return "";
 }
 
@@ -92,18 +119,6 @@ unsigned arityFor(StringRef callee) {
 /// (DESIGN.md §10 — the mapping is semantic, not mechanical).
 StringRef classifyKind(StringRef kind) {
   return kind == "fsdp" ? "data_parallel" : "tensor_parallel";
-}
-
-/// An attribute of a generically-parsed `xern.kernel` — looked up in both the
-/// `<{...}>` properties and the trailing discardable dictionary, since which
-/// one carries `arg_shardings` depends on whether the op was registered.
-Attribute kernelAttr(Operation *op, StringRef name) {
-  if (Attribute a = op->getDiscardableAttr(name))
-    return a;
-  if (auto props = dyn_cast_or_null<DictionaryAttr>(
-          op->getPropertiesAsAttribute()))
-    return props.get(name);
-  return {};
 }
 
 struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
@@ -163,11 +178,17 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
 
     // Validate every op: a known kernel, the right arity, all-tensor operands.
     for (Operation *o : ops) {
-      StringRef callee = calleeFor(o->getName().getStringRef());
+      StringRef callee = calleeFor(o);
       if (callee.empty()) {
-        o->emitError("P2 importer: unsupported Xern op '")
-            << o->getName().getStringRef()
-            << "' (expected contract/rmsnorm/add/attention)";
+        StringRef xn = o->getName().getStringRef();
+        if (xn == "xern.unary") {
+          auto kind = dyn_cast_or_null<StringAttr>(opAttr(o, "op_kind"));
+          o->emitError("P2 importer: unsupported xern.unary op_kind '")
+              << (kind ? kind.getValue() : "?") << "' (only gelu has a kernel)";
+        } else {
+          o->emitError("P2 importer: unsupported Xern op '")
+              << xn << "' (expected contract/rmsnorm/add/gelu/unary/attention)";
+        }
         return signalPassFailure();
       }
       unsigned arity = arityFor(callee);
@@ -218,7 +239,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     // Lower each Xern op to a rectangle; thread results across rectangles.
     DenseMap<Value, Value> rectResult; // xern op result -> fabric rect result
     for (Operation *o : ops) {
-      StringRef callee = calleeFor(o->getName().getStringRef());
+      StringRef callee = calleeFor(o);
       DTensorType resDt =
           dtensor(cast<xern::TensorType>(o->getResult(0).getType()));
       bool isOut = o->getResult(0) == returnedVal;
@@ -259,7 +280,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     // The layout itself stays unsharded — CerebrasHLO re-decides it; the
     // record exists so the deliberate drop is auditable, not silent.
     if (auto argShardings =
-            dyn_cast_or_null<ArrayAttr>(kernelAttr(kernelOp, "arg_shardings"))) {
+            dyn_cast_or_null<ArrayAttr>(opAttr(kernelOp, "arg_shardings"))) {
       // The SDY meshes, by symbol name, for axis sizes (the shard factor).
       DenseMap<StringRef, sdy::MeshAttr> meshes;
       for (Operation &op : *module.getBody()) {
