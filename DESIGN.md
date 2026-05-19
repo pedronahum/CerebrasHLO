@@ -665,9 +665,18 @@ so a small program stays single-PE — no existing example is disturbed).
 `--gemm-grid` / `--row-tiles` are overrides. `examples/p2_auto_layout` is a
 64-row FFN that auto-row-replicates with no flag.
 
-From here: the SDY sharding intent as an extra layout hint, and 2-D spatial
-*stages* inside a composed graph (a P×P GEMM stage in a route DAG, §17's
-inter-tile routing — the remaining hard part).
+**2-D spatial stages — slice 1.** A P×P GEMM stage inside a composed graph
+needs to route an intermediate between PE *tiles*, not single PEs — §17's
+remaining hard part. The first slice is the **2-D on-fabric relayout**: a
+tensor block-distributed `shard [P,P]` over a P×P tile is gathered onto
+PE(0,0) by chaining the P² PEs in boustrophedon (snake) order — the same
+linear gather chain as the 1×T strip relayout, only the colour routes differ.
+`examples/p2_block_relayout` runs a 4×4-tile gather on-fabric. P²−1 hop
+colours bound it to P ≤ 5 (a two-phase gather lifts that).
+
+From here: the `[] → [P,P]` scatter, then a spatial GEMM stage inside a
+composed graph bracketed by these relayouts; and the SDY sharding intent as
+an extra layout hint.
 
 **XERN-side hook.** XERN gains a thin `--device cerebras` path that dumps the
 intercepted module and invokes CerebrasHLO's runtime instead of XLA/PjRt.
