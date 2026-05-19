@@ -15,9 +15,9 @@
 // MANIFEST: "name": "X", "shape": [64, 16], "dtype": "f32", "tiling": "rows"
 // MANIFEST: "name": "X", "shape": [64, 16], "dtype": "f32", "pe": [0, 0]
 
-// Each PE appends the eastern slabs after its own and forwards the lot west.
-// PE: fn send_west() void
-// PE: fn recv_east() void
+// Each PE appends the slabs it receives after its own and forwards the lot.
+// PE: fn send_prev() void
+// PE: fn recv_next() void
 
 // 4 PEs on a 1x4 strip, 3 westward hop colors.
 // LAYOUT: @set_rectangle(4, 1)

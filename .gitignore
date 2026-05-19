@@ -147,3 +147,6 @@ examples/p2_row_tiled/*.fabric.mlir
 # auto-layout P2 example: generated CSL and lowered IR
 examples/p2_auto_layout/csl/
 examples/p2_auto_layout/*.fabric.mlir
+
+# 2-D block-relayout example: generated CSL
+examples/p2_block_relayout/csl/
