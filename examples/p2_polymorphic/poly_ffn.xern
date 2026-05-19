@@ -1,0 +1,27 @@
+-- poly_ffn.xern -- a shape-polymorphic feed-forward block: kernel definitions
+-- only, with no concrete entry point, so the xernc dump leaves every tensor
+-- index dynamic (size -1). The CerebrasHLO front door monomorphises it by
+-- binding the index names with --index-sizes.
+--
+-- This is XERN's megatron column-parallel -> row-parallel FFN pattern, with
+-- 2-D activations so it lowers to the gemm/gelu kernel templates.
+
+index Batch  : B_dim
+index Dim    : D_dim
+index Hidden : H_dim
+
+kernel column_parallel(x: f32[Batch, Dim], W: f32[Dim, Hidden])
+    -> f32[Batch, Hidden] {
+    x * W
+}
+
+kernel row_parallel(h: f32[Batch, Hidden], W: f32[Hidden, Dim])
+    -> f32[Batch, Dim] {
+    h * W
+}
+
+kernel megatron_ffn(x: f32[Batch, Dim], W1: f32[Dim, Hidden],
+                    W2: f32[Hidden, Dim]) -> f32[Batch, Dim] {
+    let h = gelu(column_parallel(x, W1))
+    row_parallel(h, W2)
+}

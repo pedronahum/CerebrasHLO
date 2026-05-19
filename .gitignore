@@ -99,3 +99,7 @@ examples/p2_collective/*.fabric.mlir
 # kernel-composition P2 example: generated CSL and lowered IR
 examples/p2_call/csl/
 examples/p2_call/*.fabric.mlir
+
+# shape-polymorphic P2 example: generated CSL and lowered IR
+examples/p2_polymorphic/csl/
+examples/p2_polymorphic/*.fabric.mlir

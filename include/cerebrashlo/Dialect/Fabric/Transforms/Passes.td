@@ -7,11 +7,22 @@ def XernToFabric : Pass<"xern-to-fabric", "::mlir::ModuleOp"> {
   let summary = "Import Xern MLIR into the Fabric dialect (P2 front door).";
   let description = [{
     Translates a Xern MLIR module — consumed as a textual interchange format
-    (DESIGN.md §10, D12) — into a Fabric program. P2 recognizes a single
-    `xern.contract` matmul kernel and lowers it to a `fabric.kernel @gemm` on a
-    1x1 rectangle.
+    (DESIGN.md §10, D12) — into a Fabric program: each Xern compute op becomes
+    a `fabric.kernel` on a rectangle, threaded into a graph.
+
+    A CSL kernel is monomorphic, so every tensor index must have a concrete
+    size. A dump produced from a program with a concrete entry point is
+    already concrete; a shape-polymorphic dump (XERN named indices left
+    dynamic, size -1) needs `--index-sizes` to bind each free index name to
+    its deployment size, e.g. `index-sizes=Batch=8,Seq=512,Hidden=2048`.
   }];
   let dependentDialects = ["::cerebrashlo::fabric::FabricDialect"];
+  let options = [
+    Option<"indexSizes", "index-sizes", "std::string", /*default=*/"\"\"",
+           "Bind named tensor indices to concrete sizes (monomorphisation): "
+           "a comma-separated list of Name=Size pairs. Required when a dump "
+           "carries shape-polymorphic (dynamic, size -1) indices.">,
+  ];
 }
 
 def FabricRouteInsertion

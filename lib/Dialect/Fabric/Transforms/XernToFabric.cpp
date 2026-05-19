@@ -35,7 +35,14 @@
 // A graph input (a `xern.kernel` block argument) becomes a `fabric.dist` in
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
-// Named indices collapse to static shapes.
+//
+// Monomorphisation. A CSL kernel is fixed-size, so every named tensor index
+// needs a concrete size. A dump from a program with a concrete entry point
+// already carries them; a shape-polymorphic dump (XERN named indices left
+// dynamic, size -1) is bound by the `--index-sizes=Name=Size,...` option.
+// Indices resolve by name — one size per name program-wide — so the flag and
+// any dump-concrete sizes must agree, and an unbound dynamic index is a typed
+// error naming it.
 //
 // SDY ingestion (DESIGN.md §10). A real XERN dump keeps the full `sdy.mesh`
 // op and the SDY sharding attributes — XERN feeds many backends and never
@@ -64,6 +71,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 
@@ -76,14 +84,6 @@ namespace fabric {
 #include "cerebrashlo/Dialect/Fabric/Transforms/Passes.h.inc"
 
 namespace {
-
-/// The static shape of a named-index Xern tensor (named indices -> sizes).
-SmallVector<int64_t> staticShape(xern::TensorType t) {
-  SmallVector<int64_t> shape;
-  for (xern::IndexAttr idx : t.getIndices())
-    shape.push_back(idx.getSize());
-  return shape;
-}
 
 /// An attribute of a generically-parsed Xern op — looked up in both the
 /// `<{...}>` properties and the trailing discardable dictionary, since which
@@ -171,6 +171,8 @@ void inlineXernCall(Operation *call, Operation *target) {
 }
 
 struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
+  using impl::XernToFabricBase<XernToFabricPass>::XernToFabricBase;
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *ctx = module.getContext();
@@ -300,6 +302,102 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       }
     }
 
+    // Monomorphisation. A CSL kernel is fixed-size, so every tensor index
+    // needs a concrete size. A dump produced from a program with a concrete
+    // entry already carries them; a shape-polymorphic dump (XERN named
+    // indices left dynamic, size -1) is bound here from `--index-sizes`.
+    // Indices resolve by *name* — a name carries one size across the whole
+    // program — so dump-concrete sizes and flag values must agree.
+    DenseMap<StringRef, int64_t> indexBinding;
+    auto bindIndex = [&](StringRef name, int64_t size, Operation *site,
+                         StringRef src) -> LogicalResult {
+      auto it = indexBinding.find(name);
+      if (it != indexBinding.end() && it->second != size) {
+        (site ? site->emitError() : module.emitError())
+            << "P2 importer: tensor index '" << name
+            << "' has conflicting sizes " << it->second << " and " << size
+            << " (" << src << ")";
+        return failure();
+      }
+      indexBinding[name] = size;
+      return success();
+    };
+    // 1. the --index-sizes flag: a comma-separated list of Name=Size.
+    {
+      SmallVector<StringRef> entries;
+      StringRef(indexSizes).split(entries, ',', /*MaxSplit=*/-1,
+                                  /*KeepEmpty=*/false);
+      for (StringRef e : entries) {
+        auto [name, sizeStr] = e.split('=');
+        int64_t size = 0;
+        if (name.trim().empty() || sizeStr.trim().getAsInteger(10, size) ||
+            size <= 0) {
+          module.emitError("P2 importer: bad --index-sizes entry '")
+              << e << "' (expected Name=PositiveInteger)";
+          return signalPassFailure();
+        }
+        if (failed(bindIndex(name.trim(), size, nullptr, "--index-sizes")))
+          return signalPassFailure();
+      }
+    }
+    // Visit every tensor type in the compute kernel (block args + op results
+    // covers every value).
+    auto eachTensorType = [&](llvm::function_ref<void(xern::TensorType,
+                                                      Operation *)>
+                                  fn) {
+      for (BlockArgument a : body.getArguments())
+        if (auto t = dyn_cast<xern::TensorType>(a.getType()))
+          fn(t, kernelOp);
+      for (Operation &op : body)
+        for (Type rt : op.getResultTypes())
+          if (auto t = dyn_cast<xern::TensorType>(rt))
+            fn(t, &op);
+    };
+    // 2. concrete index sizes already present in the dump.
+    {
+      LogicalResult ok = success();
+      eachTensorType([&](xern::TensorType t, Operation *site) {
+        for (xern::IndexAttr idx : t.getIndices())
+          if (idx.getSize() >= 0 && succeeded(ok))
+            ok = bindIndex(idx.getName().getValue(), idx.getSize(), site,
+                           "the dump");
+      });
+      if (failed(ok))
+        return signalPassFailure();
+    }
+    // 3. every dynamic index must now resolve to a bound size.
+    {
+      llvm::SetVector<StringRef> unbound;
+      eachTensorType([&](xern::TensorType t, Operation *) {
+        for (xern::IndexAttr idx : t.getIndices())
+          if (idx.getSize() < 0 &&
+              !indexBinding.count(idx.getName().getValue()))
+            unbound.insert(idx.getName().getValue());
+      });
+      if (!unbound.empty()) {
+        auto d = kernelOp->emitError(
+            "P2 importer: the dump is shape-polymorphic — no concrete size "
+            "for tensor ");
+        d << (unbound.size() > 1 ? "indices " : "index ");
+        llvm::interleaveComma(unbound, d,
+                              [&](StringRef n) { d << '\'' << n << '\''; });
+        d << "; pass --index-sizes=";
+        llvm::interleaveComma(unbound, d,
+                              [&](StringRef n) { d << n << "=<n>"; });
+        return signalPassFailure();
+      }
+    }
+    // The concrete shape of a Xern tensor: a named index's own size, or its
+    // bound size where the dump left it dynamic.
+    auto resolvedShape = [&](xern::TensorType t) {
+      SmallVector<int64_t> shape;
+      for (xern::IndexAttr idx : t.getIndices())
+        shape.push_back(idx.getSize() >= 0
+                            ? idx.getSize()
+                            : indexBinding.lookup(idx.getName().getValue()));
+      return shape;
+    };
+
     // The op graph, in program order, plus the xern.return.
     //
     // A `xern.collective` is folded out here. FSDP collectives (all-gather of
@@ -397,7 +495,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     auto dtensor = [&](xern::TensorType t) {
       // An unsharded dtensor (empty layout) — sharding is assigned later
       // by the layout-aware passes (DESIGN.md §17).
-      return DTensorType::get(ctx, t.getElementType(), staticShape(t),
+      return DTensorType::get(ctx, t.getElementType(), resolvedShape(t),
                               /*layout=*/{});
     };
 
