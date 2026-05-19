@@ -22,6 +22,9 @@ def XernToFabric : Pass<"xern-to-fabric", "::mlir::ModuleOp"> {
            "Bind named tensor indices to concrete sizes (monomorphisation): "
            "a comma-separated list of Name=Size pairs. Required when a dump "
            "carries shape-polymorphic (dynamic, size -1) indices.">,
+    Option<"gemmGrid", "gemm-grid", "unsigned", /*default=*/"0",
+           "Emit a standalone matmul as a spatial SUMMA GEMM on a PxP PE "
+           "rectangle (0 = single-PE). M, K and N must be divisible by P.">,
   ];
 }
 

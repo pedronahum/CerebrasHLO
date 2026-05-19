@@ -135,3 +135,7 @@ examples/p2_fused_attention/*.fabric.mlir
 # masked-attention P2 example: generated CSL and lowered IR
 examples/p2_masked_attention/csl/
 examples/p2_masked_attention/*.fabric.mlir
+
+# spatial-GEMM P2 example: generated CSL and lowered IR
+examples/p2_spatial_gemm/csl/
+examples/p2_spatial_gemm/*.fabric.mlir

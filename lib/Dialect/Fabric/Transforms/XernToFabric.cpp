@@ -65,6 +65,11 @@
 // each rectangle that consumes it; an input shared by several ops yields one
 // dist per consumer (same name) — the composer loads it onto each PE.
 //
+// Spatial lowering. With `--gemm-grid=P`, a standalone matmul (the whole
+// compute kernel is one `xern.contract`) is emitted on a PxP PE rectangle
+// running the SUMMA template — the wafer-scale path — rather than a scalar
+// single-PE kernel. M, K and N must be divisible by P.
+//
 // Monomorphisation. A CSL kernel is fixed-size, so every named tensor index
 // needs a concrete size. A dump from a program with a concrete entry point
 // already carries them; a shape-polymorphic dump (XERN named indices left
@@ -109,6 +114,8 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+
+#include <algorithm>
 
 using namespace mlir;
 
@@ -700,8 +707,43 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     Location loc = kernelOp->getLoc();
     b.setInsertionPointToStart(module.getBody());
     int numOps = static_cast<int>(ops.size());
-    auto program = b.create<ProgramOp>(
-        loc, b.getDenseI64ArrayAttr({numOps + 12, 3}));
+
+    // Spatial GEMM (DESIGN.md §6, §17). With `--gemm-grid=P`, a *standalone*
+    // matmul — the whole compute kernel is one `xern.contract` — is emitted
+    // on a PxP PE rectangle running the SUMMA template, rather than a scalar
+    // single-PE kernel. M, K and N must be divisible by P (f32 only).
+    int64_t spatialP = 0;
+    if (gemmGrid > 1 && ops.size() == 1 && calleeFor(ops[0]) == "gemm") {
+      Operation *g = ops[0];
+      DTensorType lhs =
+          dtensor(cast<xern::TensorType>(g->getOperand(0).getType()));
+      DTensorType res =
+          dtensor(cast<xern::TensorType>(g->getResult(0).getType()));
+      int64_t P = gemmGrid;
+      if (lhs.getShape().size() != 2 || res.getShape().size() != 2 ||
+          !lhs.getElementType().isF32()) {
+        g->emitError("P2 importer: --gemm-grid: a spatial GEMM is f32 2-D "
+                     "only");
+        return signalPassFailure();
+      }
+      int64_t M = res.getShape()[0], K = lhs.getShape()[1],
+              N = res.getShape()[1];
+      if (M % P || K % P || N % P) {
+        g->emitError("P2 importer: --gemm-grid=")
+            << P << " does not divide M=" << M << " K=" << K << " N=" << N;
+        return signalPassFailure();
+      }
+      spatialP = P;
+    }
+
+    int64_t fabW = numOps + 12, fabH = 3;
+    if (spatialP) {
+      // A PxP rectangle plus placement margin (mirrors examples/p3_gemm).
+      fabW = std::max<int64_t>(fabW, spatialP + 7);
+      fabH = std::max<int64_t>(fabH, spatialP + 2);
+    }
+    auto program =
+        b.create<ProgramOp>(loc, b.getDenseI64ArrayAttr({fabW, fabH}));
     b.setInsertionPointToStart(&program.getBody().emplaceBlock());
 
     // Name each graph input (kernel block argument): g0, g1, ...
@@ -751,9 +793,15 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           rectT = rs[0] * rs[1];
         }
       }
+      // A spatial GEMM occupies a square PxP rectangle; everything else is a
+      // [rectT,1] strip (rectT == 1 for non-attention).
+      SmallVector<int64_t> rshape =
+          (callee == "gemm" && spatialP) ? SmallVector<int64_t>{spatialP,
+                                                                spatialP}
+                                         : SmallVector<int64_t>{rectT, 1};
       auto rect = b.create<RectOp>(
           loc, isOut ? TypeRange{} : TypeRange{resDt},
-          b.getDenseI64ArrayAttr({rectT, 1}), /*origin=*/DenseI64ArrayAttr());
+          b.getDenseI64ArrayAttr(rshape), /*origin=*/DenseI64ArrayAttr());
       {
         OpBuilder::InsertionGuard guard(b);
         b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
