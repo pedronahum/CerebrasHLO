@@ -173,3 +173,7 @@ examples/p2_rope/*.fabric.mlir
 # fused-QKV (slice/concat) P2 example: generated CSL and lowered IR
 examples/p2_qkv_split/csl/
 examples/p2_qkv_split/*.fabric.mlir
+
+# embedding-lookup (gather) P2 example: generated CSL and lowered IR
+examples/p2_embedding/csl/
+examples/p2_embedding/*.fabric.mlir

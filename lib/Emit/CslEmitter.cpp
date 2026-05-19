@@ -389,6 +389,9 @@ void emitConcatComputeFn(llvm::raw_ostream &os, StringRef fn,
                          ArrayRef<std::string> ins, ArrayRef<int64_t> inR,
                          ArrayRef<int64_t> inC, int64_t axis, StringRef O,
                          int64_t outRows, int64_t outCols);
+void emitGatherComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Table,
+                         StringRef Ids, StringRef O, StringRef rows,
+                         StringRef cols);
 
 /// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
 /// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
@@ -2786,6 +2789,25 @@ void emitConcatComputeFn(llvm::raw_ostream &os, StringRef fn,
   os << "}\n";
 }
 
+/// gather: O[t,:] = Table[Ids[t],:] — the embedding-lookup pattern. Ids
+/// are host-supplied as f32 (small integers, exact); the kernel truncates
+/// each to a table row index. Table is the replicated [V,cols] embedding.
+void emitGatherComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Table,
+                         StringRef Ids, StringRef O, StringRef rows,
+                         StringRef cols) {
+  os << "// stage body: gather — " << O << "[t,:] = " << Table << "["
+     << Ids << "[t],:]\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << ")) |t| {\n"
+     << "    const row: i16 = @as(i16, " << Ids << "[t]);\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      " << O << "[t*" << cols << " + c] = " << Table << "[row*"
+     << cols << " + c];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// A composed linear pipeline: `n` stages on a 1xn PE row. Stage 0 is gemm or
 /// attention; stages 1..n-1 are gemm or rmsnorm. The row count is fixed across
 /// the pipeline; only the column width changes — a gemm stage re-projects it,
@@ -4492,11 +4514,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "mul" && callee != "div" && callee != "softmax" &&
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
-        callee != "rope" && callee != "slice" && callee != "concat") {
+        callee != "rope" && callee != "slice" && callee != "concat" &&
+        callee != "gather") {
       Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
                         "@sub/@mul/@div/@gelu/@softmax/@reshape/@transpose/"
                         "@broadcast/@activation/@rope/@slice/@concat/"
-                        "@attention");
+                        "@gather/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4910,7 +4933,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         }
         emitConcatComputeFn(os, fn, cins, cinR, cinC, concatAx[i], "Cout",
                             outRows[i], outCols[i]);
-      } else
+      } else if (callee == "gather")
+        emitGatherComputeFn(os, fn, op0[i], op1[i], "Cout",
+                            std::to_string(outRows[i]),
+                            std::to_string(outCols[i]));
+      else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),
                          std::to_string(outCols[i]));

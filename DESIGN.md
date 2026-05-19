@@ -570,6 +570,14 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   view's row axis (the first dimension — a flat buffer stack) or its column
   axis (the last dimension — a per-row interleave, e.g. re-fusing QKV). A
   join along a middle dimension is a typed error.
+- **`xern.gather`** — the general StableHLO gather, supported for the
+  **embedding-lookup pattern** only: a rank-2 table `[V,D]` indexed by a
+  row-wise id vector, `result[t,:] = table[ids[t],:]` (`slice_sizes [1,D]`,
+  `collapsed_slice_dims [0]`). `@gather` is a single-PE kernel; the table is
+  replicated and the id vector is the row activation. Ids are host-supplied
+  as f32 (embedding ids are small integers, exact in f32 — the device has
+  no integer host buffer); the kernel truncates each to a row index. Any
+  other gather shape is a typed error.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -593,9 +601,10 @@ D = P-gate; G = D*gate; Y = G+S` — exercising `xern.reduce` and the
 `xern.elementwise` sub/mul/add ops), `p2_shape_ops` (`Xf = reshape(X);
 S = Xf@W; Sb = S + broadcast(bias); Y = transpose(Sb)` — the three shape
 ops), `p2_rope` (`Q = X@Wq; Qr = rope(Q,cos,sin); Y = tanh(Qr) +
-silu(Q)` — RoPE and the unary activations), and `p2_qkv_split`
+silu(Q)` — RoPE and the unary activations), `p2_qkv_split`
 (`QKV = X@Wqkv; Q,K = slice(QKV); Y = concat(Q+K, K)` — slice and
-concatenate). All run end-to-end on the simulator.
+concatenate), and `p2_embedding` (`E = gather(table,ids); Y = E@W1 +
+E@W2` — an embedding lookup). All run end-to-end on the simulator.
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a

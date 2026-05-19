@@ -216,6 +216,8 @@ StringRef calleeFor(Operation *op) {
     return "slice";
   if (xernName == "xern.concatenate")
     return "concat";
+  if (xernName == "xern.gather")
+    return "gather";
   return "";
 }
 
@@ -242,6 +244,10 @@ unsigned arityFor(StringRef callee) {
 /// sides share every index). Weights, a norm's gamma/beta, and attention's
 /// K/V are replicated onto every band.
 bool rowActivationOperand(StringRef callee, unsigned idx) {
+  // @gather is the exception: operand 0 is the embedding table (replicated,
+  // indexed by vocabulary), operand 1 is the per-row id vector.
+  if (callee == "gather")
+    return idx == 1;
   if (idx == 0)
     return true;
   // RoPE's cos/sin tables are per-position — row-aligned with the input.
@@ -737,7 +743,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           o->emitError("P2 importer: unsupported Xern op '")
               << xn << "' (expected contract/rmsnorm/add/gelu/unary/"
                        "elementwise/reduce/reshape/transpose/broadcast/"
-                       "slice/concatenate/attention)";
+                       "slice/concatenate/gather/attention)";
         }
         return signalPassFailure();
       }
@@ -973,6 +979,38 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         }
         concatAxis[o] = axis;
       }
+
+      // @gather — the embedding-lookup pattern: a rank-2 table [V,D] indexed
+      // row-wise by an integer id vector, result[t,:] = table[ids[t],:].
+      // That is `slice_sizes = [1, D]`, `collapsed_slice_dims = [0]`; the
+      // general StableHLO gather is not supported.
+      if (callee == "gather") {
+        SmallVector<int64_t> tab =
+            resolvedShape(cast<xern::TensorType>(o->getOperand(0).getType()));
+        SmallVector<int64_t> res =
+            resolvedShape(cast<xern::TensorType>(o->getResult(0).getType()));
+        int64_t ids = elemCount(o->getOperand(1));
+        auto ss = dyn_cast_or_null<ArrayAttr>(opAttr(o, "slice_sizes"));
+        auto cs = dyn_cast_or_null<ArrayAttr>(opAttr(o, "collapsed_slice_dims"));
+        bool ok = tab.size() == 2 && !res.empty() && res.back() == tab[1] &&
+                  ss && ss.size() == 2 &&
+                  cast<IntegerAttr>(ss[0]).getInt() == 1 &&
+                  cast<IntegerAttr>(ss[1]).getInt() == tab[1] && cs &&
+                  cs.size() == 1 && cast<IntegerAttr>(cs[0]).getInt() == 0;
+        // the result's leading dimensions collapse to one id per output row.
+        int64_t resRows = 1;
+        for (size_t d = 0; ok && d + 1 < res.size(); ++d)
+          resRows *= res[d];
+        if (ok && resRows != ids)
+          ok = false;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.gather — @gather "
+                       "supports only the embedding-lookup pattern (a "
+                       "rank-2 table [V,D] indexed by a row-wise id vector, "
+                       "slice_sizes [1,D], collapsed_slice_dims [0])");
+          return signalPassFailure();
+        }
+      }
     }
 
     // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor
@@ -1191,7 +1229,7 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
 
         SmallVector<Value> kops;
-        for (Value rawOp : o->getOperands()) {
+        for (auto [opIdx, rawOp] : llvm::enumerate(o->getOperands())) {
           Value xop = resolve(rawOp); // past any folded collectives
           if (auto it = rectResult.find(xop); it != rectResult.end()) {
             kops.push_back(it->second); // a prior op's result — a cross-rect use
@@ -1202,6 +1240,12 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
             DTensorType dt = (rowTile && shardedInput.count(xop))
                                  ? dtensorRow(t)
                                  : dtensor(t);
+            // @gather's index operand is host-supplied as f32 (embedding
+            // ids are small integers, exact in f32) — the device has no
+            // integer host buffer.
+            if (callee == "gather" && opIdx == 1)
+              dt = DTensorType::get(ctx, b.getF32Type(), dt.getShape(),
+                                    dt.getLayout());
             kops.push_back(
                 b.create<DistOp>(loc, dt, argName[xop]).getResult());
           }
