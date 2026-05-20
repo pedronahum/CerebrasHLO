@@ -197,12 +197,18 @@ StringRef calleeFor(Operation *op) {
     }
     return "";
   }
-  // `xern.reduce` covers sum/mean/max/softmax/... over named indices. Only a
-  // shape-preserving softmax (kind 4) over the trailing index has a kernel.
+  // `xern.reduce` over the trailing index: a shape-preserving softmax
+  // (kind 4) takes @softmax; a rank-reducing sum/mean/max/min (kinds
+  // 0/1/2/3) takes the @reduce kernel.
   if (xernName == "xern.reduce") {
     auto kind = dyn_cast_or_null<IntegerAttr>(opAttr(op, "kind"));
-    if (kind && kind.getInt() == 4 /* xern::ReduceKind::Softmax */)
+    if (!kind)
+      return "";
+    int64_t k = kind.getInt();
+    if (k == 4 /* Softmax */)
       return "softmax";
+    if (k >= 0 && k <= 3 /* Sum/Mean/Max/Min */)
+      return "reduce";
     return "";
   }
   // The shape ops — each a single-PE buffer transform (DESIGN.md §10).
@@ -223,13 +229,19 @@ StringRef calleeFor(Operation *op) {
   return "";
 }
 
+/// The name of a `xern.reduce` rank-reducing kind (0=sum, 1=mean, 2=max,
+/// 3=min) — carried onto the @reduce kernel for the emitter to dispatch on.
+StringRef reduceKindName(int64_t k) {
+  return k == 0 ? "sum" : k == 1 ? "mean" : k == 2 ? "max" : "min";
+}
+
 /// Operand count of a Fabric kernel (gelu is unary; attention, layernorm
 /// (X, gamma, beta) and linear (A, W, bias) are ternary; swiglu — X and three
 /// weight matrices — is 4-ary).
 unsigned arityFor(StringRef callee) {
   if (callee == "gelu" || callee == "softmax" || callee == "reshape" ||
       callee == "transpose" || callee == "broadcast" ||
-      callee == "activation" || callee == "slice")
+      callee == "activation" || callee == "slice" || callee == "reduce")
     return 1;
   if (callee == "swiglu")
     return 4;
@@ -266,7 +278,8 @@ bool rowActivationOperand(StringRef callee, unsigned idx) {
 bool rowReplicableKernel(StringRef callee) {
   return callee != "attention" && callee != "reshape" &&
          callee != "transpose" && callee != "broadcast" &&
-         callee != "slice" && callee != "concat" && callee != "scatter";
+         callee != "slice" && callee != "concat" && callee != "scatter" &&
+         callee != "reduce";
 }
 
 /// Auto layout selection (DESIGN.md §17.2 — the layout is re-decided here,
@@ -737,6 +750,8 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     // A `xern.transpose` records its permutation and original input shape.
     DenseMap<Operation *, SmallVector<int64_t, 6>> transposePerm;
     DenseMap<Operation *, SmallVector<int64_t, 6>> transposeInShape;
+    // A `xern.broadcast` records its tiling mode (0 = leading, 1 = trailing).
+    DenseMap<Operation *, int64_t> broadcastMode;
     for (Operation *o : ops) {
       StringRef callee = calleeFor(o);
       if (callee.empty()) {
@@ -751,9 +766,9 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
               << (kind ? kind.getValue() : "?")
               << "' (only add/sub/mul/div have a kernel)";
         } else if (xn == "xern.reduce") {
-          o->emitError("P2 importer: unsupported xern.reduce — only a "
-                       "shape-preserving softmax (kind = softmax) has a "
-                       "kernel");
+          o->emitError("P2 importer: unsupported xern.reduce — only "
+                       "sum/mean/max/min (rank-reducing) and softmax "
+                       "(shape-preserving) reductions have a kernel");
         } else {
           o->emitError("P2 importer: unsupported Xern op '")
               << xn << "' (expected contract/rmsnorm/add/gelu/unary/"
@@ -853,6 +868,27 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           n *= d;
         return n;
       };
+      // A rank-reducing `xern.reduce` (sum/mean/max/min) — @reduce produces
+      // one scalar per row, reducing the operand's trailing index. The result
+      // is that index dropped; every leading index is kept, in order.
+      if (callee == "reduce") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        auto tr = cast<xern::TensorType>(o->getResult(0).getType());
+        ArrayRef<xern::IndexAttr> in = t0.getIndices(), out = tr.getIndices();
+        auto oi = dyn_cast_or_null<ArrayAttr>(opAttr(o, "over_indices"));
+        bool ok = in.size() >= 2 && out.size() == in.size() - 1 && oi &&
+                  oi.size() == 1 &&
+                  cast<StringAttr>(oi[0]).getValue() ==
+                      in.back().getName().getValue();
+        for (size_t d = 0; ok && d < out.size(); ++d)
+          ok = out[d].getName() == in[d].getName();
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.reduce — @reduce drops "
+                       "the operand's trailing index, keeping every leading "
+                       "index");
+          return signalPassFailure();
+        }
+      }
       // @reshape — a free relabel: the flat buffer is unchanged, so the only
       // requirement is that the element count is preserved.
       if (callee == "reshape" &&
@@ -897,24 +933,36 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         transposePerm[o] = p;
         transposeInShape[o].assign(si.begin(), si.end());
       }
-      // @broadcast — leading new axes only: the input's named indices must be
-      // the trailing suffix of the result's, so the flat buffer tiles
-      // (result[i] = input[i % inCount]).
+      // @broadcast — the input's indices are a contiguous run of the
+      // result's, either the trailing suffix (new *leading* axes — the flat
+      // buffer tiles, result[i] = input[i % inCount], mode 0) or the leading
+      // prefix (new *trailing* axes — each element repeats, result[i] =
+      // input[i / repeat], mode 1, the shape a reduce result broadcasts back
+      // through). An interior run is unsupported.
       if (callee == "broadcast") {
         auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
         auto tr = cast<xern::TensorType>(o->getResult(0).getType());
         ArrayRef<xern::IndexAttr> in = t0.getIndices(), out = tr.getIndices();
-        bool ok = !in.empty() && in.size() <= out.size() &&
-                  elemCount(o->getResult(0)) % elemCount(o->getOperand(0)) == 0;
-        for (size_t i = 0; ok && i < in.size(); ++i)
-          ok = in[in.size() - 1 - i].getName() ==
-               out[out.size() - 1 - i].getName();
-        if (!ok) {
+        bool divides =
+            !in.empty() && in.size() <= out.size() &&
+            elemCount(o->getResult(0)) % elemCount(o->getOperand(0)) == 0;
+        bool suffix = divides, prefix = divides;
+        for (size_t i = 0; i < in.size(); ++i) {
+          if (in[in.size() - 1 - i].getName() !=
+              out[out.size() - 1 - i].getName())
+            suffix = false;
+          if (in[i].getName() != out[i].getName())
+            prefix = false;
+        }
+        if (!suffix && !prefix) {
           o->emitError("P2 importer: unsupported xern.broadcast — the input's "
-                       "indices must be the trailing suffix of the result's "
-                       "(only leading new axes are supported)");
+                       "indices must be the result's leading prefix (new "
+                       "trailing axes) or trailing suffix (new leading axes)");
           return signalPassFailure();
         }
+        // a suffix match adds leading axes (mode 0); a prefix-only match
+        // adds trailing axes (mode 1).
+        broadcastMode[o] = suffix ? 0 : 1;
       }
       // @rope — rotate-half RoPE. The input and the cos/sin tables share a
       // shape, and the rotated head dimension (the trailing index) is even.
@@ -1269,6 +1317,18 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           cast<xern::TensorType>(o->getResult(0).getType());
       // A row-replicated graph's results are all row activations.
       DTensorType resDt = rowTile ? dtensorRow(resTy) : dtensor(resTy);
+      // A rank-reducing @reduce yields one scalar per row; its result keeps
+      // every leading index but drops the trailing one, which may leave a
+      // 1-D xern type. Represent it as a 2-D `[R,1]` dtensor so the graph
+      // composer (which needs 2-D kernel outputs) accepts it. (@reduce is
+      // not row-replicable, so resDt is always unsharded here.)
+      if (callee == "reduce") {
+        int64_t R = 1;
+        for (int64_t d : resolvedShape(resTy))
+          R *= d;
+        resDt = DTensorType::get(ctx, resDt.getElementType(), {R, 1},
+                                 /*layout=*/{});
+      }
       bool isOut = o->getResult(0) == returnedVal;
 
       // Batched attention runs on a [T,1] PE strip — one independent
@@ -1355,6 +1415,13 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           kernel->setAttr("transpose_in_shape",
                           b.getDenseI64ArrayAttr(transposeInShape[o]));
         }
+        // A @broadcast carries its tiling mode; a @reduce its kind.
+        if (auto it = broadcastMode.find(o); it != broadcastMode.end())
+          kernel->setAttr("bcast_mode", b.getI64IntegerAttr(it->second));
+        if (callee == "reduce")
+          if (auto k = dyn_cast_or_null<IntegerAttr>(opAttr(o, "kind")))
+            kernel->setAttr("reduce_kind",
+                            StringAttr::get(ctx, reduceKindName(k.getInt())));
         // A 4-D attention: record (Batch, Heads) so the runtime transposes
         // the `[Batch,Seq,Heads,HeadDim]` inputs into the contiguous batch.
         if (bhBatch)

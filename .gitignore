@@ -185,3 +185,7 @@ examples/p2_head_split/*.fabric.mlir
 # KV-cache scatter P2 example: generated CSL and lowered IR
 examples/p2_kv_scatter/csl/
 examples/p2_kv_scatter/*.fabric.mlir
+
+# mean-centering (rank-reducing reduce) P2 example: generated CSL and lowered IR
+examples/p2_mean_center/csl/
+examples/p2_mean_center/*.fabric.mlir

@@ -542,21 +542,27 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   `@div` graph-composer kernels (a per-element scalar pass; both operands are
   row activations, sharing every named index). Any other `op_kind` is a typed
   error.
-- **`xern.reduce`** — sum/mean/max/softmax/… over named indices. A
-  shape-preserving **softmax** (`kind = softmax`) over the tensor's trailing
-  index lowers to a new `@softmax` graph-composer kernel — a row-wise,
+- **`xern.reduce`** — over the trailing index. A shape-preserving
+  **softmax** (`kind = softmax`) lowers to `@softmax` — a row-wise,
   max-shifted softmax (CSL `<math>` has no `exp`, so `exp(z) = 1/sig(-z) - 1`,
-  the form the attention kernel already uses). A rank-reducing kind, or a
-  reduction over a non-trailing index, is a typed error.
+  the form the attention kernel already uses). The **rank-reducing kinds**
+  `sum`/`mean`/`max`/`min` lower to `@reduce` — one scalar per row, the
+  trailing index dropped from the xern type; the dtensor is `[R,1]` so the
+  graph composer (which needs 2-D kernel outputs) accepts it. Other kinds
+  (`prod`/`log_softmax`/`cumsum`/…) and non-trailing reductions are a typed
+  error.
 - **The shape ops** — `xern.reshape`, `xern.transpose`, `xern.broadcast` —
   each lowers to a single-PE buffer transform: `@reshape` is a flat copy (a
   reshape preserves row-major order, so the only requirement is an equal
   element count); `@transpose` is an N-D permutation (rank 2–6) — the kernel
   walks the result's coordinates with a rank-deep loop nest and re-strides
   into the row-major input, so any valid permutation works, including the
-  attention head-split swap `[B,S,H,D] → [B,H,S,D]`; `@broadcast` tiles the
-  input buffer over leading new axes (`result[i] = input[i % inCount]`,
-  valid when the input's indices are the trailing suffix of the result's).
+  attention head-split swap `[B,S,H,D] → [B,H,S,D]`; `@broadcast` runs in
+  one of two modes — leading new axes tile the input buffer (`result[i] =
+  input[i % inCount]`, the input is the result's trailing suffix), trailing
+  new axes repeat each element (`result[i] = input[i / repeat]`, the input
+  is the result's leading prefix — the shape a `@reduce` result broadcasts
+  back through).
   A graph with any shape op is not row-replicated — the shape ops re-arrange
   or re-stride rows, so splitting rows across PE bands would be incorrect.
 - **`xat.rope_apply`** — rotary positional encoding (rotate-half). The
@@ -617,9 +623,11 @@ silu(Q)` — RoPE and the unary activations), `p2_qkv_split`
 (`QKV = X@Wqkv; Q,K = slice(QKV); Y = concat(Q+K, K)` — slice and
 concatenate), `p2_embedding` (`E = gather(table,ids); Y = E@W1 +
 E@W2` — an embedding lookup), `p2_head_split` (`Xt = transpose(X,
-[0,2,1,3]); Y = Xt@W1 + Xt@W2` — a rank-4 head-split transpose), and
-`p2_kv_scatter` (`P = X@W; updated = scatter(base,pos,P); Y = updated +
-base` — a KV-cache write). All run end-to-end on the simulator.
+[0,2,1,3]); Y = Xt@W1 + Xt@W2` — a rank-4 head-split transpose), `p2_kv_scatter`
+(`P = X@W; updated = scatter(base,pos,P); Y = updated + base` — a KV-cache
+write), and `p2_mean_center` (`mu = mean(X over D); Y = X -
+broadcast(mu)` — a rank-reducing reduce and the trailing broadcast that
+fans the result back). All run end-to-end on the simulator.
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a

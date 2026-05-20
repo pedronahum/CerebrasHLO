@@ -376,7 +376,11 @@ void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                             StringRef O, ArrayRef<int64_t> inShape,
                             ArrayRef<int64_t> perm);
 void emitBroadcastComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
-                            StringRef O, StringRef inCount, StringRef outCount);
+                            StringRef O, int64_t inCount, int64_t outCount,
+                            int64_t mode);
+void emitReduceComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                         StringRef O, StringRef kind, int64_t rows,
+                         int64_t cols);
 void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                         StringRef O, StringRef kind, StringRef count);
 void emitRopeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
@@ -2703,13 +2707,46 @@ void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 /// input's indices are the trailing suffix of the result's, so the flat
 /// buffer tiles: O[i] = X[i % inCount].
 void emitBroadcastComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
-                            StringRef O, StringRef inCount,
-                            StringRef outCount) {
-  os << "// stage body: broadcast — " << O << " = " << X << " tiled to "
-     << outCount << "\n"
+                            StringRef O, int64_t inCount, int64_t outCount,
+                            int64_t mode) {
+  // mode 0 (leading new axes): the buffer tiles, O[i] = X[i % inCount].
+  // mode 1 (trailing new axes): each element repeats, O[i] = X[i / repeat].
+  std::string idx = mode == 0
+                        ? "i % " + std::to_string(inCount)
+                        : "i / " + std::to_string(outCount / inCount);
+  os << "// stage body: broadcast — " << O << " = " << X << " "
+     << (mode == 0 ? "tiled" : "repeated") << " to " << outCount << "\n"
      << "fn " << fn << "() void {\n"
      << "  for (@range(i16, " << outCount << ")) |i| {\n"
-     << "    " << O << "[i] = " << X << "[i % " << inCount << "];\n"
+     << "    " << O << "[i] = " << X << "[" << idx << "];\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// reduce: O[r] = REDUCE over the trailing dimension — a rank-reducing
+/// `xern.reduce` (sum/mean/max/min). One scalar per row of the [rows,cols]
+/// input; the result is a `[rows,1]` column.
+void emitReduceComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                         StringRef O, StringRef kind, int64_t rows,
+                         int64_t cols) {
+  os << "// stage body: reduce " << kind << " — " << O << "[r] = " << kind
+     << " over " << cols << " cols\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << ")) |r| {\n"
+     << "    const base: i16 = r * " << cols << ";\n"
+     << "    var acc: f32 = " << X << "[base];\n"
+     << "    var c: i16 = 1;\n"
+     << "    while (c < " << cols << ") : (c += 1) {\n"
+     << "      const v: f32 = " << X << "[base + c];\n";
+  if (kind == "max")
+    os << "      if (v > acc) { acc = v; }\n";
+  else if (kind == "min")
+    os << "      if (v < acc) { acc = v; }\n";
+  else
+    os << "      acc += v;\n"; // sum / mean
+  os << "    }\n"
+     << "    " << O << "[r] = acc"
+     << (kind == "mean" ? " / " + std::to_string(cols) + ".0" : "") << ";\n"
      << "  }\n"
      << "}\n";
 }
@@ -4572,6 +4609,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<SmallVector<int64_t>> sliceWin(n); // {r0,rs,c0,cs,inCols}
   SmallVector<int64_t> concatAx(n, 0);           // @concat join axis
   SmallVector<SmallVector<int64_t>> transPerm(n), transInShape(n); // @transpose
+  SmallVector<int64_t> bcastMode(n, 0);  // @broadcast tiling mode
+  SmallVector<std::string> redKind(n);   // @reduce kind
   SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
@@ -4581,11 +4620,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
         callee != "rope" && callee != "slice" && callee != "concat" &&
-        callee != "gather" && callee != "scatter") {
+        callee != "gather" && callee != "scatter" && callee != "reduce") {
       Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
-                        "@sub/@mul/@div/@gelu/@softmax/@reshape/@transpose/"
-                        "@broadcast/@activation/@rope/@slice/@concat/"
-                        "@gather/@scatter/@attention");
+                        "@sub/@mul/@div/@gelu/@softmax/@reduce/@reshape/"
+                        "@transpose/@broadcast/@activation/@rope/@slice/"
+                        "@concat/@gather/@scatter/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4602,7 +4641,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     bool unary = callee == "gelu" || callee == "softmax" ||
                  callee == "reshape" || callee == "transpose" ||
                  callee == "broadcast" || callee == "activation" ||
-                 callee == "slice";
+                 callee == "slice" || callee == "reduce";
     bool ternary = callee == "attention" || callee == "rope" ||
                    callee == "scatter";
     unsigned arity = callee == "concat" ? Ks[i].getInputs().size()
@@ -4649,6 +4688,18 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         return failure();
       }
       concatAx[i] = a.getInt();
+    }
+    if (callee == "broadcast") {
+      auto md = Ks[i]->getAttrOfType<IntegerAttr>("bcast_mode");
+      bcastMode[i] = md ? md.getInt() : 0;
+    }
+    if (callee == "reduce") {
+      auto k = Ks[i]->getAttrOfType<StringAttr>("reduce_kind");
+      if (!k) {
+        Ks[i].emitOpError("@reduce kernel needs a reduce_kind attribute");
+        return failure();
+      }
+      redKind[i] = k.getValue().str();
     }
     if (callee == "transpose") {
       auto p = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("transpose_perm");
@@ -4966,6 +5017,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitSoftmaxComputeFn(os, fn, op0[i], "Cout",
                              std::to_string(outRows[i]),
                              std::to_string(outCols[i]));
+      else if (callee == "reduce") {
+        // @reduce output is [R,1]; the trailing extent is operand 0's cols.
+        DTensorType a = dt(Ks[i].getInputs()[0]);
+        emitReduceComputeFn(os, fn, op0[i], "Cout", redKind[i], outRows[i],
+                            a && a.getShape().size() == 2 ? a.getShape()[1]
+                                                          : 0);
+      }
       else if (callee == "attention")
         emitAttentionComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
                                std::to_string(outRows[i]),
@@ -4982,9 +5040,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitTransposeComputeFn(os, fn, op0[i], "Cout", transInShape[i],
                                transPerm[i]);
       else if (callee == "broadcast")
-        emitBroadcastComputeFn(os, fn, op0[i], "Cout",
-                               std::to_string(inElems[i]),
-                               std::to_string(outRows[i] * outCols[i]));
+        emitBroadcastComputeFn(os, fn, op0[i], "Cout", inElems[i],
+                               outRows[i] * outCols[i], bcastMode[i]);
       else if (callee == "activation")
         emitUnaryComputeFn(os, fn, op0[i], "Cout", actKind[i],
                            std::to_string(outRows[i] * outCols[i]));
