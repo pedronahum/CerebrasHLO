@@ -532,11 +532,13 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
 - **`xern.unary`** — XERN emits an activation as one `xern.unary` op tagged
   with an `op_kind`, not a distinct op per activation. The importer dispatches
   on `op_kind`: `gelu` keeps its own `@gelu` kernel (every composer path uses
-  it), and `relu`/`silu`/`sigmoid`/`tanh`/`exp`/`neg`/`abs`/`rsqrt`/`sqrt`
-  share one parametrised `@activation` kernel that carries the `op_kind`. CSL
-  `<math>` has only `sig` and `invsqrt_f32`, so `tanh`/`exp` use the sigmoid
-  identities (`tanh z = 2·sig(2z)−1`, `exp z = 1/sig(−z)−1`); a kind with no
-  CSL form (`log`, `sin`, `cos`, …) is a typed error.
+  it), and `relu`/`silu`/`sigmoid`/`tanh`/`exp`/`neg`/`abs`/`rsqrt`/`sqrt`/
+  `sign` share one parametrised `@activation` kernel that carries the
+  `op_kind`. CSL `<math>` has only `sig` and `invsqrt_f32`, so `tanh`/`exp`
+  use the sigmoid identities (`tanh z = 2·sig(2z)−1`, `exp z = 1/sig(−z)−1`);
+  a kind with no CSL form (`log`, `sin`, `cos`, `tan`, `expm1`, `log1p`,
+  `ceil`, `floor`, `round`, `cbrt`, `is_finite`, `clz`, `population_count`,
+  …) is a typed error.
 - **`xern.elementwise`** — a binary elementwise op dispatched on `op_kind`:
   `add` reuses the `@add` kernel, `sub`/`mul`/`div` take new `@sub`/`@mul`/
   `@div` graph-composer kernels (a per-element scalar pass; both operands are
@@ -596,6 +598,37 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   copies the base, then writes the update rows; the indices are f32 like the
   gather's. The KV-cache write. An accumulating or windowed scatter is a
   typed error.
+- **The ternary elementwise ops** — `xern.select` and `xern.clamp` — take
+  the `@select` (`P ? A : B`, predicate treated as `P != 0`) and `@clamp`
+  (`max(lo, min(x, hi))`) kernels. All three operands and the result share
+  one shape; broadcasting a scalar bound is the caller's responsibility
+  (insert a `xern.broadcast` first).
+- **`xern.pad`** — `@pad` lays the input into a larger, value-filled buffer.
+  Only the leading and trailing dimensions may be padded (interior dims must
+  be unpadded on both sides — the 2-D collapse loses the per-axis position
+  info otherwise); `interior_padding` must be zero; `padding_value` must be
+  a `xern.constant` scalar (its value is baked into the kernel).
+- **`xern.reverse`** — `@reverse` flips along the given dimensions on a
+  rank-1..6 tensor, walking the result with a rank-deep loop nest and
+  reflecting each flipped axis's index.
+- **`xern.one_hot`** — `@one_hot` expands labels[…] → result[…, num_classes]
+  with `result[i, c] = (c == labels[i]) ? 1 : 0`. The new axis must be the
+  trailing dim; labels are f32 (small integers, exact in f32).
+- **Quantization / precision-tag ops** — `xat.quantize`, `xern.quantize`,
+  `xern.dequantize`, `xern.uniform_quantize`, `xern.uniform_dequantize`, and
+  a same-element-type `xern.convert` — all fold to identity. The device is
+  f32-only, so the host boundary is the precision boundary; an actual
+  precision-changing variant is a typed error.
+- **Flash / causal-flash attention** — `xat.flash_attention` and
+  `xat.causal_flash_attention` route to `xat.attention` (the math is
+  identical — tile-loop predication is the kernel's responsibility). A
+  causal variant carries the `causal` attr; `sliding_window` is rejected.
+- **`xat.rms_reduce`** routes to `@rmsnorm` directly (same semantics:
+  `x · rsqrt(mean(x²) + ε) · weight`).
+- **`xat.fused_qks`** — `@qks` fuses the QK^T contraction and the row-wise
+  softmax (the first half of attention, without the V multiply).
+- **`xat.fused_rms_scale`** — `@rms_scale` is rmsnorm followed by a
+  per-feature scale in one tile loop.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -625,9 +658,27 @@ concatenate), `p2_embedding` (`E = gather(table,ids); Y = E@W1 +
 E@W2` — an embedding lookup), `p2_head_split` (`Xt = transpose(X,
 [0,2,1,3]); Y = Xt@W1 + Xt@W2` — a rank-4 head-split transpose), `p2_kv_scatter`
 (`P = X@W; updated = scatter(base,pos,P); Y = updated + base` — a KV-cache
-write), and `p2_mean_center` (`mu = mean(X over D); Y = X -
+write), `p2_mean_center` (`mu = mean(X over D); Y = X -
 broadcast(mu)` — a rank-reducing reduce and the trailing broadcast that
-fans the result back). All run end-to-end on the simulator.
+fans the result back), and `p2_select_clamp` (`S = X@W; C = clamp(lo,S,
+hi); Y = select(gate, C, X)` — the ternary elementwise ops). All run
+end-to-end on the simulator.
+
+**Deliberately unsupported for inference (cleanly errored).** A residual
+set of ops needs deeper rewrites we have not done and isn't a
+non-training-transformer concern: `xern.convolution`, `xern.sort`/
+`argsort`, `xern.fft`/`cholesky`/`qr`/`triangular_solve`,
+`xat.varlen_flash_attention`, `xat.paged_attention(_verify)`,
+`xat.scaled_matmul`/`xat.dequant_matmul`/`xat.fused_lora_matmul`/
+`xat.fused_norm_residual_matmul`/`xat.matmul_with_index_lookup_add`,
+`xat.fused_geglu`, `xat.groupnorm_reduce`, the MoE ops (`moe_dispatch`/
+`moe_capacity_bucket`), `xern.iota`/`one_hot` runtime variants, the
+dynamic-shape ops (`dynamic_slice`/`dynamic_update_slice`/
+`dynamic_reshape`/`dynamic_broadcast_in_dim`/`dynamic_pad`/`dynamic_gather`/
+`dynamic_iota`/`dynamic_conv`/`real_dynamic_slice`/`get_dimension_size`/
+`set_dimension_size`), and the complex / bit-level ops (`complex`/`real`/
+`imag`/`bitcast_convert`/`reduce_precision`). Training/control-flow ops
+remain out of scope by design (§11).
 
 **Monomorphisation — `--index-sizes`.** A CSL kernel is fixed-size, so every
 tensor index needs a concrete size. A dump produced from a program with a

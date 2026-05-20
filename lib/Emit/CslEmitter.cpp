@@ -401,6 +401,27 @@ void emitScatterComputeFn(llvm::raw_ostream &os, StringRef fn,
                           StringRef Operand, StringRef Ids, StringRef Updates,
                           StringRef O, StringRef rows, StringRef cols,
                           StringRef updRows);
+void emitSelectComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef P,
+                         StringRef A, StringRef B, StringRef O,
+                         StringRef count);
+void emitClampComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Lo,
+                        StringRef X, StringRef Hi, StringRef O,
+                        StringRef count);
+void emitPadComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                      StringRef O, int64_t inRows, int64_t inCols,
+                      int64_t outRows, int64_t outCols, int64_t rowLo,
+                      int64_t colLo, float padVal);
+void emitReverseComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef O, ArrayRef<int64_t> inShape,
+                          ArrayRef<int64_t> flip);
+void emitOneHotComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Labels,
+                         StringRef O, int64_t labelsCount, int64_t numClasses);
+void emitQksComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
+                      StringRef K, StringRef O, int64_t Tq, int64_t Tk,
+                      int64_t D, StringRef scaleExpr);
+void emitRmsScaleComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                           StringRef W, StringRef S, StringRef O, int64_t rows,
+                           int64_t cols);
 
 /// If `t`'s shard layout marks it row-sharded — layout `[T,1,...,1]` with
 /// T > 1 — returns T; returns 0 for an unsharded (empty-layout) dtensor or
@@ -2774,6 +2795,8 @@ void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
     expr = "if (x < 0.0) -x else x";
   else if (kind == "rsqrt")
     expr = "math.invsqrt_f32(x)";
+  else if (kind == "sign")
+    expr = "if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0";
   else // sqrt — 1/rsqrt(x); rsqrt(0)=+inf so sqrt(0)=0 falls out cleanly
     expr = "1.0 / math.invsqrt_f32(x)";
   os << "// stage body: " << kind << " — " << O << " = " << kind << "(" << X
@@ -2905,6 +2928,202 @@ void emitScatterComputeFn(llvm::raw_ostream &os, StringRef fn,
      << "    for (@range(i16, " << cols << ")) |c| {\n"
      << "      " << O << "[row*" << cols << " + c] = " << Updates << "[t*"
      << cols << " + c];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// select: O[i] = P[i] != 0 ? A[i] : B[i] — ternary elementwise. The
+/// predicate is carried as f32 (0 = false, non-zero = true), matching how
+/// the dist buffers are typed for the f32-only device.
+void emitSelectComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef P,
+                         StringRef A, StringRef B, StringRef O,
+                         StringRef count) {
+  os << "// stage body: select — " << O << " = (" << P << " != 0) ? " << A
+     << " : " << B << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << count << ")) |i| {\n"
+     << "    " << O << "[i] = if (" << P << "[i] != 0.0) " << A << "[i] else "
+     << B << "[i];\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// clamp: O[i] = max(Lo[i], min(X[i], Hi[i])) — ternary elementwise.
+void emitClampComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Lo,
+                        StringRef X, StringRef Hi, StringRef O,
+                        StringRef count) {
+  os << "// stage body: clamp — " << O << " = max(" << Lo << ", min(" << X
+     << ", " << Hi << "))\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << count << ")) |i| {\n"
+     << "    var v: f32 = " << X << "[i];\n"
+     << "    const hi: f32 = " << Hi << "[i];\n"
+     << "    const lo: f32 = " << Lo << "[i];\n"
+     << "    if (v > hi) { v = hi; }\n"
+     << "    if (v < lo) { v = lo; }\n"
+     << "    " << O << "[i] = v;\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// pad: O is the [outRows,outCols] result with `padVal` filling the border
+/// and the input [inRows,inCols] copied at offset (rowLo, colLo). Only the
+/// leading and trailing dims are padded; interior dims pass through (the
+/// 2-D collapse view).
+void emitPadComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                      StringRef O, int64_t inRows, int64_t inCols,
+                      int64_t outRows, int64_t outCols, int64_t rowLo,
+                      int64_t colLo, float padVal) {
+  std::string lit = std::to_string(padVal);
+  if (lit.find('.') == std::string::npos)
+    lit += ".0";
+  os << "// stage body: pad — " << O << " = pad(" << X << ", value=" << lit
+     << ", lo=[" << rowLo << "," << colLo << "])\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << outRows * outCols << ")) |i| { " << O
+     << "[i] = " << lit << "; }\n"
+     << "  for (@range(i16, " << inRows << ")) |r| {\n"
+     << "    for (@range(i16, " << inCols << ")) |c| {\n"
+     << "      " << O << "[(r+" << rowLo << ")*" << outCols << " + (c+"
+     << colLo << ")] = " << X << "[r*" << inCols << " + c];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// reverse: O = reverse(X) along the flagged dimensions. The kernel walks
+/// the result's coordinates with a rank-deep loop nest and reflects each
+/// flipped axis: in_index[d] = flip[d] ? (shape[d] - 1 - o[d]) : o[d].
+void emitReverseComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                          StringRef O, ArrayRef<int64_t> inShape,
+                          ArrayRef<int64_t> flip) {
+  unsigned n = inShape.size();
+  SmallVector<int64_t> stride(n, 1);
+  for (int d = (int)n - 2; d >= 0; --d)
+    stride[d] = stride[d + 1] * inShape[d + 1];
+  os << "// stage body: reverse — " << O << " = reverse(" << X
+     << ") along [";
+  for (unsigned d = 0; d < n; ++d) {
+    if (d)
+      os << ",";
+    os << (flip[d] ? "1" : "0");
+  }
+  os << "]\n"
+     << "fn " << fn << "() void {\n";
+  std::string ind = "  ";
+  for (unsigned d = 0; d < n; ++d) {
+    os << ind << "for (@range(i16, " << inShape[d] << ")) |o" << d << "| {\n";
+    ind += "  ";
+  }
+  auto flat = [&](bool reflect) {
+    std::string s;
+    for (unsigned d = 0; d < n; ++d) {
+      if (d)
+        s += " + ";
+      std::string ix = "o" + std::to_string(d);
+      if (reflect && flip[d])
+        ix = "(" + std::to_string(inShape[d] - 1) + " - o" +
+             std::to_string(d) + ")";
+      if (stride[d] != 1)
+        s += ix + "*" + std::to_string(stride[d]);
+      else
+        s += ix;
+    }
+    return s;
+  };
+  os << ind << O << "[" << flat(/*reflect=*/false) << "] = " << X << "["
+     << flat(/*reflect=*/true) << "];\n";
+  for (unsigned d = 0; d < n; ++d) {
+    ind.resize(ind.size() - 2);
+    os << ind << "}\n";
+  }
+  os << "}\n";
+}
+
+/// one_hot: O[i, c] = (c == Labels[i]) ? 1.0 : 0.0 — labels are f32 (small
+/// integers, exact in f32); the kernel truncates each to a class index and
+/// writes a one-hot row.
+void emitOneHotComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Labels,
+                         StringRef O, int64_t labelsCount, int64_t numClasses) {
+  int64_t total = labelsCount * numClasses;
+  os << "// stage body: one_hot — " << O << "[i,c] = (c == " << Labels
+     << "[i]) ? 1.0 : 0.0  (" << labelsCount << " labels, " << numClasses
+     << " classes)\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << total << ")) |i| { " << O << "[i] = 0.0; }\n"
+     << "  for (@range(i16, " << labelsCount << ")) |i| {\n"
+     << "    const c: i16 = @as(i16, " << Labels << "[i]);\n"
+     << "    " << O << "[i*" << numClasses << " + c] = 1.0;\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// qks: O[q,k] = softmax_k(scale · Σ_d Q[q,d] · K[k,d]) — the first half of
+/// attention (QK^T + softmax), without the V multiply. Used as a fused
+/// primitive in some xat decompositions.
+void emitQksComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Q,
+                      StringRef K, StringRef O, int64_t Tq, int64_t Tk,
+                      int64_t D, StringRef scaleExpr) {
+  std::string scaleInit = scaleExpr.empty()
+                              ? ("math.invsqrt_f32(@as(f32, " +
+                                 std::to_string(D) + "))")
+                              : scaleExpr.str();
+  os << "// stage body: qks — " << O << " = softmax(scale·" << Q << " "
+     << K << "ᵀ)  [" << Tq << "x" << Tk << "]\n"
+     << "fn " << fn << "() void {\n"
+     << "  var scale: f32 = " << scaleInit << ";\n"
+     << "  for (@range(i16, " << Tq << ")) |q| {\n"
+     << "    for (@range(i16, " << Tk << ")) |t| {\n"
+     << "      var acc: f32 = 0.0;\n"
+     << "      for (@range(i16, " << D << ")) |d| {\n"
+     << "        acc += " << Q << "[q*" << D << " + d] * " << K << "[t*"
+     << D << " + d];\n"
+     << "      }\n"
+     << "      " << O << "[q*" << Tk << " + t] = scale * acc;\n"
+     << "    }\n"
+     << "    var maxv: f32 = " << O << "[q*" << Tk << "];\n"
+     << "    for (@range(i16, " << Tk << ")) |t| {\n"
+     << "      if (" << O << "[q*" << Tk << " + t] > maxv) { maxv = " << O
+     << "[q*" << Tk << " + t]; }\n"
+     << "    }\n"
+     << "    var denom: f32 = 0.0;\n"
+     << "    for (@range(i16, " << Tk << ")) |t| {\n"
+     << "      const e: f32 = 1.0 / math.sig(maxv - " << O << "[q*" << Tk
+     << " + t]) - 1.0;\n"
+     << "      " << O << "[q*" << Tk << " + t] = e;\n"
+     << "      denom += e;\n"
+     << "    }\n"
+     << "    const invden: f32 = 1.0 / denom;\n"
+     << "    for (@range(i16, " << Tk << ")) |t| {\n"
+     << "      " << O << "[q*" << Tk << " + t] = " << O << "[q*" << Tk
+     << " + t] * invden;\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
+/// rms_scale: O = (X * rsqrt(mean(X²) + eps) * W) * S — the rms-then-scale
+/// fusion. X [rows,cols], W [cols] (per-feature gain), S [cols] (a per-
+/// feature scale layered after the rms gain).
+void emitRmsScaleComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                           StringRef W, StringRef S, StringRef O, int64_t rows,
+                           int64_t cols) {
+  os << "// stage body: rms_scale — " << O << " = (rmsnorm(" << X << ", "
+     << W << ")) * " << S << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << ")) |r| {\n"
+     << "    const base: i16 = r * " << cols << ";\n"
+     << "    var ss: f32 = 0.0;\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      const x: f32 = " << X << "[base + c];\n"
+     << "      ss += x * x;\n"
+     << "    }\n"
+     << "    const inv: f32 = math.invsqrt_f32(ss / @as(f32, " << cols
+     << ") + eps);\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      " << O << "[base + c] = " << X << "[base + c] * inv * "
+     << W << "[c] * " << S << "[c];\n"
      << "    }\n"
      << "  }\n"
      << "}\n";
@@ -4611,6 +4830,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<SmallVector<int64_t>> transPerm(n), transInShape(n); // @transpose
   SmallVector<int64_t> bcastMode(n, 0);  // @broadcast tiling mode
   SmallVector<std::string> redKind(n);   // @reduce kind
+  SmallVector<SmallVector<int64_t>> padParams(n);     // [rowLo,rowHi,colLo,colHi]
+  SmallVector<float> padVal(n, 0.0f);                 // @pad constant value
+  SmallVector<SmallVector<int64_t>> revShape(n), revFlip(n); // @reverse
+  SmallVector<int64_t> oneHotN(n, 0);                 // @one_hot class count
   SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
@@ -4620,11 +4843,15 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
         callee != "rope" && callee != "slice" && callee != "concat" &&
-        callee != "gather" && callee != "scatter" && callee != "reduce") {
+        callee != "gather" && callee != "scatter" && callee != "reduce" &&
+        callee != "select" && callee != "clamp" && callee != "pad" &&
+        callee != "reverse" && callee != "one_hot" && callee != "qks" &&
+        callee != "rms_scale") {
       Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
                         "@sub/@mul/@div/@gelu/@softmax/@reduce/@reshape/"
                         "@transpose/@broadcast/@activation/@rope/@slice/"
-                        "@concat/@gather/@scatter/@attention");
+                        "@concat/@gather/@scatter/@select/@clamp/@pad/"
+                        "@reverse/@one_hot/@qks/@rms_scale/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -4641,9 +4868,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     bool unary = callee == "gelu" || callee == "softmax" ||
                  callee == "reshape" || callee == "transpose" ||
                  callee == "broadcast" || callee == "activation" ||
-                 callee == "slice" || callee == "reduce";
+                 callee == "slice" || callee == "reduce" ||
+                 callee == "pad" || callee == "reverse" ||
+                 callee == "one_hot";
     bool ternary = callee == "attention" || callee == "rope" ||
-                   callee == "scatter";
+                   callee == "scatter" || callee == "select" ||
+                   callee == "clamp" || callee == "rms_scale";
     unsigned arity = callee == "concat" ? Ks[i].getInputs().size()
                      : unary            ? 1
                      : ternary          ? 3
@@ -4711,6 +4941,36 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       }
       transPerm[i].assign(p.asArrayRef().begin(), p.asArrayRef().end());
       transInShape[i].assign(s.asArrayRef().begin(), s.asArrayRef().end());
+    }
+    if (callee == "pad") {
+      auto p = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("pad_params");
+      auto v = Ks[i]->getAttrOfType<FloatAttr>("pad_value");
+      if (!p || p.size() != 4 || !v) {
+        Ks[i].emitOpError("@pad kernel needs pad_params [rowLo,rowHi,colLo,"
+                          "colHi] and a pad_value attribute");
+        return failure();
+      }
+      padParams[i].assign(p.asArrayRef().begin(), p.asArrayRef().end());
+      padVal[i] = v.getValueAsDouble();
+    }
+    if (callee == "reverse") {
+      auto s = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("reverse_in_shape");
+      auto f = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("reverse_flip");
+      if (!s || !f || s.size() != f.size() || s.empty()) {
+        Ks[i].emitOpError("@reverse kernel needs matching reverse_in_shape "
+                          "and reverse_flip attributes");
+        return failure();
+      }
+      revShape[i].assign(s.asArrayRef().begin(), s.asArrayRef().end());
+      revFlip[i].assign(f.asArrayRef().begin(), f.asArrayRef().end());
+    }
+    if (callee == "one_hot") {
+      auto nc = Ks[i]->getAttrOfType<IntegerAttr>("num_classes");
+      if (!nc) {
+        Ks[i].emitOpError("@one_hot kernel needs a num_classes attribute");
+        return failure();
+      }
+      oneHotN[i] = nc.getInt();
     }
     if (callee == "attention") {
       // O[Tq,D] = softmax(Q Kᵀ/√D) V — Tk is the K operand's row count.
@@ -5076,7 +5336,50 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                              std::to_string(outRows[i]),
                              std::to_string(outCols[i]),
                              std::to_string(u ? rowsOf(u) : 0));
-      } else
+      } else if (callee == "select")
+        emitSelectComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
+                            std::to_string(outRows[i] * outCols[i]));
+      else if (callee == "clamp")
+        // operand order is (lo, x, hi)
+        emitClampComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
+                           std::to_string(outRows[i] * outCols[i]));
+      else if (callee == "pad") {
+        DTensorType ia = dt(Ks[i].getInputs()[0]);
+        int64_t inR = ia ? rowsOf(ia) : 0;
+        int64_t inC =
+            ia && ia.getShape().size() == 2 ? ia.getShape()[1] : 0;
+        emitPadComputeFn(os, fn, op0[i], "Cout", inR, inC, outRows[i],
+                         outCols[i], padParams[i][0], padParams[i][2],
+                         padVal[i]);
+      } else if (callee == "reverse")
+        emitReverseComputeFn(os, fn, op0[i], "Cout", revShape[i],
+                             revFlip[i]);
+      else if (callee == "one_hot") {
+        DTensorType ia = dt(Ks[i].getInputs()[0]);
+        int64_t labelsCount = 1;
+        if (ia)
+          for (int64_t d : ia.getShape())
+            labelsCount *= d;
+        emitOneHotComputeFn(os, fn, op0[i], "Cout", labelsCount, oneHotN[i]);
+      } else if (callee == "qks") {
+        DTensorType q = dt(Ks[i].getInputs()[0]);
+        DTensorType k = dt(Ks[i].getInputs()[1]);
+        std::string scaleExpr;
+        if (auto sc = Ks[i]->getAttrOfType<FloatAttr>("scale")) {
+          std::string buf;
+          llvm::raw_string_ostream ss(buf);
+          ss << sc.getValueAsDouble();
+          scaleExpr = buf;
+        }
+        emitQksComputeFn(os, fn, op0[i], op1[i], "Cout",
+                         q ? rowsOf(q) : 0, k ? rowsOf(k) : 0,
+                         q && q.getShape().size() == 2 ? q.getShape()[1]
+                                                       : 0,
+                         scaleExpr);
+      } else if (callee == "rms_scale")
+        emitRmsScaleComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
+                              outRows[i], outCols[i]);
+      else
         emitAddComputeFn(os, fn, op0[i], op1[i], "Cout",
                          std::to_string(outRows[i]),
                          std::to_string(outCols[i]));

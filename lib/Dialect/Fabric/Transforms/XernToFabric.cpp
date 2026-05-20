@@ -153,7 +153,7 @@ StringRef calleeFor(Operation *op) {
   StringRef xernName = op->getName().getStringRef();
   if (xernName == "xern.contract")
     return "gemm";
-  if (xernName == "xern.rmsnorm")
+  if (xernName == "xern.rmsnorm" || xernName == "xat.rms_reduce")
     return "rmsnorm";
   if (xernName == "xern.add")
     return "add";
@@ -179,7 +179,7 @@ StringRef calleeFor(Operation *op) {
       return "gelu";
     if (k == "relu" || k == "silu" || k == "swish" || k == "sigmoid" ||
         k == "logistic" || k == "tanh" || k == "exp" || k == "neg" ||
-        k == "abs" || k == "rsqrt" || k == "sqrt")
+        k == "abs" || k == "rsqrt" || k == "sqrt" || k == "sign")
       return "activation";
     return "";
   }
@@ -226,6 +226,24 @@ StringRef calleeFor(Operation *op) {
     return "gather";
   if (xernName == "xern.scatter")
     return "scatter";
+  // Ternary elementwise.
+  if (xernName == "xern.select")
+    return "select";
+  if (xernName == "xern.clamp")
+    return "clamp";
+  // Padding / reversal / one-hot — small kernels for the shape ops that
+  // didn't fit reshape/broadcast/transpose.
+  if (xernName == "xern.pad")
+    return "pad";
+  if (xernName == "xern.reverse")
+    return "reverse";
+  if (xernName == "xern.one_hot")
+    return "one_hot";
+  // Extra xat fused ops that map cleanly onto new kernels.
+  if (xernName == "xat.fused_qks")
+    return "qks";
+  if (xernName == "xat.fused_rms_scale")
+    return "rms_scale";
   return "";
 }
 
@@ -241,14 +259,16 @@ StringRef reduceKindName(int64_t k) {
 unsigned arityFor(StringRef callee) {
   if (callee == "gelu" || callee == "softmax" || callee == "reshape" ||
       callee == "transpose" || callee == "broadcast" ||
-      callee == "activation" || callee == "slice" || callee == "reduce")
+      callee == "activation" || callee == "slice" || callee == "reduce" ||
+      callee == "pad" || callee == "reverse" || callee == "one_hot")
     return 1;
   if (callee == "swiglu")
     return 4;
   if (callee == "attention" || callee == "layernorm" ||
-      callee == "linear" || callee == "rope" || callee == "scatter")
+      callee == "linear" || callee == "rope" || callee == "scatter" ||
+      callee == "select" || callee == "clamp" || callee == "rms_scale")
     return 3;
-  return 2;
+  return 2; // gemm, rmsnorm, add/sub/mul/div, gather, qks
 }
 
 /// Whether operand `idx` of a Fabric kernel is a *row activation* — a tensor
@@ -279,7 +299,8 @@ bool rowReplicableKernel(StringRef callee) {
   return callee != "attention" && callee != "reshape" &&
          callee != "transpose" && callee != "broadcast" &&
          callee != "slice" && callee != "concat" && callee != "scatter" &&
-         callee != "reduce";
+         callee != "reduce" && callee != "pad" && callee != "reverse" &&
+         callee != "one_hot" && callee != "qks";
 }
 
 /// Auto layout selection (DESIGN.md §17.2 — the layout is re-decided here,
@@ -486,21 +507,96 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
 
     // xat ingestion (DESIGN.md §10). XERN's `xat-decompose` pass runs before
     // the interception point, so a real attention dump arrives as `xat` ops.
-    // Two rewrites fold them into the existing kernel set:
-    //   * `xat.quantize` — a host-boundary precision op (the device is f32) —
-    //     folds to identity.
+    // Several rewrites fold the dialect into the existing kernel set:
+    //   * Host-boundary precision ops — `xat.quantize`, `xern.quantize`,
+    //     `xern.dequantize`, `xern.uniform_quantize`, `xern.uniform_dequantize`,
+    //     and a same-element-type `xern.convert` — all fold to identity on
+    //     this f32-only device.
     //   * `xat.qk_contract -> xat.softmax_reduce -> xat.sv_contract` — the
     //     decomposed attention triple — fuses into one `xat.attention(Q,K,V)`,
     //     which lowers to the @attention kernel; the QK^T `scale` is carried
     //     onto it.
+    //   * `xat.flash_attention` / `xat.causal_flash_attention` — semantically
+    //     identical to attention (tiled / mask-predicated, same math), so they
+    //     rewrite to `xat.attention` with the appropriate scale / causal flag.
+    //   * `xern.iota` — a deterministic sequence along one axis. The values
+    //     are known at compile time, so the op rewrites to a `xern.constant`
+    //     with the materialised dense tensor (the same host-ingest path).
+    auto isShapePreserving = [](Operation *op) {
+      if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+        return false;
+      auto in = cast<xern::TensorType>(op->getOperand(0).getType());
+      auto out = cast<xern::TensorType>(op->getResult(0).getType());
+      if (in.getIndices().size() != out.getIndices().size())
+        return false;
+      for (size_t d = 0; d < in.getIndices().size(); ++d)
+        if (in.getIndices()[d].getSize() != out.getIndices()[d].getSize())
+          return false;
+      return true;
+    };
     for (Operation &op : llvm::make_early_inc_range(body)) {
-      if (op.getName().getStringRef() != "xat.quantize")
+      StringRef nm = op.getName().getStringRef();
+      bool quantFamily = nm == "xat.quantize" || nm == "xern.quantize" ||
+                         nm == "xern.dequantize" ||
+                         nm == "xern.uniform_quantize" ||
+                         nm == "xern.uniform_dequantize";
+      // `xern.convert` is identity only when the source and result element
+      // types agree (the device is f32, so a real f32 -> bf16 conversion
+      // would need actual cast support; XERN dumps for this device emit
+      // convert primarily as a no-op or as a tagging op around quant ops).
+      bool sameTypeConvert =
+          nm == "xern.convert" && op.getNumOperands() == 1 &&
+          op.getNumResults() == 1 &&
+          cast<xern::TensorType>(op.getOperand(0).getType())
+                  .getElementType() ==
+              cast<xern::TensorType>(op.getResult(0).getType())
+                  .getElementType();
+      if (!quantFamily && !sameTypeConvert)
         continue;
-      if (op.getNumOperands() != 1 || op.getNumResults() != 1) {
-        op.emitError("P2 importer: xat.quantize must have 1 operand, 1 result");
+      if (!isShapePreserving(&op)) {
+        op.emitError("P2 importer: ")
+            << nm
+            << " on an f32-only device requires matching operand and result "
+               "shapes (precision-changing variants are not supported)";
         return signalPassFailure();
       }
       op.getResult(0).replaceAllUsesWith(op.getOperand(0));
+      op.erase();
+    }
+    // `xat.flash_attention` and `xat.causal_flash_attention` — both fold to
+    // `xat.attention`, the same math the @attention kernel already runs;
+    // tile-loop predication (causal mask, sliding-window) is the kernel's
+    // responsibility (today: causal supported, sliding-window is an error).
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      StringRef nm = op.getName().getStringRef();
+      bool causal = nm == "xat.causal_flash_attention";
+      if (nm != "xat.flash_attention" && !causal)
+        continue;
+      if (op.getNumOperands() != 3 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: ")
+            << nm << " expects 3 operands (query, key, value) and 1 result";
+        return signalPassFailure();
+      }
+      if (causal) {
+        auto mt = dyn_cast_or_null<StringAttr>(opAttr(&op, "mask_type"));
+        if (!mt || mt.getValue() != "causal") {
+          op.emitError("P2 importer: xat.causal_flash_attention supports "
+                       "only mask_type = \"causal\" (sliding-window is not "
+                       "supported)");
+          return signalPassFailure();
+        }
+      }
+      OperationState st(op.getLoc(), "xat.attention");
+      st.addOperands(
+          {op.getOperand(0), op.getOperand(1), op.getOperand(2)});
+      st.addTypes(op.getResult(0).getType());
+      if (auto sc = dyn_cast_or_null<FloatAttr>(opAttr(&op, "scale")))
+        st.addAttribute("scale", sc);
+      if (causal)
+        st.addAttribute("causal", UnitAttr::get(ctx));
+      OpBuilder ab(&op);
+      Operation *attn = ab.create(st);
+      op.getResult(0).replaceAllUsesWith(attn->getResult(0));
       op.erase();
     }
     for (Operation &op : llvm::make_early_inc_range(body)) {
@@ -752,6 +848,14 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     DenseMap<Operation *, SmallVector<int64_t, 6>> transposeInShape;
     // A `xern.broadcast` records its tiling mode (0 = leading, 1 = trailing).
     DenseMap<Operation *, int64_t> broadcastMode;
+    // A `xern.pad` records its 2-D collapsed pads + scalar pad value.
+    DenseMap<Operation *, SmallVector<int64_t, 4>> padParams;
+    DenseMap<Operation *, FloatAttr> padValue;
+    // A `xern.reverse` records its original shape and per-axis flip flags.
+    DenseMap<Operation *, SmallVector<int64_t, 6>> reverseShape;
+    DenseMap<Operation *, SmallVector<int8_t, 6>> reverseFlip;
+    // A `xern.one_hot` records its class count.
+    DenseMap<Operation *, int64_t> oneHotClasses;
     for (Operation *o : ops) {
       StringRef callee = calleeFor(o);
       if (callee.empty()) {
@@ -778,12 +882,21 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         return signalPassFailure();
       }
       // `xern.concatenate` is variadic; the graph composer routes at most 3
-      // inputs into a rectangle, so 2 or 3 operands are accepted.
+      // inputs into a rectangle, so 2 or 3 operands are accepted. `xern.pad`
+      // is 2-operand at the xern level (input + padding_value), but the
+      // padding_value is baked into a kernel attribute so the kernel arity
+      // is 1.
       if (callee == "concat") {
         if (o->getNumOperands() < 2 || o->getNumOperands() > 3 ||
             o->getNumResults() != 1) {
           o->emitError("P2 importer: concatenate expects 2 or 3 inputs and "
                        "1 result");
+          return signalPassFailure();
+        }
+      } else if (callee == "pad") {
+        if (o->getNumOperands() != 2 || o->getNumResults() != 1) {
+          o->emitError("P2 importer: pad expects 2 operands (input, "
+                       "padding_value) and 1 result");
           return signalPassFailure();
         }
       } else {
@@ -1132,6 +1245,158 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
       }
+
+      // @select / @clamp — ternary elementwise. All three operands and the
+      // result share an identical shape (no broadcasting in the kernel; an
+      // earlier `xern.broadcast` is the way to widen a scalar).
+      if (callee == "select" || callee == "clamp") {
+        SmallVector<int64_t> sr = resolvedShape(
+            cast<xern::TensorType>(o->getResult(0).getType()));
+        bool ok = true;
+        for (Value v : o->getOperands())
+          if (resolvedShape(cast<xern::TensorType>(v.getType())) != sr)
+            ok = false;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported ")
+              << (callee == "select" ? "xern.select" : "xern.clamp")
+              << " — all operands and the result must share a shape";
+          return signalPassFailure();
+        }
+      }
+      // @pad — a constant-value pad on a 2-D collapsed view. interior_padding
+      // must be zero (no dilation); padding_value must be a `xern.constant`
+      // scalar (its value is baked into the kernel). The lo/hi pads collapse
+      // to the [R,C] view as (rowsLo,rowsHi,colsLo,colsHi).
+      if (callee == "pad") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        SmallVector<int64_t> si = resolvedShape(t0), so = resolvedShape(
+            cast<xern::TensorType>(o->getResult(0).getType()));
+        auto lo = dyn_cast_or_null<ArrayAttr>(opAttr(o, "edge_padding_low"));
+        auto hi = dyn_cast_or_null<ArrayAttr>(opAttr(o, "edge_padding_high"));
+        auto inter =
+            dyn_cast_or_null<ArrayAttr>(opAttr(o, "interior_padding"));
+        unsigned rank = si.size();
+        bool ok = rank >= 1 && so.size() == rank && lo && hi && inter &&
+                  lo.size() == rank && hi.size() == rank &&
+                  inter.size() == rank;
+        for (unsigned d = 0; d < rank && ok; ++d) {
+          int64_t li = cast<IntegerAttr>(lo[d]).getInt();
+          int64_t hg = cast<IntegerAttr>(hi[d]).getInt();
+          if (cast<IntegerAttr>(inter[d]).getInt() != 0 || li < 0 ||
+              hg < 0 || so[d] != si[d] + li + hg)
+            ok = false;
+        }
+        // Operand 1 must be a `xern.constant` rank-0 scalar — the pad value.
+        Operation *pv = o->getOperand(1).getDefiningOp();
+        FloatAttr valAttr;
+        if (ok) {
+          if (!pv || pv->getName().getStringRef() != "xern.constant")
+            ok = false;
+          else if (auto v = dyn_cast_or_null<DenseElementsAttr>(
+                       opAttr(pv, "value")))
+            valAttr =
+                v.getSplatValue<FloatAttr>(); // a scalar dense splat
+          if (!valAttr)
+            ok = false;
+        }
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.pad — needs equal-rank "
+                       "low/high pads with zero interior padding, and a "
+                       "scalar `xern.constant` padding_value");
+          return signalPassFailure();
+        }
+        // Collapse the per-dim pads to the [R,C] view: row pads are the
+        // outermost dim's pads scaled by the inner-leading product; column
+        // pads are the trailing dim's pads.
+        int64_t rowLo = cast<IntegerAttr>(lo[0]).getInt();
+        int64_t rowHi = cast<IntegerAttr>(hi[0]).getInt();
+        int64_t inner = 1;
+        for (unsigned d = 1; d + 1 < rank; ++d)
+          inner *= so[d];
+        rowLo *= inner;
+        rowHi *= inner;
+        int64_t colLo = cast<IntegerAttr>(lo[rank - 1]).getInt();
+        int64_t colHi = cast<IntegerAttr>(hi[rank - 1]).getInt();
+        // Every interior dim must be unpadded on both sides — otherwise the
+        // 2-D collapse loses the per-axis position info.
+        for (unsigned d = 1; d + 1 < rank && ok; ++d)
+          if (cast<IntegerAttr>(lo[d]).getInt() != 0 ||
+              cast<IntegerAttr>(hi[d]).getInt() != 0)
+            ok = false;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.pad — only the leading "
+                       "and trailing dimensions may be padded (interior "
+                       "dimensions must have zero pad on both sides)");
+          return signalPassFailure();
+        }
+        padParams[o] = {rowLo, rowHi, colLo, colHi};
+        padValue[o] = valAttr;
+      }
+      // @reverse — flip along given dimensions. Validated against the rank
+      // and recorded; the kernel walks the result with index reflection.
+      if (callee == "reverse") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        SmallVector<int64_t> si = resolvedShape(t0);
+        auto dims = dyn_cast_or_null<ArrayAttr>(opAttr(o, "dimensions"));
+        unsigned rank = si.size();
+        bool ok = rank >= 1 && rank <= 6 && dims;
+        SmallVector<int8_t> flip(rank, 0);
+        for (unsigned i = 0; ok && i < dims.size(); ++i) {
+          int64_t d = cast<IntegerAttr>(dims[i]).getInt();
+          if (d < 0 || d >= (int64_t)rank)
+            ok = false;
+          else
+            flip[d] = 1;
+        }
+        if (ok && resolvedShape(cast<xern::TensorType>(
+                      o->getResult(0).getType())) != si)
+          ok = false;
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.reverse — needs valid "
+                       "dimension indices on a rank-1..6 tensor with a "
+                       "shape-preserving result");
+          return signalPassFailure();
+        }
+        reverseShape[o].assign(si.begin(), si.end());
+        reverseFlip[o].assign(flip.begin(), flip.end());
+      }
+      // @one_hot — labels[...] -> result[..., num_classes]. The new axis
+      // must be the trailing dim (axis == rank(labels)), and the result's
+      // leading dims must match the labels' shape.
+      if (callee == "one_hot") {
+        auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
+        SmallVector<int64_t> sl = resolvedShape(t0), sr = resolvedShape(
+            cast<xern::TensorType>(o->getResult(0).getType()));
+        auto nc = dyn_cast_or_null<IntegerAttr>(opAttr(o, "num_classes"));
+        auto ax = dyn_cast_or_null<IntegerAttr>(opAttr(o, "axis"));
+        bool ok = nc && ax && ax.getInt() == (int64_t)sl.size() &&
+                  sr.size() == sl.size() + 1 && sr.back() == nc.getInt();
+        for (size_t d = 0; ok && d < sl.size(); ++d)
+          ok = sr[d] == sl[d];
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xern.one_hot — axis must be "
+                       "the trailing dim and the result's leading dims must "
+                       "match the labels' shape");
+          return signalPassFailure();
+        }
+        oneHotClasses[o] = nc.getInt();
+      }
+      // @qks — Q [T_q, D], K [T_k, D] -> result [T_q, T_k] = softmax(QK^T·s).
+      if (callee == "qks") {
+        SmallVector<int64_t> sq = resolvedShape(
+            cast<xern::TensorType>(o->getOperand(0).getType()));
+        SmallVector<int64_t> sk = resolvedShape(
+            cast<xern::TensorType>(o->getOperand(1).getType()));
+        SmallVector<int64_t> sr = resolvedShape(
+            cast<xern::TensorType>(o->getResult(0).getType()));
+        bool ok = sq.size() == 2 && sk.size() == 2 && sr.size() == 2 &&
+                  sq[1] == sk[1] && sr[0] == sq[0] && sr[1] == sk[0];
+        if (!ok) {
+          o->emitError("P2 importer: unsupported xat.fused_qks — needs 2-D "
+                       "Q [T_q,D] and K [T_k,D] with result [T_q,T_k]");
+          return signalPassFailure();
+        }
+      }
     }
 
     // The Fabric dtensor for a Xern tensor. A CSL kernel is 2-D, so a tensor
@@ -1365,6 +1630,11 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         SmallVector<Value> kops;
         for (auto [opIdx, rawOp] : llvm::enumerate(o->getOperands())) {
           Value xop = resolve(rawOp); // past any folded collectives
+          // @pad's operand 1 is the scalar padding_value constant; the value
+          // is baked into the kernel attr, so the kernel takes only the
+          // input tensor.
+          if (callee == "pad" && opIdx == 1)
+            continue;
           if (auto it = rectResult.find(xop); it != rectResult.end()) {
             kops.push_back(it->second); // a prior op's result — a cross-rect use
           } else {
@@ -1422,6 +1692,23 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           if (auto k = dyn_cast_or_null<IntegerAttr>(opAttr(o, "kind")))
             kernel->setAttr("reduce_kind",
                             StringAttr::get(ctx, reduceKindName(k.getInt())));
+        // A @pad carries its collapsed [rowLo,rowHi,colLo,colHi] + value; a
+        // @reverse its original shape + per-axis flip flags; @one_hot its
+        // class count; @qks its scale.
+        if (auto it = padParams.find(o); it != padParams.end()) {
+          kernel->setAttr("pad_params",
+                          b.getDenseI64ArrayAttr(it->second));
+          kernel->setAttr("pad_value", padValue[o]);
+        }
+        if (auto it = reverseShape.find(o); it != reverseShape.end()) {
+          kernel->setAttr("reverse_in_shape",
+                          b.getDenseI64ArrayAttr(it->second));
+          SmallVector<int64_t> flip64(reverseFlip[o].begin(),
+                                      reverseFlip[o].end());
+          kernel->setAttr("reverse_flip", b.getDenseI64ArrayAttr(flip64));
+        }
+        if (auto it = oneHotClasses.find(o); it != oneHotClasses.end())
+          kernel->setAttr("num_classes", b.getI64IntegerAttr(it->second));
         // A 4-D attention: record (Batch, Heads) so the runtime transposes
         // the `[Batch,Seq,Heads,HeadDim]` inputs into the contiguous batch.
         if (bhBatch)
