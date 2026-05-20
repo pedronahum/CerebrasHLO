@@ -629,6 +629,17 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   softmax (the first half of attention, without the V multiply).
 - **`xat.fused_rms_scale`** — `@rms_scale` is rmsnorm followed by a
   per-feature scale in one tile loop.
+- **`xat.scaled_matmul`**, **`xat.dequant_matmul`**, **`xat.fused_lora_matmul`**
+  — decomposed at the importer into existing kernels rather than fused into
+  one. `scaled_matmul(lhs, rhs, ls, rs)` becomes
+  `(lhs · broadcast(ls)) @ (rhs · broadcast(rs))` (5 ops: 2 broadcasts,
+  2 muls, a contract). `dequant_matmul(lhs, W_q, scale, zp)` becomes
+  `lhs @ ((W_q − broadcast(zp)) · broadcast(scale))` (5 ops). `fused_lora_matmul(x, W, A, B, α)` becomes `x@W + α · (x@A)@B` (7 ops:
+  3 contracts, a scalar `xern.constant` for α, a broadcast, an
+  elementwise mul, and an add). The scales / zero-points may be scalar
+  (rank 0) or per-channel (rank 1) — the existing broadcast handles both;
+  per-block (rank ≥ 2) is a typed error, as is LoRA without an `alpha`
+  attribute.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -660,16 +671,17 @@ E@W2` — an embedding lookup), `p2_head_split` (`Xt = transpose(X,
 (`P = X@W; updated = scatter(base,pos,P); Y = updated + base` — a KV-cache
 write), `p2_mean_center` (`mu = mean(X over D); Y = X -
 broadcast(mu)` — a rank-reducing reduce and the trailing broadcast that
-fans the result back), and `p2_select_clamp` (`S = X@W; C = clamp(lo,S,
-hi); Y = select(gate, C, X)` — the ternary elementwise ops). All run
-end-to-end on the simulator.
+fans the result back), `p2_select_clamp`
+(`S = X@W; C = clamp(lo,S,hi); Y = select(gate, C, X)` — the ternary
+elementwise ops), and `p2_dequant_matmul` (`y = X @ ((W_q − zp) · scale)`
+— a weight-only dequantised matmul, the `xat.dequant_matmul`
+decomposition). All run end-to-end on the simulator.
 
 **Deliberately unsupported for inference (cleanly errored).** A residual
 set of ops needs deeper rewrites we have not done and isn't a
 non-training-transformer concern: `xern.convolution`, `xern.sort`/
 `argsort`, `xern.fft`/`cholesky`/`qr`/`triangular_solve`,
 `xat.varlen_flash_attention`, `xat.paged_attention(_verify)`,
-`xat.scaled_matmul`/`xat.dequant_matmul`/`xat.fused_lora_matmul`/
 `xat.fused_norm_residual_matmul`/`xat.matmul_with_index_lookup_add`,
 `xat.fused_geglu`, `xat.groupnorm_reduce`, the MoE ops (`moe_dispatch`/
 `moe_capacity_bucket`), `xern.iota`/`one_hot` runtime variants, the

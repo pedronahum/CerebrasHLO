@@ -193,3 +193,7 @@ examples/p2_mean_center/*.fabric.mlir
 # select+clamp P2 example: generated CSL and lowered IR
 examples/p2_select_clamp/csl/
 examples/p2_select_clamp/*.fabric.mlir
+
+# dequant-matmul P2 example: generated CSL and lowered IR
+examples/p2_dequant_matmul/csl/
+examples/p2_dequant_matmul/*.fabric.mlir

@@ -599,6 +599,183 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       op.getResult(0).replaceAllUsesWith(attn->getResult(0));
       op.erase();
     }
+    // Quant-aware / LoRA matmul decomposition. These xat ops expand into
+    // small graphs of existing kernels (broadcast / elementwise / contract
+    // / constant); the rewrites synthesise the intermediate xern ops so the
+    // rest of the importer handles them uniformly.
+    //   * `xat.scaled_matmul(lhs, rhs, ls, rs)`        ->
+    //         contract(lhs * broadcast(ls), rhs * broadcast(rs))
+    //   * `xat.dequant_matmul(lhs, W_q, scale, zp, group_size)` ->
+    //         contract(lhs, (W_q - broadcast(zp)) * broadcast(scale))
+    //   * `xat.fused_lora_matmul(x, W, A, B, alpha)`   ->
+    //         x@W + α · (x@A) @ B    (3 contracts + scalar broadcast + mul + add)
+    // The scales may be scalar (rank 0) or per-channel (rank 1) — the
+    // existing `xern.broadcast` handles both cases (suffix = leading-axis
+    // tile, prefix = trailing-axis repeat); a per-block (rank >= 2) scale
+    // shape is a typed error.
+    auto buildTensor = [&](ArrayRef<xern::IndexAttr> idx, Type elt) {
+      return xern::TensorType::get(ctx, idx, elt);
+    };
+    // Build a `xern.broadcast` that widens `from` to match `toIdx`. The xern
+    // type's index list must be a prefix or suffix of `toIdx`'s by name
+    // (the broadcast validation enforces it later).
+    auto buildBroadcast = [&](OpBuilder &ab, Location loc, Value from,
+                              ArrayRef<xern::IndexAttr> toIdx, Type elt) {
+      auto rTy = buildTensor(toIdx, elt);
+      SmallVector<Attribute> addedNames;
+      // "added_indices" lists the *new* index names — those in toIdx not
+      // present in `from`'s. The kernel itself ignores this list (it uses
+      // shape arithmetic), so an over-approximation is fine.
+      auto fromTy = cast<xern::TensorType>(from.getType());
+      DenseSet<StringRef> have;
+      for (xern::IndexAttr fi : fromTy.getIndices())
+        have.insert(fi.getName().getValue());
+      for (xern::IndexAttr ti : toIdx)
+        if (!have.count(ti.getName().getValue()))
+          addedNames.push_back(ti.getName());
+      OperationState st(loc, "xern.broadcast");
+      st.addOperands({from});
+      st.addTypes({rTy});
+      st.addAttribute("added_indices", ArrayAttr::get(ctx, addedNames));
+      return ab.create(st)->getResult(0);
+    };
+    // Build a `xern.elementwise` op for a given kind.
+    auto buildElemwise = [&](OpBuilder &ab, Location loc, Value a, Value b,
+                             StringRef kind) {
+      OperationState st(loc, "xern.elementwise");
+      st.addOperands({a, b});
+      st.addTypes({a.getType()});
+      st.addAttribute("op_kind", StringAttr::get(ctx, kind));
+      return ab.create(st)->getResult(0);
+    };
+    // Build a `xern.contract` that contracts the trailing index of `a`
+    // against the leading index of `b`. The shared index name is the one
+    // both tensors agree on at that position.
+    auto buildContract = [&](OpBuilder &ab, Location loc, Value a, Value b) {
+      auto aTy = cast<xern::TensorType>(a.getType());
+      auto bTy = cast<xern::TensorType>(b.getType());
+      StringRef shared = aTy.getIndices().back().getName().getValue();
+      // Result indices: a's leading dims + b's trailing index.
+      SmallVector<xern::IndexAttr> rIdx;
+      for (size_t i = 0; i + 1 < aTy.getIndices().size(); ++i)
+        rIdx.push_back(aTy.getIndices()[i]);
+      rIdx.push_back(bTy.getIndices().back());
+      auto rTy = buildTensor(rIdx, aTy.getElementType());
+      OperationState st(loc, "xern.contract");
+      st.addOperands({a, b});
+      st.addTypes({rTy});
+      st.addAttribute("contracted_indices",
+                      ArrayAttr::get(ctx, {StringAttr::get(ctx, shared)}));
+      return ab.create(st)->getResult(0);
+    };
+    // `xat.scaled_matmul` decomposition.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.scaled_matmul")
+        continue;
+      if (op.getNumOperands() != 4 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.scaled_matmul expects 4 operands "
+                     "(lhs, rhs, lhs_scale, rhs_scale) and 1 result");
+        return signalPassFailure();
+      }
+      Value lhs = op.getOperand(0), rhs = op.getOperand(1);
+      Value ls = op.getOperand(2), rs = op.getOperand(3);
+      auto lsTy = cast<xern::TensorType>(ls.getType());
+      auto rsTy = cast<xern::TensorType>(rs.getType());
+      if (lsTy.getIndices().size() > 1 || rsTy.getIndices().size() > 1) {
+        op.emitError("P2 importer: unsupported xat.scaled_matmul — only "
+                     "scalar or per-channel (rank <= 1) scales are "
+                     "supported (per-block / per-group scales would need "
+                     "a more elaborate decomposition)");
+        return signalPassFailure();
+      }
+      auto lhsTy = cast<xern::TensorType>(lhs.getType());
+      auto rhsTy = cast<xern::TensorType>(rhs.getType());
+      OpBuilder ab(&op);
+      Value lsBc = buildBroadcast(ab, op.getLoc(), ls, lhsTy.getIndices(),
+                                  lhsTy.getElementType());
+      Value rsBc = buildBroadcast(ab, op.getLoc(), rs, rhsTy.getIndices(),
+                                  rhsTy.getElementType());
+      Value lhsS = buildElemwise(ab, op.getLoc(), lhs, lsBc, "mul");
+      Value rhsS = buildElemwise(ab, op.getLoc(), rhs, rsBc, "mul");
+      Value y = buildContract(ab, op.getLoc(), lhsS, rhsS);
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
+    // `xat.dequant_matmul` decomposition.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.dequant_matmul")
+        continue;
+      if (op.getNumOperands() != 4 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.dequant_matmul expects 4 operands "
+                     "(lhs, weight_quant, scale, zero_point) and 1 result");
+        return signalPassFailure();
+      }
+      Value lhs = op.getOperand(0), wq = op.getOperand(1);
+      Value scale = op.getOperand(2), zp = op.getOperand(3);
+      auto scaleTy = cast<xern::TensorType>(scale.getType());
+      auto zpTy = cast<xern::TensorType>(zp.getType());
+      if (scaleTy.getIndices().size() > 1 || zpTy.getIndices().size() > 1) {
+        op.emitError("P2 importer: unsupported xat.dequant_matmul — only "
+                     "scalar or per-channel (rank <= 1) scale and "
+                     "zero_point are supported");
+        return signalPassFailure();
+      }
+      auto wqTy = cast<xern::TensorType>(wq.getType());
+      OpBuilder ab(&op);
+      Value zpBc = buildBroadcast(ab, op.getLoc(), zp, wqTy.getIndices(),
+                                  wqTy.getElementType());
+      Value wSub = buildElemwise(ab, op.getLoc(), wq, zpBc, "sub");
+      Value sBc = buildBroadcast(ab, op.getLoc(), scale, wqTy.getIndices(),
+                                 wqTy.getElementType());
+      Value w = buildElemwise(ab, op.getLoc(), wSub, sBc, "mul");
+      Value y = buildContract(ab, op.getLoc(), lhs, w);
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
+    // `xat.fused_lora_matmul` decomposition: y = x@W + α · (x@A)@B.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.fused_lora_matmul")
+        continue;
+      if (op.getNumOperands() != 4 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.fused_lora_matmul expects 4 operands "
+                     "(lhs, rhs, lora_a, lora_b) and 1 result");
+        return signalPassFailure();
+      }
+      auto alphaA = dyn_cast_or_null<FloatAttr>(opAttr(&op, "alpha"));
+      if (!alphaA) {
+        op.emitError("P2 importer: xat.fused_lora_matmul needs an `alpha` "
+                     "f32 attribute");
+        return signalPassFailure();
+      }
+      Value x = op.getOperand(0), W = op.getOperand(1);
+      Value A = op.getOperand(2), B = op.getOperand(3);
+      auto resTy = cast<xern::TensorType>(op.getResult(0).getType());
+      OpBuilder ab(&op);
+      // The three matmuls: main = x@W, xa = x@A, xab = xa@B.
+      Value main = buildContract(ab, op.getLoc(), x, W);
+      Value xa = buildContract(ab, op.getLoc(), x, A);
+      Value xab = buildContract(ab, op.getLoc(), xa, B);
+      // The α scale — materialise as a rank-0 `xern.constant`, broadcast to
+      // the result shape, elementwise-mul.
+      auto scalarTy = buildTensor({}, resTy.getElementType());
+      auto denseTy =
+          RankedTensorType::get({}, resTy.getElementType());
+      Attribute alphaDense =
+          DenseElementsAttr::get(denseTy, ArrayRef<float>(
+                                              {static_cast<float>(
+                                                  alphaA.getValueAsDouble())}));
+      OperationState cst(op.getLoc(), "xern.constant");
+      cst.addTypes({scalarTy});
+      cst.addAttribute("value", alphaDense);
+      Value alphaC = ab.create(cst)->getResult(0);
+      Value alphaBc = buildBroadcast(ab, op.getLoc(), alphaC,
+                                     resTy.getIndices(),
+                                     resTy.getElementType());
+      Value scaledLora = buildElemwise(ab, op.getLoc(), xab, alphaBc, "mul");
+      Value y = buildElemwise(ab, op.getLoc(), main, scaledLora, "add");
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
     for (Operation &op : llvm::make_early_inc_range(body)) {
       if (op.getName().getStringRef() != "xat.sv_contract")
         continue;
@@ -1051,13 +1228,15 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       // buffer tiles, result[i] = input[i % inCount], mode 0) or the leading
       // prefix (new *trailing* axes — each element repeats, result[i] =
       // input[i / repeat], mode 1, the shape a reduce result broadcasts back
-      // through). An interior run is unsupported.
+      // through). A rank-0 (scalar) input is the degenerate case — the empty
+      // index list trivially matches both suffix and prefix; mode 0's modulo
+      // by 1 produces the broadcast scalar. An interior run is unsupported.
       if (callee == "broadcast") {
         auto t0 = cast<xern::TensorType>(o->getOperand(0).getType());
         auto tr = cast<xern::TensorType>(o->getResult(0).getType());
         ArrayRef<xern::IndexAttr> in = t0.getIndices(), out = tr.getIndices();
         bool divides =
-            !in.empty() && in.size() <= out.size() &&
+            in.size() <= out.size() &&
             elemCount(o->getResult(0)) % elemCount(o->getOperand(0)) == 0;
         bool suffix = divides, prefix = divides;
         for (size_t i = 0; i < in.size(); ++i) {
@@ -1405,9 +1584,14 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     // view — row-major element order is unchanged, so it is a free reshape.
     auto dtensor = [&](xern::TensorType t) {
       // An unsharded dtensor (empty layout) — sharding is assigned later
-      // by the layout-aware passes (DESIGN.md §17).
+      // by the layout-aware passes (DESIGN.md §17). A rank-0 scalar maps
+      // to a 1-element 1-D buffer so the dtensor printer / parser round-
+      // trips cleanly (the default assembly does not handle an empty shape
+      // list).
       SmallVector<int64_t> shape = resolvedShape(t);
-      if (shape.size() > 2) {
+      if (shape.empty())
+        shape = {1};
+      else if (shape.size() > 2) {
         int64_t rows = 1;
         for (size_t i = 0; i + 1 < shape.size(); ++i)
           rows *= shape[i];
