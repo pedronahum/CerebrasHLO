@@ -776,6 +776,234 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       op.getResult(0).replaceAllUsesWith(y);
       op.erase();
     }
+    // `xat.fused_geglu(x, w_g, w_v, w_d)` -> (gelu(x@w_g) * (x@w_v)) @ w_d.
+    // Five existing ops: contract(x, w_g), gelu, contract(x, w_v),
+    // elementwise mul, contract(gate, w_d).
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.fused_geglu")
+        continue;
+      if (op.getNumOperands() != 4 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.fused_geglu expects 4 operands "
+                     "(x, w_g, w_v, w_d) and 1 result");
+        return signalPassFailure();
+      }
+      Value x = op.getOperand(0), wg = op.getOperand(1);
+      Value wv = op.getOperand(2), wd = op.getOperand(3);
+      OpBuilder ab(&op);
+      Value g = buildContract(ab, op.getLoc(), x, wg);
+      // gelu via the existing xern.gelu op (lowers to @gelu in the composer).
+      OperationState gst(op.getLoc(), "xern.gelu");
+      gst.addOperands({g});
+      gst.addTypes({g.getType()});
+      Value gAct = ab.create(gst)->getResult(0);
+      Value v = buildContract(ab, op.getLoc(), x, wv);
+      Value gate = buildElemwise(ab, op.getLoc(), gAct, v, "mul");
+      Value y = buildContract(ab, op.getLoc(), gate, wd);
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
+    // `xat.fused_norm_residual_matmul(x, residual, gamma, beta, weight)
+    // {norm_kind, epsilon}` -> add + norm + contract. norm_kind == "rmsnorm"
+    // uses rms_reduce (beta dropped, an RMSNorm has no shift); "layernorm"
+    // uses layernorm_reduce. Any other kind is a typed error.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.fused_norm_residual_matmul")
+        continue;
+      if (op.getNumOperands() != 5 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.fused_norm_residual_matmul expects 5 "
+                     "operands (x, residual, gamma, beta, weight) and 1 "
+                     "result");
+        return signalPassFailure();
+      }
+      auto nk = dyn_cast_or_null<StringAttr>(opAttr(&op, "norm_kind"));
+      if (!nk || (nk.getValue() != "rmsnorm" && nk.getValue() != "layernorm")) {
+        op.emitError("P2 importer: xat.fused_norm_residual_matmul needs "
+                     "norm_kind = \"rmsnorm\" or \"layernorm\"");
+        return signalPassFailure();
+      }
+      auto eps = dyn_cast_or_null<FloatAttr>(opAttr(&op, "epsilon"));
+      Value x = op.getOperand(0), residual = op.getOperand(1);
+      Value gamma = op.getOperand(2), beta = op.getOperand(3);
+      Value weight = op.getOperand(4);
+      OpBuilder ab(&op);
+      Value pre = buildElemwise(ab, op.getLoc(), x, residual, "add");
+      Value norm;
+      if (nk.getValue() == "rmsnorm") {
+        // xat.rms_reduce(input, weight) {epsilon} -> @rmsnorm
+        OperationState rst(op.getLoc(), "xat.rms_reduce");
+        rst.addOperands({pre, gamma});
+        rst.addTypes({pre.getType()});
+        if (eps)
+          rst.addAttribute("epsilon", eps);
+        norm = ab.create(rst)->getResult(0);
+      } else {
+        // xat.layernorm_reduce(input, gamma, beta) {epsilon} -> @layernorm
+        OperationState lst(op.getLoc(), "xat.layernorm_reduce");
+        lst.addOperands({pre, gamma, beta});
+        lst.addTypes({pre.getType()});
+        if (eps)
+          lst.addAttribute("epsilon", eps);
+        norm = ab.create(lst)->getResult(0);
+      }
+      Value y = buildContract(ab, op.getLoc(), norm, weight);
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
+    // `xat.matmul_with_index_lookup_add(lhs, rhs, table, indices)` ->
+    // y = (lhs @ rhs) + table[indices]. Three existing ops: a contract, the
+    // embedding-pattern gather, and an elementwise add.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.matmul_with_index_lookup_add")
+        continue;
+      if (op.getNumOperands() != 4 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.matmul_with_index_lookup_add expects "
+                     "4 operands (lhs, rhs, lookup_table, indices) and 1 "
+                     "result");
+        return signalPassFailure();
+      }
+      Value lhs = op.getOperand(0), rhs = op.getOperand(1);
+      Value table = op.getOperand(2), indices = op.getOperand(3);
+      auto resTy = cast<xern::TensorType>(op.getResult(0).getType());
+      OpBuilder ab(&op);
+      Value main = buildContract(ab, op.getLoc(), lhs, rhs);
+      // Build a `xern.gather` with the embedding-lookup attrs the importer's
+      // gather validation expects.
+      auto tableTy = cast<xern::TensorType>(table.getType());
+      int64_t D = tableTy.getIndices().back().getSize();
+      OperationState gst(op.getLoc(), "xern.gather");
+      gst.addOperands({table, indices});
+      gst.addTypes({resTy});
+      auto i64 = IntegerType::get(ctx, 64);
+      gst.addAttribute(
+          "offset_dims",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, resTy.getIndices().size() - 1)}));
+      gst.addAttribute(
+          "collapsed_slice_dims",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 0)}));
+      gst.addAttribute(
+          "start_index_map",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 0)}));
+      gst.addAttribute("index_vector_dim", IntegerAttr::get(i64, 1));
+      gst.addAttribute(
+          "slice_sizes",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 1),
+                               IntegerAttr::get(i64, D)}));
+      Value emb = ab.create(gst)->getResult(0);
+      Value y = buildElemwise(ab, op.getLoc(), main, emb, "add");
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
+    // `xat.groupnorm_reduce(x, gamma, beta) {num_groups, epsilon}` —
+    // channels-last GroupNorm. Reshape `[..., C]` into `[M*G, C/G]` (a
+    // free relabel — same flat buffer in row-major), normalise per group
+    // via mean/var/rsqrt over the trailing dim (using the rank-reducing
+    // @reduce kernel + trailing broadcast), reshape back, then apply
+    // `gamma`/`beta` per-channel via the suffix broadcast.
+    unsigned gnCounter = 0;
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xat.groupnorm_reduce")
+        continue;
+      if (op.getNumOperands() != 3 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: xat.groupnorm_reduce expects 3 operands "
+                     "(input, gamma, beta) and 1 result");
+        return signalPassFailure();
+      }
+      auto ngA = dyn_cast_or_null<IntegerAttr>(opAttr(&op, "num_groups"));
+      auto epsA = dyn_cast_or_null<FloatAttr>(opAttr(&op, "epsilon"));
+      auto xTy = cast<xern::TensorType>(op.getOperand(0).getType());
+      ArrayRef<xern::IndexAttr> xIdx = xTy.getIndices();
+      if (!ngA || xIdx.empty()) {
+        op.emitError("P2 importer: xat.groupnorm_reduce needs `num_groups` "
+                     "and a non-scalar input");
+        return signalPassFailure();
+      }
+      int64_t G = ngA.getInt();
+      int64_t C = xIdx.back().getSize();
+      int64_t M = 1;
+      for (size_t d = 0; d + 1 < xIdx.size(); ++d)
+        M *= xIdx[d].getSize();
+      if (G <= 0 || C % G != 0) {
+        op.emitError("P2 importer: xat.groupnorm_reduce — num_groups must "
+                     "divide the trailing channel dimension");
+        return signalPassFailure();
+      }
+      Value x = op.getOperand(0), gamma = op.getOperand(1);
+      Value beta = op.getOperand(2);
+      Type elt = xTy.getElementType();
+      unsigned tag = gnCounter++;
+      auto mkIdx = [&](StringRef base, int64_t size) {
+        return xern::IndexAttr::get(
+            ctx, StringAttr::get(ctx, base.str() + "_" + std::to_string(tag)),
+            size);
+      };
+      xern::IndexAttr mgIdx = mkIdx("__gn_mg", M * G);
+      xern::IndexAttr cgIdx = mkIdx("__gn_cg", C / G);
+      SmallVector<xern::IndexAttr> mgcg = {mgIdx, cgIdx};
+      auto mgcgTy = buildTensor(mgcg, elt);
+      OpBuilder ab(&op);
+      // 1. reshape input [..., C] -> [M*G, C/G] (free buffer relabel).
+      auto buildReshape = [&](Value from, xern::TensorType toTy) {
+        OperationState st(op.getLoc(), "xern.reshape");
+        st.addOperands({from});
+        st.addTypes({toTy});
+        return ab.create(st)->getResult(0);
+      };
+      Value xr = buildReshape(x, mgcgTy);
+      // 2. mu = mean(xr, over cg)  -> [M*G]
+      auto buildReduce = [&](Value from, StringRef kind, int kindEnum,
+                             xern::IndexAttr droppedIdx,
+                             ArrayRef<xern::IndexAttr> resIdx) {
+        OperationState st(op.getLoc(), "xern.reduce");
+        st.addOperands({from});
+        st.addTypes({buildTensor(resIdx, elt)});
+        st.addAttribute(
+            "kind", IntegerAttr::get(IntegerType::get(ctx, 32), kindEnum));
+        st.addAttribute(
+            "over_indices",
+            ArrayAttr::get(ctx, {droppedIdx.getName()}));
+        (void)kind;
+        return ab.create(st)->getResult(0);
+      };
+      Value mu = buildReduce(xr, "mean", /*Mean=*/1, cgIdx, {mgIdx});
+      // 3. broadcast mu to [M*G, C/G] (trailing axis added — prefix mode).
+      Value muBc = buildBroadcast(ab, op.getLoc(), mu, mgcg, elt);
+      // 4. centered = xr - muBc
+      Value centered = buildElemwise(ab, op.getLoc(), xr, muBc, "sub");
+      // 5. sq = centered * centered
+      Value sq = buildElemwise(ab, op.getLoc(), centered, centered, "mul");
+      // 6. var = mean(sq, over cg) -> [M*G]
+      Value var = buildReduce(sq, "mean", 1, cgIdx, {mgIdx});
+      // 7. var + eps, then rsqrt.
+      float epsVal = epsA ? static_cast<float>(epsA.getValueAsDouble())
+                          : 1e-5f;
+      auto scalarTy = buildTensor({}, elt);
+      auto denseTy = RankedTensorType::get({}, elt);
+      Attribute epsDense =
+          DenseElementsAttr::get(denseTy, ArrayRef<float>({epsVal}));
+      OperationState cst(op.getLoc(), "xern.constant");
+      cst.addTypes({scalarTy});
+      cst.addAttribute("value", epsDense);
+      Value epsC = ab.create(cst)->getResult(0);
+      Value epsBc = buildBroadcast(ab, op.getLoc(), epsC, {mgIdx}, elt);
+      Value varE = buildElemwise(ab, op.getLoc(), var, epsBc, "add");
+      // rsqrt via xern.unary {op_kind = "rsqrt"}.
+      OperationState ru(op.getLoc(), "xern.unary");
+      ru.addOperands({varE});
+      ru.addTypes({varE.getType()});
+      ru.addAttribute("op_kind", StringAttr::get(ctx, "rsqrt"));
+      Value rsig = ab.create(ru)->getResult(0);
+      // 8. broadcast rsig to [M*G, C/G], multiply with centered.
+      Value rsigBc = buildBroadcast(ab, op.getLoc(), rsig, mgcg, elt);
+      Value normedR = buildElemwise(ab, op.getLoc(), centered, rsigBc, "mul");
+      // 9. reshape back to the original shape, then apply gamma and beta.
+      Value normed = buildReshape(normedR, xTy);
+      Value gammaBc = buildBroadcast(ab, op.getLoc(), gamma, xIdx, elt);
+      Value scaled = buildElemwise(ab, op.getLoc(), normed, gammaBc, "mul");
+      Value betaBc = buildBroadcast(ab, op.getLoc(), beta, xIdx, elt);
+      Value y = buildElemwise(ab, op.getLoc(), scaled, betaBc, "add");
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
     for (Operation &op : llvm::make_early_inc_range(body)) {
       if (op.getName().getStringRef() != "xat.sv_contract")
         continue;

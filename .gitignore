@@ -197,3 +197,7 @@ examples/p2_select_clamp/*.fabric.mlir
 # dequant-matmul P2 example: generated CSL and lowered IR
 examples/p2_dequant_matmul/csl/
 examples/p2_dequant_matmul/*.fabric.mlir
+
+# fused-geglu P2 example: generated CSL and lowered IR
+examples/p2_fused_geglu/csl/
+examples/p2_fused_geglu/*.fabric.mlir

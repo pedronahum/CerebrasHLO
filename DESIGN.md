@@ -640,6 +640,27 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   (rank 0) or per-channel (rank 1) — the existing broadcast handles both;
   per-block (rank ≥ 2) is a typed error, as is LoRA without an `alpha`
   attribute.
+- **`xat.fused_geglu`** — decomposed into 5 ops: `contract(x, w_g)` →
+  `gelu` → `contract(x, w_v)` → elementwise `mul` → `contract(gate, w_d)`.
+  A sibling of `@swiglu` with gelu instead of silu.
+- **`xat.fused_norm_residual_matmul`** — the canonical Transformer
+  prologue (residual-add → norm → matmul) decomposed into 3 ops: an
+  elementwise `add`, then either `xat.rms_reduce` → `@rmsnorm` or
+  `xat.layernorm_reduce` → `@layernorm` (depending on the `norm_kind`
+  attr), then a `contract` against the projection weight. An unknown
+  `norm_kind` is a typed error.
+- **`xat.matmul_with_index_lookup_add`** — `y = lhs @ rhs + table[indices]`
+  decomposed into 3 ops: a `contract`, the embedding-pattern `gather`, and
+  an elementwise `add`. The lookup pattern matches the `@gather` kernel's
+  constraints (rank-2 table indexed by a row-wise id vector).
+- **`xat.groupnorm_reduce`** — channels-last GroupNorm decomposed into a
+  long chain that reuses `xern.reshape`/`xern.reduce`/`xern.broadcast`/
+  `xern.elementwise`/`xern.unary`. The trick is to *reshape* `[…, C]` to
+  `[M·G, C/G]` (free buffer relabel), do per-row mean/variance over the
+  trailing `C/G` axis with the rank-reducing `@reduce` and the trailing
+  broadcast, normalise with an `rsqrt`, reshape back, and apply
+  `gamma`/`beta` with the suffix broadcast. `num_groups` must divide the
+  trailing channel dim.
 - **`xern.collective`** — an FSDP all-gather / gradient all-reduce. These are
   cross-system orchestration ops, the same SwarmX-level concern SDY ingestion
   drops for data-parallel sharding. CerebrasHLO compiles one wafer, where the
@@ -673,17 +694,18 @@ write), `p2_mean_center` (`mu = mean(X over D); Y = X -
 broadcast(mu)` — a rank-reducing reduce and the trailing broadcast that
 fans the result back), `p2_select_clamp`
 (`S = X@W; C = clamp(lo,S,hi); Y = select(gate, C, X)` — the ternary
-elementwise ops), and `p2_dequant_matmul` (`y = X @ ((W_q − zp) · scale)`
+elementwise ops), `p2_dequant_matmul` (`y = X @ ((W_q − zp) · scale)`
 — a weight-only dequantised matmul, the `xat.dequant_matmul`
-decomposition). All run end-to-end on the simulator.
+decomposition), and `p2_fused_geglu` (`y = (gelu(x@wg) * (x@wv)) @ wd`
+— the GeGLU MLP block, decomposed into 5 graph-composer kernels). All
+run end-to-end on the simulator.
 
 **Deliberately unsupported for inference (cleanly errored).** A residual
 set of ops needs deeper rewrites we have not done and isn't a
 non-training-transformer concern: `xern.convolution`, `xern.sort`/
 `argsort`, `xern.fft`/`cholesky`/`qr`/`triangular_solve`,
 `xat.varlen_flash_attention`, `xat.paged_attention(_verify)`,
-`xat.fused_norm_residual_matmul`/`xat.matmul_with_index_lookup_add`,
-`xat.fused_geglu`, `xat.groupnorm_reduce`, the MoE ops (`moe_dispatch`/
+the MoE ops (`moe_dispatch`/
 `moe_capacity_bucket`), `xern.iota`/`one_hot` runtime variants, the
 dynamic-shape ops (`dynamic_slice`/`dynamic_update_slice`/
 `dynamic_reshape`/`dynamic_broadcast_in_dim`/`dynamic_pad`/`dynamic_gather`/
