@@ -116,6 +116,8 @@
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+
+#include <random>
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1179,6 +1181,244 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                             : indexBinding.lookup(idx.getName().getValue()));
       return shape;
     };
+
+    // Materialise compile-time-deterministic tensors as `xern.constant`s.
+    // `xern.iota` and `xern.rng` produce data that depends only on attrs
+    // (plus, for rng, scalar `xern.constant` bounds); the importer evaluates
+    // them at compile time and emits a `xern.constant` with the same shape.
+    // The rest of the pipeline then handles it like any host-supplied input.
+    // Both rewrites run *after* monomorphisation so polymorphic sizes are
+    // already bound by `--index-sizes`.
+    //
+    // The xern type may carry any element type (commonly i32 for iota /
+    // labels); the kernels operate on f32, so the materialised constant
+    // is f32 — small integer values are exact in f32.
+    auto rebuildAsF32 = [&](xern::TensorType orig, ArrayRef<int64_t> shape) {
+      SmallVector<xern::IndexAttr> idxs;
+      for (size_t d = 0; d < shape.size(); ++d)
+        idxs.push_back(xern::IndexAttr::get(
+            ctx, orig.getIndices()[d].getName(), shape[d]));
+      return xern::TensorType::get(ctx, idxs, Float32Type::get(ctx));
+    };
+    auto allConcrete = [](ArrayRef<int64_t> s) {
+      for (int64_t v : s)
+        if (v <= 0)
+          return false;
+      return !s.empty() || true; // a rank-0 result is also concrete
+    };
+    unsigned rngSeedCounter = 0;
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      StringRef nm = op.getName().getStringRef();
+      bool isIota = nm == "xern.iota";
+      bool isRng = nm == "xern.rng";
+      if (!isIota && !isRng)
+        continue;
+      auto rt = dyn_cast<xern::TensorType>(op.getResult(0).getType());
+      if (!rt) {
+        op.emitError("P2 importer: ") << nm << " must produce !xern.tensor";
+        return signalPassFailure();
+      }
+      SmallVector<int64_t> shape = resolvedShape(rt);
+      if (!allConcrete(shape)) {
+        op.emitError("P2 importer: ")
+            << nm << " result is shape-polymorphic — every index must bind "
+                     "to a concrete size (pass --index-sizes=…)";
+        return signalPassFailure();
+      }
+      int64_t total = 1;
+      for (int64_t d : shape)
+        total *= d;
+      SmallVector<float> vals(total);
+      if (isIota) {
+        auto dimA =
+            dyn_cast_or_null<IntegerAttr>(opAttr(&op, "iota_dimension"));
+        int64_t rank = shape.size();
+        if (!dimA || dimA.getInt() < 0 || dimA.getInt() >= rank) {
+          op.emitError("P2 importer: xern.iota needs an iota_dimension in "
+                       "[0, rank)");
+          return signalPassFailure();
+        }
+        int64_t dim = dimA.getInt(), inner = 1;
+        for (int64_t d = dim + 1; d < rank; ++d)
+          inner *= shape[d];
+        for (int64_t i = 0; i < total; ++i)
+          vals[i] = static_cast<float>((i / inner) % shape[dim]);
+      } else {
+        // `xern.rng(a, b) {distribution}` — operands 0 and 1 must be scalar
+        // `xern.constant`s (uniform: min/max; normal: mean/std). The seed
+        // is a per-op counter so two rngs in one program differ.
+        if (op.getNumOperands() != 2) {
+          op.emitError("P2 importer: xern.rng expects 2 scalar bounds");
+          return signalPassFailure();
+        }
+        auto distA = dyn_cast_or_null<StringAttr>(opAttr(&op, "distribution"));
+        auto readScalar = [&](Value v, float &out) {
+          Operation *d = v.getDefiningOp();
+          if (!d || d->getName().getStringRef() != "xern.constant")
+            return false;
+          auto va = dyn_cast_or_null<DenseElementsAttr>(opAttr(d, "value"));
+          if (!va || !va.isSplat())
+            return false;
+          out = va.getSplatValue<APFloat>().convertToFloat();
+          return true;
+        };
+        float a = 0.0f, c = 1.0f;
+        if (!distA || !readScalar(op.getOperand(0), a) ||
+            !readScalar(op.getOperand(1), c)) {
+          op.emitError("P2 importer: xern.rng needs a `distribution` attr "
+                       "and two scalar `xern.constant` bounds");
+          return signalPassFailure();
+        }
+        std::mt19937 rng(/*seed=*/42 + rngSeedCounter++);
+        if (distA.getValue() == "uniform") {
+          std::uniform_real_distribution<float> u(a, c);
+          for (int64_t i = 0; i < total; ++i)
+            vals[i] = u(rng);
+        } else if (distA.getValue() == "normal") {
+          std::normal_distribution<float> n(a, c);
+          for (int64_t i = 0; i < total; ++i)
+            vals[i] = n(rng);
+        } else {
+          op.emitError("P2 importer: xern.rng — unsupported distribution '")
+              << distA.getValue() << "' (uniform / normal)";
+          return signalPassFailure();
+        }
+      }
+      auto newTy = rebuildAsF32(rt, shape);
+      auto denseTy =
+          RankedTensorType::get(shape, Float32Type::get(ctx));
+      auto value = DenseElementsAttr::get(denseTy, ArrayRef<float>(vals));
+      OperationState st(op.getLoc(), "xern.constant");
+      st.addTypes({newTy});
+      st.addAttribute("value", value);
+      OpBuilder ab(&op);
+      Value c = ab.create(st)->getResult(0);
+      op.getResult(0).replaceAllUsesWith(c);
+      op.erase();
+    }
+
+    // Multi-axis trailing reduce -> reshape + single-axis reduce. The
+    // @reduce kernel handles only a single trailing axis; XERN's groupnorm
+    // decomposition (and others) reduces over several. Flatten them with a
+    // free `xern.reshape` first — the row-major flat buffer is unchanged.
+    unsigned reduceSynthCounter = 0;
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xern.reduce")
+        continue;
+      auto oi = dyn_cast_or_null<ArrayAttr>(opAttr(&op, "over_indices"));
+      if (!oi || oi.size() <= 1)
+        continue;
+      auto t0 = cast<xern::TensorType>(op.getOperand(0).getType());
+      ArrayRef<xern::IndexAttr> idx = t0.getIndices();
+      unsigned k = oi.size();
+      if (idx.size() < k)
+        continue; // let the main validation error
+      bool trailing = true;
+      for (unsigned d = 0; d < k; ++d)
+        if (cast<StringAttr>(oi[d]).getValue() !=
+            idx[idx.size() - k + d].getName().getValue())
+          trailing = false;
+      if (!trailing)
+        continue; // not strictly trailing — leave for the main validation
+      int64_t synthSize = 1;
+      bool concrete = true;
+      for (unsigned d = idx.size() - k; d < idx.size(); ++d) {
+        int64_t s = idx[d].getSize() >= 0
+                        ? idx[d].getSize()
+                        : indexBinding.lookup(idx[d].getName().getValue());
+        if (s <= 0) {
+          concrete = false;
+          break;
+        }
+        synthSize *= s;
+      }
+      if (!concrete)
+        continue; // polymorphic — let the main validation error
+      SmallVector<xern::IndexAttr> rsIdx(idx.begin(),
+                                         idx.begin() + (idx.size() - k));
+      auto synthName = StringAttr::get(
+          ctx, "__rd_flat_" + std::to_string(reduceSynthCounter++));
+      rsIdx.push_back(xern::IndexAttr::get(ctx, synthName, synthSize));
+      auto rsTy =
+          xern::TensorType::get(ctx, rsIdx, t0.getElementType());
+      OpBuilder ab(&op);
+      OperationState rst(op.getLoc(), "xern.reshape");
+      rst.addOperands({op.getOperand(0)});
+      rst.addTypes({rsTy});
+      Value reshaped = ab.create(rst)->getResult(0);
+      OperationState redSt(op.getLoc(), "xern.reduce");
+      redSt.addOperands({reshaped});
+      redSt.addTypes({op.getResult(0).getType()});
+      if (auto kAttr = opAttr(&op, "kind"))
+        redSt.addAttribute("kind", kAttr);
+      redSt.addAttribute("over_indices",
+                         ArrayAttr::get(ctx, {synthName}));
+      Value newRed = ab.create(redSt)->getResult(0);
+      op.getResult(0).replaceAllUsesWith(newRed);
+      op.erase();
+    }
+
+    // Interior-axis `xern.broadcast` (input is a contiguous middle slice of
+    // the output's index list — e.g. gamma `[C]` broadcast to `[B, C, S]`
+    // for groupnorm). Split into two existing-mode broadcasts: first add
+    // the trailing axes (trailing mode), then the leading axes (leading
+    // mode). Both intermediate types reuse the original output's index
+    // names, so no synthetic indices leak.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xern.broadcast")
+        continue;
+      auto t0 = cast<xern::TensorType>(op.getOperand(0).getType());
+      auto tr = cast<xern::TensorType>(op.getResult(0).getType());
+      ArrayRef<xern::IndexAttr> in = t0.getIndices(), out = tr.getIndices();
+      if (in.empty() || in.size() >= out.size())
+        continue;
+      // Find input's first index in output.
+      int firstInOut = -1;
+      for (size_t d = 0; d < out.size(); ++d)
+        if (out[d].getName() == in[0].getName()) {
+          firstInOut = static_cast<int>(d);
+          break;
+        }
+      if (firstInOut < 0)
+        continue;
+      bool contig = firstInOut + (int)in.size() <= (int)out.size();
+      for (size_t d = 0; contig && d < in.size(); ++d)
+        if (out[firstInOut + d].getName() != in[d].getName())
+          contig = false;
+      if (!contig)
+        continue;
+      int L = firstInOut;
+      int T = (int)out.size() - L - (int)in.size();
+      if (L == 0 || T == 0)
+        continue; // existing single-mode path handles these cleanly
+      // Step 1: input -> intermediate (input + T trailing output axes).
+      SmallVector<xern::IndexAttr> midIdx(in.begin(), in.end());
+      for (int d = 0; d < T; ++d)
+        midIdx.push_back(out[L + (int)in.size() + d]);
+      auto midTy =
+          xern::TensorType::get(ctx, midIdx, t0.getElementType());
+      OpBuilder ab(&op);
+      OperationState bc1(op.getLoc(), "xern.broadcast");
+      bc1.addOperands({op.getOperand(0)});
+      bc1.addTypes({midTy});
+      // added_indices on bc1 is the trailing-T axes.
+      SmallVector<Attribute> add1;
+      for (int d = 0; d < T; ++d)
+        add1.push_back(out[L + (int)in.size() + d].getName());
+      bc1.addAttribute("added_indices", ArrayAttr::get(ctx, add1));
+      Value mid = ab.create(bc1)->getResult(0);
+      // Step 2: intermediate -> output (leading L axes added).
+      OperationState bc2(op.getLoc(), "xern.broadcast");
+      bc2.addOperands({mid});
+      bc2.addTypes({tr});
+      SmallVector<Attribute> add2;
+      for (int d = 0; d < L; ++d)
+        add2.push_back(out[d].getName());
+      bc2.addAttribute("added_indices", ArrayAttr::get(ctx, add2));
+      Value y = ab.create(bc2)->getResult(0);
+      op.getResult(0).replaceAllUsesWith(y);
+      op.erase();
+    }
 
     // The op graph, in program order, plus the xern.return.
     //

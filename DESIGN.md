@@ -619,6 +619,27 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   a same-element-type `xern.convert` — all fold to identity. The device is
   f32-only, so the host boundary is the precision boundary; an actual
   precision-changing variant is a typed error.
+- **`xern.iota`** and **`xern.rng`** — both are deterministic from attrs
+  (rng takes two scalar `xern.constant` bounds plus a `distribution` —
+  `uniform` or `normal`). The importer evaluates them at compile time and
+  emits a `xern.constant` with the materialised dense buffer; the host
+  receives the values via `xern.host_constants` like any other constant.
+  rng uses a per-op-counter-seeded `std::mt19937` so two rngs in one program
+  differ but the same dump is reproducible. Polymorphic results need
+  `--index-sizes`; an unknown distribution is a typed error.
+- **Two normalisations of decomposed graphs** — the import pre-pass also
+  reshapes the IR so the downstream kernels (which assume single-axis
+  trailing reduce, prefix/suffix broadcast) accept patterns XERN emits
+  after its own decompositions:
+  - **Multi-axis trailing reduce** (`xern.reduce` over the last *k* indices,
+    as in groupnorm) — rewritten to a free `xern.reshape` flattening the
+    *k* trailing axes into one synthetic `__rd_flat_*` index, followed by a
+    single-axis reduce. Row-major preserves correctness.
+  - **Interior-axis broadcast** (input indices are a contiguous *middle*
+    slice of the output's, e.g. `[C] → [B, C, S]` for per-channel γ/β)
+    — split into two existing-mode broadcasts: first add the trailing axes
+    (input is a leading prefix → trailing/repeat mode), then the leading
+    axes (intermediate is a trailing suffix → leading/tile mode).
 - **Flash / causal-flash attention** — `xat.flash_attention` and
   `xat.causal_flash_attention` route to `xat.attention` (the math is
   identical — tile-loop predication is the kernel's responsibility). A
@@ -706,8 +727,8 @@ non-training-transformer concern: `xern.convolution`, `xern.sort`/
 `argsort`, `xern.fft`/`cholesky`/`qr`/`triangular_solve`,
 `xat.varlen_flash_attention`, `xat.paged_attention(_verify)`,
 the MoE ops (`moe_dispatch`/
-`moe_capacity_bucket`), `xern.iota`/`one_hot` runtime variants, the
-dynamic-shape ops (`dynamic_slice`/`dynamic_update_slice`/
+`moe_capacity_bucket`), `xern.custom_call` (the generic XERN escape
+hatch), the dynamic-shape ops (`dynamic_slice`/`dynamic_update_slice`/
 `dynamic_reshape`/`dynamic_broadcast_in_dim`/`dynamic_pad`/`dynamic_gather`/
 `dynamic_iota`/`dynamic_conv`/`real_dynamic_slice`/`get_dimension_size`/
 `set_dimension_size`), and the complex / bit-level ops (`complex`/`real`/
