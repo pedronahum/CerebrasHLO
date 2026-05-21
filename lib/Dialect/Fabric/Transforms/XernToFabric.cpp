@@ -430,13 +430,22 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     Operation *kernelOp = nullptr;
     for (Operation *e : entries) {
       Block *bb = kernelBody(e);
-      if (!bb || bb->getNumArguments() != 0 || numCalls(e) != 1)
+      if (!bb || bb->getNumArguments() != 0 || numCalls(e) == 0)
         continue; // not a driver
-      for (Operation &o : *bb)
-        if (o.getName().getStringRef() == "xern.call")
-          if (auto c = dyn_cast_or_null<FlatSymbolRefAttr>(
-                  opAttr(&o, "callee")))
-            kernelOp = kernelBySym.lookup(c.getValue());
+      if (numCalls(e) == 1) {
+        // Unwrap to the callee — its block args are the program's host
+        // inputs (the driver only supplies host constants).
+        for (Operation &o : *bb)
+          if (o.getName().getStringRef() == "xern.call")
+            if (auto c = dyn_cast_or_null<FlatSymbolRefAttr>(
+                    opAttr(&o, "callee")))
+              kernelOp = kernelBySym.lookup(c.getValue());
+      } else {
+        // A multi-call driver — pick `main` itself and let `xern.call`
+        // inlining flatten the body. This is the common shape of dumps
+        // that wire together several forward kernels.
+        kernelOp = e;
+      }
       if (kernelOp)
         break;
     }
@@ -1252,6 +1261,10 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
         auto distA = dyn_cast_or_null<StringAttr>(opAttr(&op, "distribution"));
+        // Read a scalar bound from a `xern.constant` — the value may be a
+        // float (most rng) or an integer (e.g. id-range rng for sparse
+        // batches). Both convert to f32 since the materialised buffer is
+        // f32 (the gather kernel reads ids as f32).
         auto readScalar = [&](Value v, float &out) {
           Operation *d = v.getDefiningOp();
           if (!d || d->getName().getStringRef() != "xern.constant")
@@ -1259,8 +1272,20 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           auto va = dyn_cast_or_null<DenseElementsAttr>(opAttr(d, "value"));
           if (!va || !va.isSplat())
             return false;
-          out = va.getSplatValue<APFloat>().convertToFloat();
-          return true;
+          Type et = va.getElementType();
+          if (et.isIntOrIndex()) {
+            out = static_cast<float>(va.getSplatValue<APInt>().getSExtValue());
+            return true;
+          }
+          if (isa<FloatType>(et)) {
+            APFloat fp = va.getSplatValue<APFloat>();
+            bool lost = false;
+            fp.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven,
+                       &lost);
+            out = fp.convertToFloat();
+            return true;
+          }
+          return false;
         };
         float a = 0.0f, c = 1.0f;
         if (!distA || !readScalar(op.getOperand(0), a) ||
@@ -1420,6 +1445,113 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       op.erase();
     }
 
+    // `xern.custom_call` — only the Sparsecore embedding-lookup pattern is
+    // recognised. `sc_embedding_lookup(table, sparse_batch)` looks up each
+    // id, then combines (mean / sum / max) across the per-sample id slot:
+    //   gathered    = table[ids]              [B, MaxIds, D]
+    //   transposed  = gathered.transpose      [B, D, MaxIds]
+    //   y           = reduce_<combiner>       [B, D]
+    // The combiner is the leading token of `backend_config`. Other call
+    // targets are typed errors. Runs after monomorphisation so
+    // `indexBinding` is available for the slice_sizes' `D` extraction.
+    for (Operation &op : llvm::make_early_inc_range(body)) {
+      if (op.getName().getStringRef() != "xern.custom_call")
+        continue;
+      auto target =
+          dyn_cast_or_null<StringAttr>(opAttr(&op, "call_target_name"));
+      if (!target || target.getValue() != "sc_embedding_lookup") {
+        op.emitError("P2 importer: unsupported xern.custom_call '")
+            << (target ? target.getValue() : "?")
+            << "' — only sc_embedding_lookup is implemented";
+        return signalPassFailure();
+      }
+      if (op.getNumOperands() != 2 || op.getNumResults() != 1) {
+        op.emitError("P2 importer: sc_embedding_lookup expects 2 operands "
+                     "(table, sparse_batch) and 1 result");
+        return signalPassFailure();
+      }
+      auto bcA = dyn_cast_or_null<StringAttr>(opAttr(&op, "backend_config"));
+      StringRef combiner = bcA ? bcA.getValue().split('|').first : "mean";
+      int32_t redKind = 1; // default to Mean
+      if (combiner == "sum")
+        redKind = 0;
+      else if (combiner == "mean")
+        redKind = 1;
+      else if (combiner == "max")
+        redKind = 2;
+      else {
+        op.emitError("P2 importer: sc_embedding_lookup combiner '")
+            << combiner << "' is unsupported (sum / mean / max)";
+        return signalPassFailure();
+      }
+      Value table = op.getOperand(0);
+      Value ids = op.getOperand(1);
+      auto tableTy = cast<xern::TensorType>(table.getType());
+      auto idsTy = cast<xern::TensorType>(ids.getType());
+      auto resTy = cast<xern::TensorType>(op.getResult(0).getType());
+      if (tableTy.getIndices().size() != 2 || idsTy.getIndices().size() != 2 ||
+          resTy.getIndices().size() != 2) {
+        op.emitError("P2 importer: sc_embedding_lookup needs rank-2 table, "
+                     "rank-2 sparse_batch, rank-2 result");
+        return signalPassFailure();
+      }
+      Type f32 = Float32Type::get(ctx);
+      OpBuilder ab(&op);
+      // 1. gather: table [V, D], ids [B, MaxIds] -> [B, MaxIds, D].
+      SmallVector<xern::IndexAttr> gIdx = {idsTy.getIndices()[0],
+                                           idsTy.getIndices()[1],
+                                           tableTy.getIndices()[1]};
+      auto gTy = xern::TensorType::get(ctx, gIdx, f32);
+      int64_t D = tableTy.getIndices()[1].getSize() >= 0
+                      ? tableTy.getIndices()[1].getSize()
+                      : indexBinding.lookup(
+                            tableTy.getIndices()[1].getName().getValue());
+      OperationState gst(op.getLoc(), "xern.gather");
+      gst.addOperands({table, ids});
+      gst.addTypes({gTy});
+      auto i64 = IntegerType::get(ctx, 64);
+      gst.addAttribute(
+          "offset_dims",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 2)}));
+      gst.addAttribute(
+          "collapsed_slice_dims",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 0)}));
+      gst.addAttribute(
+          "start_index_map",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 0)}));
+      gst.addAttribute("index_vector_dim", IntegerAttr::get(i64, 1));
+      gst.addAttribute(
+          "slice_sizes",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 1),
+                               IntegerAttr::get(i64, D)}));
+      Value gathered = ab.create(gst)->getResult(0);
+      // 2. transpose [B, MaxIds, D] -> [B, D, MaxIds] (perm = [0, 2, 1]).
+      SmallVector<xern::IndexAttr> tIdx = {gIdx[0], gIdx[2], gIdx[1]};
+      auto tTy = xern::TensorType::get(ctx, tIdx, f32);
+      OperationState trSt(op.getLoc(), "xern.transpose");
+      trSt.addOperands({gathered});
+      trSt.addTypes({tTy});
+      trSt.addAttribute(
+          "permutation",
+          ArrayAttr::get(ctx, {IntegerAttr::get(i64, 0),
+                               IntegerAttr::get(i64, 2),
+                               IntegerAttr::get(i64, 1)}));
+      Value transposed = ab.create(trSt)->getResult(0);
+      // 3. reduce_<combiner> over the trailing (MaxIds) index -> [B, D].
+      SmallVector<xern::IndexAttr> redIdx = {gIdx[0], gIdx[2]};
+      auto redTy = xern::TensorType::get(ctx, redIdx, f32);
+      OperationState redSt(op.getLoc(), "xern.reduce");
+      redSt.addOperands({transposed});
+      redSt.addTypes({redTy});
+      redSt.addAttribute("kind",
+                         IntegerAttr::get(IntegerType::get(ctx, 32), redKind));
+      redSt.addAttribute("over_indices",
+                         ArrayAttr::get(ctx, {tIdx.back().getName()}));
+      Value reduced = ab.create(redSt)->getResult(0);
+      op.getResult(0).replaceAllUsesWith(reduced);
+      op.erase();
+    }
+
     // The op graph, in program order, plus the xern.return.
     //
     // A `xern.collective` is folded out here. FSDP collectives (all-gather of
@@ -1462,6 +1594,25 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
         }
         aliased[op.getResult(0)] = op.getOperand(0);
         continue;
+      }
+      // `builtin.unrealized_conversion_cast` between CerebrasHLO-side xern
+      // tensor types (the import dialect parses `xern.tensor`,
+      // `xern.embedding_table` and `xern.sparse_batch` as the same internal
+      // `TensorType`) is a no-op marker that the rest of the pipeline
+      // shouldn't see. Fold to identity if the operand and result are both
+      // `xern.tensor` with the same resolved shape — element types may
+      // differ (the rng/iota fold normalises to f32; the device is f32
+      // only, so a bf16/i32 cast is also identity at the buffer level).
+      if (nm == "builtin.unrealized_conversion_cast") {
+        if (op.getNumOperands() == 1 && op.getNumResults() == 1) {
+          auto inTy = dyn_cast<xern::TensorType>(op.getOperand(0).getType());
+          auto outTy = dyn_cast<xern::TensorType>(op.getResult(0).getType());
+          if (inTy && outTy &&
+              resolvedShape(inTy) == resolvedShape(outTy)) {
+            aliased[op.getResult(0)] = op.getOperand(0);
+            continue;
+          }
+        }
       }
       ops.push_back(&op);
     }
@@ -2236,10 +2387,12 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       DTensorType resDt = rowTile ? dtensorRow(resTy) : dtensor(resTy);
       // A rank-reducing @reduce yields one scalar per row; its result keeps
       // every leading index but drops the trailing one, which may leave a
-      // 1-D xern type. Represent it as a 2-D `[R,1]` dtensor so the graph
-      // composer (which needs 2-D kernel outputs) accepts it. (@reduce is
-      // not row-replicable, so resDt is always unsharded here.)
-      if (callee == "reduce") {
+      // 1-D xern type. Promote *only* the 1-D case to a 2-D `[R,1]` dtensor
+      // so the graph composer (which needs 2-D kernel outputs) accepts it.
+      // For rank-≥2 results the standard 2-D collapse `[prod(leading),
+      // last]` is already correct (and preserves the gemm-feeding shape).
+      // (@reduce is not row-replicable, so resDt is always unsharded here.)
+      if (callee == "reduce" && resTy.getIndices().size() <= 1) {
         int64_t R = 1;
         for (int64_t d : resolvedShape(resTy))
           R *= d;

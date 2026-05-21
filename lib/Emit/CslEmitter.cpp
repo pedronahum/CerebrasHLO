@@ -5278,9 +5278,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                              std::to_string(outRows[i]),
                              std::to_string(outCols[i]));
       else if (callee == "reduce") {
-        // @reduce output is [R,1]; the trailing extent is operand 0's cols.
+        // @reduce produces (outRows*outCols) scalars (one per leading
+        // input row); the trailing extent is operand 0's cols. The output
+        // dtensor is either [R,1] (the 1-D-xern-promotion path) or the
+        // original N-D-collapsed shape; in both cases R = outRows*outCols.
         DTensorType a = dt(Ks[i].getInputs()[0]);
-        emitReduceComputeFn(os, fn, op0[i], "Cout", redKind[i], outRows[i],
+        emitReduceComputeFn(os, fn, op0[i], "Cout", redKind[i],
+                            outRows[i] * outCols[i],
                             a && a.getShape().size() == 2 ? a.getShape()[1]
                                                           : 0);
       }

@@ -619,6 +619,16 @@ dump carries more op kinds, all now handled by `--xern-to-fabric`:
   a same-element-type `xern.convert` — all fold to identity. The device is
   f32-only, so the host boundary is the precision boundary; an actual
   precision-changing variant is a typed error.
+- **`xern.custom_call{call_target_name = "sc_embedding_lookup"}`** — the
+  Sparsecore embedding lookup (recsys / quantized-embedding examples).
+  Decomposed at the importer into `gather + transpose + reduce`: gather
+  each id's row, transpose to put the MaxIds axis trailing, reduce with
+  the combiner from `backend_config`'s leading token (`sum` / `mean` /
+  `max`). The special types `xern.embedding_table` and `xern.sparse_batch`
+  are accepted by the import dialect as aliases of `xern.tensor`; the
+  `builtin.unrealized_conversion_cast` ops that XERN inserts to wrap a
+  `xern.tensor` as one of these specialised types fold to identity. Other
+  `call_target_name`s are typed errors.
 - **`xern.iota`** and **`xern.rng`** — both are deterministic from attrs
   (rng takes two scalar `xern.constant` bounds plus a `distribution` —
   `uniform` or `normal`). The importer evaluates them at compile time and
@@ -726,9 +736,8 @@ set of ops needs deeper rewrites we have not done and isn't a
 non-training-transformer concern: `xern.convolution`, `xern.sort`/
 `argsort`, `xern.fft`/`cholesky`/`qr`/`triangular_solve`,
 `xat.varlen_flash_attention`, `xat.paged_attention(_verify)`,
-the MoE ops (`moe_dispatch`/
-`moe_capacity_bucket`), `xern.custom_call` (the generic XERN escape
-hatch), the dynamic-shape ops (`dynamic_slice`/`dynamic_update_slice`/
+the MoE ops (`moe_dispatch`/`moe_capacity_bucket`), `xern.custom_call`
+targets other than `sc_embedding_lookup`, the dynamic-shape ops (`dynamic_slice`/`dynamic_update_slice`/
 `dynamic_reshape`/`dynamic_broadcast_in_dim`/`dynamic_pad`/`dynamic_gather`/
 `dynamic_iota`/`dynamic_conv`/`real_dynamic_slice`/`get_dimension_size`/
 `set_dimension_size`), and the complex / bit-level ops (`complex`/`real`/

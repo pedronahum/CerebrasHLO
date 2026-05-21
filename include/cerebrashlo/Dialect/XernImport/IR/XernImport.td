@@ -18,8 +18,18 @@ def XernImport_Dialect : Dialect {
   let name = "xern";
   let summary = "Import-side mirror of XERN's Xern dialect (D12).";
   let cppNamespace = "::cerebrashlo::xern";
-  let useDefaultTypePrinterParser = 1;
+  // The dialect implements parseType/printType manually so it can accept
+  // XERN's three named-index tensor types (`xern.tensor`, the recsys
+  // `xern.embedding_table`, and `xern.sparse_batch`) via the same parser —
+  // they all carry an index list and element type, and the importer treats
+  // them uniformly. Attributes use the default tablegen-generated path.
+  let useDefaultTypePrinterParser = 0;
   let useDefaultAttributePrinterParser = 1;
+  let extraClassDeclaration = [{
+    mlir::Type parseType(mlir::DialectAsmParser &parser) const override;
+    void printType(mlir::Type type,
+                   mlir::DialectAsmPrinter &printer) const override;
+  }];
 }
 
 class XernImport_Attr<string name, string attrMnemonic>

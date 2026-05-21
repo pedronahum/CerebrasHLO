@@ -31,6 +31,38 @@ void XernImportDialect::initialize() {
 }
 
 //===----------------------------------------------------------------------===//
+// parseType / printType — the dialect accepts three mnemonics for its
+// named-index tensor type (`tensor`, `embedding_table`, `sparse_batch`).
+// XERN distinguishes them at the source level (dense activations vs. recsys
+// embedding tables vs. variable-length id batches), but CerebrasHLO treats
+// them uniformly: the importer just needs the indices + element type. The
+// three parse to the same `TensorType`; on print we always emit `tensor`
+// (a controlled, intentional info loss — the dialect is import-only).
+//===----------------------------------------------------------------------===//
+
+mlir::Type XernImportDialect::parseType(mlir::DialectAsmParser &parser) const {
+  llvm::StringRef mnemonic;
+  if (parser.parseKeyword(&mnemonic))
+    return {};
+  if (mnemonic == "tensor" || mnemonic == "embedding_table" ||
+      mnemonic == "sparse_batch")
+    return TensorType::parse(parser);
+  parser.emitError(parser.getNameLoc(), "unknown type in xern dialect: ")
+      << mnemonic;
+  return {};
+}
+
+void XernImportDialect::printType(mlir::Type t,
+                                  mlir::DialectAsmPrinter &printer) const {
+  if (auto tt = mlir::dyn_cast<TensorType>(t)) {
+    printer << "tensor";
+    tt.print(printer);
+    return;
+  }
+  printer << "<<unprintable-xern-type>>";
+}
+
+//===----------------------------------------------------------------------===//
 // TensorType — !xern.tensor<[<"M", 2>, ...], f32>  (the index list may be
 // empty: !xern.tensor<[], f32> is a rank-0 scalar).
 //===----------------------------------------------------------------------===//
