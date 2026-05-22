@@ -2219,6 +2219,19 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       return DTensorType::get(ctx, t.getElementType(), shape, /*layout=*/{});
     };
 
+    // The 2-D block-sharded dtensor for a spatial GEMM (DESIGN.md §17.5
+    // slice 2): same collapsed shape, `shard [P,P]` layout — every dimension
+    // split P ways across the PxP SUMMA tile. Returns the unsharded dtensor
+    // if P<=1 or the collapsed tensor is not 2-D (the caller has already
+    // gated on f32 2-D for the spatial path).
+    auto dtensorBlock = [&](xern::TensorType t, int64_t P) {
+      DTensorType d = dtensor(t);
+      if (P <= 1 || d.getShape().size() != 2)
+        return d;
+      SmallVector<int64_t> layout = {P, P};
+      return DTensorType::get(ctx, d.getElementType(), d.getShape(), layout);
+    };
+
     // The effective row-replication factor T (DESIGN.md §17.2 — the layout is
     // re-decided here, from the problem dimensions). Only a composed multi-op
     // graph row-replicates; a standalone op uses the spatial / single-PE
@@ -2307,14 +2320,22 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
     b.setInsertionPointToStart(module.getBody());
     int numOps = static_cast<int>(ops.size());
 
-    // Spatial GEMM (DESIGN.md §6, §17). A *standalone* matmul — the whole
-    // compute kernel is one `xern.contract` — is emitted on a PxP PE
-    // rectangle running the SUMMA template rather than a scalar single-PE
-    // kernel. P is auto-selected from M, K, N (the layout is re-decided here,
-    // §17.2); `--gemm-grid=P` overrides it. M, K and N must divide P (f32).
-    int64_t spatialP = 0;
-    if (ops.size() == 1 && calleeFor(ops[0]) == "gemm") {
-      Operation *g = ops[0];
+    // Spatial GEMM (DESIGN.md §6, §17.5 slice 2). A `xern.contract` large
+    // enough is emitted on a PxP PE rectangle running the SUMMA template
+    // rather than a scalar single-PE kernel. P is auto-selected from M, K, N
+    // (the layout is re-decided here, §17.2); `--gemm-grid=P` overrides it.
+    // M, K and N must divide P (f32 2-D). One decision per op — both a
+    // *standalone* matmul (the whole compute kernel is one contract) and a
+    // matmul inside a composed multi-op graph go this way. When any op is
+    // spatial inside a multi-op graph, the result/operands carry a
+    // `shard [P,P]` layout and program-level `fabric.relayout` ops bracket
+    // the rect to widen/narrow between the unsharded composer flow and the
+    // block-sharded SUMMA tile.
+    SmallVector<int64_t> spatialP(numOps, 0);
+    for (int i = 0; i < numOps; ++i) {
+      Operation *g = ops[i];
+      if (calleeFor(g) != "gemm")
+        continue;
       DTensorType lhs =
           dtensor(cast<xern::TensorType>(g->getOperand(0).getType()));
       DTensorType res =
@@ -2327,30 +2348,50 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                        "only");
           return signalPassFailure();
         }
-      } else {
-        int64_t M = res.getShape()[0], K = lhs.getShape()[1],
-                N = res.getShape()[1];
-        if (gemmGrid > 1) { // explicit override
-          if (M % gemmGrid || K % gemmGrid || N % gemmGrid) {
-            g->emitError("P2 importer: --gemm-grid=")
-                << gemmGrid << " does not divide M=" << M << " K=" << K
-                << " N=" << N;
-            return signalPassFailure();
-          }
-          spatialP = gemmGrid;
-        } else { // auto
-          int64_t P = autoGemmGrid(M, K, N);
-          if (P > 1)
-            spatialP = P;
+        continue;
+      }
+      int64_t M = res.getShape()[0], K = lhs.getShape()[1],
+              N = res.getShape()[1];
+      if (gemmGrid > 1) { // explicit override (applies to every gemm)
+        if (M % gemmGrid || K % gemmGrid || N % gemmGrid) {
+          g->emitError("P2 importer: --gemm-grid=")
+              << gemmGrid << " does not divide M=" << M << " K=" << K
+              << " N=" << N;
+          return signalPassFailure();
         }
+        spatialP[i] = gemmGrid;
+      } else if (rowTiles <= 1) { // auto — defer to an explicit --row-tiles
+        int64_t P = autoGemmGrid(M, K, N);
+        if (P > 1)
+          spatialP[i] = P;
       }
     }
+    // A spatial gemm anywhere in the graph disables row-replication: the
+    // spatial PxP block and the `shard [T,1]` row strip are different
+    // layouts and bracketing both is a later increment (slice 3). An
+    // explicit --row-tiles already suppressed auto-spatial above; an
+    // explicit --gemm-grid however overrides --row-tiles silently — a
+    // typed conflict error is clearer.
+    int64_t maxSpatial = 0;
+    for (int64_t p : spatialP)
+      maxSpatial = std::max(maxSpatial, p);
+    if (maxSpatial > 0 && rowTiles > 1) {
+      kernelOp->emitError("P2 importer: --gemm-grid and --row-tiles are "
+                          "mutually exclusive (a spatial gemm uses a [P,P] "
+                          "block layout; row-tiles uses a [T,1] strip)");
+      return signalPassFailure();
+    }
+    if (maxSpatial > 0)
+      rowT = 0;
+    rowTile = rowT > 1;
+    if (!rowTile)
+      shardedInput.clear();
 
     int64_t fabW = numOps + 12, fabH = 3;
-    if (spatialP) {
+    if (maxSpatial > 0) {
       // A PxP rectangle plus placement margin (mirrors examples/p3_gemm).
-      fabW = std::max<int64_t>(fabW, spatialP + 7);
-      fabH = std::max<int64_t>(fabH, spatialP + 2);
+      fabW = std::max<int64_t>(fabW, maxSpatial + 7);
+      fabH = std::max<int64_t>(fabH, maxSpatial + 2);
     }
     auto program =
         b.create<ProgramOp>(loc, b.getDenseI64ArrayAttr({fabW, fabH}));
@@ -2379,12 +2420,19 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
 
     // Lower each Xern op to a rectangle; thread results across rectangles.
     DenseMap<Value, Value> rectResult; // xern op result -> fabric rect result
-    for (Operation *o : ops) {
+    for (auto [opi, o] : llvm::enumerate(ops)) {
       StringRef callee = calleeFor(o);
       xern::TensorType resTy =
           cast<xern::TensorType>(o->getResult(0).getType());
-      // A row-replicated graph's results are all row activations.
-      DTensorType resDt = rowTile ? dtensorRow(resTy) : dtensor(resTy);
+      // A row-replicated graph's results are all row activations; a spatial
+      // gemm's result is `shard [P,P]`.
+      DTensorType resDt;
+      if (spatialP[opi] > 0)
+        resDt = dtensorBlock(resTy, spatialP[opi]);
+      else if (rowTile)
+        resDt = dtensorRow(resTy);
+      else
+        resDt = dtensor(resTy);
       // A rank-reducing @reduce yields one scalar per row; its result keeps
       // every leading index but drops the trailing one, which may leave a
       // 1-D xern type. Promote *only* the 1-D case to a 2-D `[R,1]` dtensor
@@ -2400,6 +2448,18 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                                  /*layout=*/{});
       }
       bool isOut = o->getResult(0) == returnedVal;
+      // Slice 2a: a spatial GEMM as the *final* op of a *composed* graph is
+      // not yet lowered — the [P,P]→[] gather has to be folded into the
+      // rect's collect path, and the existing `emitGemm` SUMMA only matches
+      // a single-rect program. A standalone single-op spatial gemm is the
+      // existing path and still works.
+      if (spatialP[opi] > 0 && isOut && numOps > 1) {
+        o->emitError("P2 importer (slice 2a): a spatial GEMM as the final op "
+                     "of a composed graph is not yet lowered — add a "
+                     "downstream op or run the matmul as a standalone "
+                     "single-op program");
+        return signalPassFailure();
+      }
 
       // Batched attention runs on a [T,1] PE strip — one independent
       // attention per (batch x head) slice; every other kernel is a [1,1]
@@ -2422,9 +2482,58 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
       // A spatial GEMM occupies a square PxP rectangle; everything else is a
       // [rectT,1] strip (rectT == 1 for non-attention).
       SmallVector<int64_t> rshape =
-          (callee == "gemm" && spatialP) ? SmallVector<int64_t>{spatialP,
-                                                                spatialP}
-                                         : SmallVector<int64_t>{rectT, 1};
+          (spatialP[opi] > 0)
+              ? SmallVector<int64_t>{spatialP[opi], spatialP[opi]}
+              : SmallVector<int64_t>{rectT, 1};
+
+      // Operand pre-pass at program scope: a cross-rect value crossing a
+      // spatial boundary needs a program-level `fabric.relayout` to widen
+      // from `[]` into `shard [P,P]` on entry to a spatial gemm, or to
+      // narrow back to `[]` when a spatial gemm feeds a non-spatial
+      // consumer (DESIGN.md §17.5 slice 2). All non-spatial boundaries
+      // pass the producer's layout through unchanged (the row-tile path
+      // already arranges `shard [T,1]` ↔ `shard [T,1]` matches).
+      // `relayoutInput[k]` is null when operand k is a graph input (a dist
+      // materialised inside the rect below).
+      auto blockShardOf = [&](DTensorType t) -> int64_t {
+        ArrayRef<int64_t> l = t.getLayout();
+        return (l.size() == 2 && l[0] > 1 && l[0] == l[1]) ? l[0] : 0;
+      };
+      SmallVector<Value> relayoutInput(o->getNumOperands());
+      for (auto [opIdx, rawOp] : llvm::enumerate(o->getOperands())) {
+        Value xop = resolve(rawOp);
+        if (callee == "pad" && opIdx == 1)
+          continue;
+        auto it = rectResult.find(xop);
+        if (it == rectResult.end())
+          continue; // a graph input — handled inside the rect body
+        Value prev = it->second;
+        auto prevDT = cast<DTensorType>(prev.getType());
+        DTensorType wantDT;
+        if (spatialP[opi] > 0) {
+          // a spatial gemm's operand wants `shard [P,P]`
+          wantDT = dtensorBlock(cast<xern::TensorType>(xop.getType()),
+                                spatialP[opi]);
+        } else if (blockShardOf(prevDT) > 0) {
+          // a non-spatial consumer of a spatial producer: narrow to
+          // unsharded so the composer's snake routing keeps working
+          wantDT = DTensorType::get(ctx, prevDT.getElementType(),
+                                    prevDT.getShape(), /*layout=*/{});
+        } else {
+          // non-spatial → non-spatial: pass-through (preserve `shard [T,1]`
+          // for the row-tile path; unsharded otherwise)
+          wantDT = prevDT;
+        }
+        if (prevDT != wantDT) {
+          // Insert the program-level relayout at the current outer insertion
+          // point (immediately before this rect's create-call below).
+          relayoutInput[opIdx] =
+              b.create<RelayoutOp>(loc, wantDT, prev).getResult();
+        } else {
+          relayoutInput[opIdx] = prev;
+        }
+      }
+
       auto rect = b.create<RectOp>(
           loc, isOut ? TypeRange{} : TypeRange{resDt},
           b.getDenseI64ArrayAttr(rshape), /*origin=*/DenseI64ArrayAttr());
@@ -2440,15 +2549,21 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           // input tensor.
           if (callee == "pad" && opIdx == 1)
             continue;
-          if (auto it = rectResult.find(xop); it != rectResult.end()) {
-            kops.push_back(it->second); // a prior op's result — a cross-rect use
+          if (relayoutInput[opIdx]) {
+            // a prior op's result — already widened/narrowed at program scope
+            kops.push_back(relayoutInput[opIdx]);
           } else {
             // a graph input — materialise a host-ingest dist in this rect.
-            // An activation is row-sharded; a weight is replicated.
+            // An activation is row-sharded; a weight is replicated; a spatial
+            // gemm's operand is block-sharded across the PxP tile.
             auto t = cast<xern::TensorType>(xop.getType());
-            DTensorType dt = (rowTile && shardedInput.count(xop))
-                                 ? dtensorRow(t)
-                                 : dtensor(t);
+            DTensorType dt;
+            if (spatialP[opi] > 0)
+              dt = dtensorBlock(t, spatialP[opi]);
+            else if (rowTile && shardedInput.count(xop))
+              dt = dtensorRow(t);
+            else
+              dt = dtensor(t);
             // @gather / @scatter's index operand is host-supplied as f32
             // (the indices are small integers, exact in f32) — the device
             // has no integer host buffer.
