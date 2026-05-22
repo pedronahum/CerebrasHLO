@@ -1,0 +1,109 @@
+// Compile-time component of the `collectives_2d_subrect` library
+// (CerebrasHLO vendor fork of the SDK's <collectives_2d/params> — DESIGN.md
+// §17.5 slice 2b). Identical to the upstream module *except* that the
+// sub-rectangle width/height (NUM_PES per dim) and per-dim origin offset are
+// passed in explicitly via the `ids` struct, rather than read from
+// `@get_rectangle()`. This lets a PxP SUMMA tile sit inside a wider composer
+// grid: the global `@set_rectangle(W, H)` describes the whole composer, and
+// SUMMA's broadcasts stay confined to the [Cb..Cb+P) x [Rb..Rb+P) sub-block
+// because NUM_PES = P and pe_id is computed against the origin.
+
+// This is a hack, but currently the only way to read from anonymous fields
+const anon_fields = [4]comptime_string {
+  "0", "1", "2", "3"
+};
+
+const PackedIds = struct {
+  DATA_COLOR_0: color,
+  DATA_COLOR_1: color,
+  ACTIVATE_FSM_TASK_ID: local_task_id,
+  C_LOCK: local_task_id,
+  present: bool,
+};
+
+fn pack_ids(ids: anytype, color_field: comptime_string,
+            entrypt_field: comptime_string) PackedIds {
+
+  // If the user has not asked for `x_colors` + `x_entrypoints` or `y_colors` + `y_entrypoints`,
+  // we simply return a struct with a `present = false` field: this particular dimension of the
+  // library will not be usable. Other fields are initialized to default values.
+  if (!@has_field(ids, color_field)) {
+    return .{ .DATA_COLOR_0 = @get_color(0),
+              .DATA_COLOR_1 = @get_color(0),
+              .ACTIVATE_FSM_TASK_ID = @get_local_task_id(0),
+              .C_LOCK = @get_local_task_id(0),
+              .present = false };
+  } else if (!@has_field(ids, entrypt_field)) {
+    return .{ .DATA_COLOR_0 = @get_color(0),
+              .DATA_COLOR_1 = @get_color(0),
+              .ACTIVATE_FSM_TASK_ID = @get_local_task_id(0),
+              .C_LOCK = @get_local_task_id(0),
+              .present = false };
+  }
+
+  const colors   = @field(ids, color_field);
+  const entrypts = @field(ids, entrypt_field);
+  return .{
+    .DATA_COLOR_0 = @field(colors, anon_fields[0]),
+    .DATA_COLOR_1 = @field(colors, anon_fields[1]),
+    .ACTIVATE_FSM_TASK_ID = @field(entrypts, anon_fields[0]),
+    .C_LOCK = @field(entrypts, anon_fields[1]),
+    .present = true
+  };
+}
+
+// DimParams gains an `origin` field (the sub-rect's first PE coordinate on
+// the global wafer along this dimension); `pe.csl` subtracts it from the
+// runtime `get_x_coord()` / `get_y_coord()` to get the *local* pe_id within
+// the sub-rect.
+const DimParams = struct {
+  ids: PackedIds,
+  POS_DIR: direction,
+  NEG_DIR: direction,
+  pe_min: bool,
+  pe_max: bool,
+  NUM_PES: u16,
+  DIM_ID: comptime_int,
+  origin: u16,
+};
+
+const Params = struct {
+  x: DimParams,
+  y: DimParams,
+};
+
+// User-facing compile-time function — same role as upstream `get_params` but
+// taking the sub-rect's `(num_x, num_y, origin_x, origin_y)` explicitly. `Px`
+// and `Py` are the *local* coordinates within the sub-rect (0..num_x and
+// 0..num_y).
+fn get_params(Px: u16, Py: u16,
+              num_x: u16, num_y: u16,
+              origin_x: u16, origin_y: u16,
+              ids: anytype) Params {
+
+  const x_ids = pack_ids(ids, "x_colors", "x_entrypoints");
+  const y_ids = pack_ids(ids, "y_colors", "y_entrypoints");
+
+  return .{
+    .x = .{
+      .ids = x_ids,
+      .POS_DIR = EAST,
+      .NEG_DIR = WEST,
+      .pe_min = (Px == 0),
+      .pe_max = (Px == (num_x - 1)),
+      .NUM_PES = num_x,
+      .DIM_ID = 0, // x-dimension has an ID of 0
+      .origin = origin_x,
+    },
+    .y = .{
+      .ids = y_ids,
+      .POS_DIR = SOUTH,
+      .NEG_DIR = NORTH,
+      .pe_min = (Py == 0),
+      .pe_max = (Py == (num_y - 1)),
+      .NUM_PES = num_y,
+      .DIM_ID = 1, // y-dimension has an ID of 1
+      .origin = origin_y,
+    },
+  };
+}

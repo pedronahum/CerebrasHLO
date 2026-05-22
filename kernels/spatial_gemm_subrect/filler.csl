@@ -1,0 +1,17 @@
+// CerebrasHLO sub-rect filler — generated, do not edit.
+// Every PE inside @set_rectangle needs a tile code. Cells outside the SUMMA
+// sub-block get this no-op program: it just unblocks the host cmd stream so
+// the run can complete. The standalone p3_gemm_subrect example uses it to
+// pad the wider grid; the composer (slice 2b.2) will replace this with the
+// composer's own pe.csl on the [1,1] cells.
+
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+fn main() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(main);
+}

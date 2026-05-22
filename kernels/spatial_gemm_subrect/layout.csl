@@ -1,0 +1,76 @@
+// CerebrasHLO sub-rect SUMMA layout (DESIGN.md §17.5 slice 2b).
+//
+// Places a PxP SUMMA tile at sub-rect origin (Cb, Rb) inside a wider (W, H)
+// composer grid. Cells outside the sub-block run filler.csl. The c2d colours
+// (0/1/4/5) and entrypoint task IDs are configured *only* on the sub-block,
+// so SUMMA's broadcasts stay confined to it — the forked
+// <collectives_2d_subrect/params> picks NUM_PES = P from explicit args (not
+// `@get_rectangle()`), and the forked PE module subtracts (Cb, Rb) from the
+// runtime get_x_coord()/get_y_coord() so pe_id is local to the sub-block.
+
+// Composer-wide grid
+param W: u16;
+param H: u16;
+// Sub-block origin within the composer grid (column, row)
+param Cb: u16;
+param Rb: u16;
+// SUMMA tile edge
+param P: u16;
+// Per-PE block sizes (M/P, K/P, N/P)
+param Mt: u16;
+param Kt: u16;
+param Nt: u16;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = W,
+  .height = H
+});
+
+const c2d = @import_module("./collectives_2d_subrect/params.csl");
+
+layout {
+  @set_rectangle(W, H);
+
+  // SUMMA sub-block: pe.csl with c2d_params built for the sub-rect.
+  var Px: u16 = 0;
+  while (Px < P) : (Px += 1) {
+    var Py: u16 = 0;
+    const memcpy_params_summa = memcpy.get_params(Cb + Px);
+    while (Py < P) : (Py += 1) {
+      const c2d_params = c2d.get_params(Px, Py, P, P, Cb, Rb, .{
+        .x_colors      = .{ @get_color(0),         @get_color(1) },
+        .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+        .y_colors      = .{ @get_color(4),         @get_color(5) },
+        .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+      });
+      @set_tile_code(Cb + Px, Rb + Py, "pe.csl", .{
+        .memcpy_params = memcpy_params_summa,
+        .c2d_params = c2d_params,
+        .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,
+      });
+    }
+  }
+
+  // Filler everywhere else: one no-op tile code per cell.
+  var fx: u16 = 0;
+  while (fx < W) : (fx += 1) {
+    var fy: u16 = 0;
+    const memcpy_params_filler = memcpy.get_params(fx);
+    while (fy < H) : (fy += 1) {
+      const in_summa = (fx >= Cb) and (fx < Cb + P) and
+                       (fy >= Rb) and (fy < Rb + P);
+      if (!in_summa) {
+        @set_tile_code(fx, fy, "filler.csl", .{
+          .memcpy_params = memcpy_params_filler,
+        });
+      }
+    }
+  }
+
+  // export symbol names — same as the standalone SUMMA template so the host
+  // runner is unchanged (the A/B/C buffers live on the sub-block PEs).
+  @export_name("A", [*]f32, true);
+  @export_name("B", [*]f32, true);
+  @export_name("C", [*]f32, true);
+  @export_name("main", fn()void);
+}
