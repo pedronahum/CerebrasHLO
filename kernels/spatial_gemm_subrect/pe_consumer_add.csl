@@ -1,0 +1,61 @@
+// CerebrasHLO sub-rect downstream consumer with an @add kernel
+// (DESIGN.md §17.5 slice 2c.3).
+//
+// Receives the gathered C_full tensor from the sub-rect's PE(Cb, Rb) on
+// `route_color`, then adds a host-supplied operand D (in the same snake
+// order as the route arrival) and exports Y to the host. First on-fabric
+// composed program where a [P,P] spatial gemm feeds a [1,1] downstream
+// compute stage — this is the slice-2 perf gain in miniature.
+//
+// Data layout: the route carries C in snake order (the order the sub-rect
+// gathered the C_tile blocks). The host pre-orders D in matching snake
+// order (cliff -> snake permutation), so the add is a plain element-wise
+// add with no on-device reorder. The host post-orders Y (snake -> cliff)
+// before comparing against A @ B + D.
+
+param memcpy_params;
+param route_color: color;
+param ext:         i32;  // element count of the routed tensor (= M*N)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const route_iq      = @get_input_queue(7);
+const route_done_id: local_task_id = @get_local_task_id(10);
+
+// The routed tensor lands in C_in; D is host-supplied; the sum lives in Y.
+var C_in = @zeros([ext]f32);
+var D    = @zeros([ext]f32);
+var Y    = @zeros([ext]f32);
+
+var C_in_ptr: [*]f32 = &C_in;
+var D_ptr:    [*]f32 = &D;
+var Y_ptr:    [*]f32 = &Y;
+
+fn main() void {
+  // First wait for the on-fabric route to deliver C_in.
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = ext, .input_queue = route_iq });
+  @fmovs(m, f, .{ .async = true, .activate = route_done_id });
+}
+
+// Once C_in has arrived, run the element-wise add Y = C_in + D and unblock
+// the host so it can read Y. fadds works on a single DSD for the whole
+// extent — no per-element loop in CSL — so the add is a single op.
+task route_done() void {
+  const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = &D,    .extent = ext });
+  const y = @get_dsd(mem1d_dsd, .{ .base_address = &Y,    .extent = ext });
+  @fadds(y, c, d);
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(route_done, route_done_id);
+  @initialize_queue(route_iq, .{ .color = route_color });
+  // The host h2ds D before launching; reads Y after the launch returns.
+  // C_in stays internal — exposed (read-only-ish) for debugging only.
+  @export_symbol(C_in_ptr, "C_in");
+  @export_symbol(D_ptr,    "D");
+  @export_symbol(Y_ptr,    "Y");
+  @export_symbol(main);
+}

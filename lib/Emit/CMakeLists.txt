@@ -26,6 +26,7 @@ function(embed_subrect_template)
   file(READ ${_DIR}/pe.csl                                  _PE)
   file(READ ${_DIR}/filler.csl                              _FILLER)
   file(READ ${_DIR}/pe_consumer.csl                         _CONSUMER)
+  file(READ ${_DIR}/pe_consumer_add.csl                     _CONSUMER_ADD)
   file(READ ${_DIR}/collectives_2d_subrect/params.csl       _C2D_PARAMS)
   file(READ ${_DIR}/collectives_2d_subrect/pe.csl           _C2D_PE)
   file(READ ${_DIR}/collectives_2d_subrect/ctrl_wavelet.csl _C2D_CTRL)
@@ -36,7 +37,8 @@ function(embed_subrect_template)
 "static const char *kSpatialGemmSubrectLayoutCsl    = R\"CSLTEMPLATE(${_LAYOUT})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectPeCsl        = R\"CSLTEMPLATE(${_PE})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectFillerCsl    = R\"CSLTEMPLATE(${_FILLER})CSLTEMPLATE\";\n"
-"static const char *kSpatialGemmSubrectConsumerCsl  = R\"CSLTEMPLATE(${_CONSUMER})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectConsumerCsl    = R\"CSLTEMPLATE(${_CONSUMER})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectConsumerAddCsl = R\"CSLTEMPLATE(${_CONSUMER_ADD})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectC2dParamsCsl = R\"CSLTEMPLATE(${_C2D_PARAMS})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectC2dPeCsl     = R\"CSLTEMPLATE(${_C2D_PE})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectC2dCtrlCsl   = R\"CSLTEMPLATE(${_C2D_CTRL})CSLTEMPLATE\";\n"

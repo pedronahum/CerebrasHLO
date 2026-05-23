@@ -38,6 +38,10 @@ param route_out:        u16 = 0;
 param route_color_id:   u16 = 2;
 param consumer_col:     u16 = 0;
 param consumer_row:     u16 = 0;
+// Slice 2c.3: which CSL file runs on the consumer cell.
+//   0 -> pe_consumer.csl       (passthrough — exports D_full)
+//   1 -> pe_consumer_add.csl   (Y = C_in + D, host-supplied D)
+param consumer_kind:    u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -149,11 +153,19 @@ layout {
           .memcpy_params = memcpy_params_filler,
         });
       } else if (is_consumer) {
-        @set_tile_code(fx, fy, "pe_consumer.csl", .{
-          .memcpy_params = memcpy_params_filler,
-          .route_color = @get_color(route_color_id),
-          .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
-        });
+        if (consumer_kind == 1) {
+          @set_tile_code(fx, fy, "pe_consumer_add.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else {
+          @set_tile_code(fx, fy, "pe_consumer.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        }
       }
     }
   }
@@ -189,5 +201,9 @@ layout {
   @export_name("C_full", [*]f32, true);
   // Slice 2c.2: the consumer cell exports the routed tensor here.
   @export_name("D_full", [*]f32, true);
+  // Slice 2c.3: pe_consumer_add.csl exports these.
+  @export_name("C_in", [*]f32, true);
+  @export_name("D",    [*]f32, true);
+  @export_name("Y",    [*]f32, true);
   @export_name("main", fn()void);
 }
