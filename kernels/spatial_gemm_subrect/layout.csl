@@ -20,6 +20,11 @@ param P: u16;
 param Mt: u16;
 param Kt: u16;
 param Nt: u16;
+// Slice 2c (DESIGN.md §17.5): when gather > 0, after SUMMA each PE chains
+// its C_tile along a boustrophedon snake onto PE(Cb, Rb), which ends with
+// the full M*N tensor at gather_buf offset 0..M*N. The P*P-1 hop colours
+// live in 6..6+P*P-2 (disjoint from c2d's 0/1/4/5).
+param gather: u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -31,7 +36,9 @@ const c2d = @import_module("./collectives_2d_subrect/params.csl");
 layout {
   @set_rectangle(W, H);
 
-  // SUMMA sub-block: pe.csl with c2d_params built for the sub-rect.
+  // SUMMA sub-block: pe.csl with c2d_params built for the sub-rect, plus
+  // (when gather > 0) the per-PE snake position and hop-colour bindings
+  // for the post-SUMMA gather (slice 2c).
   var Px: u16 = 0;
   while (Px < P) : (Px += 1) {
     var Py: u16 = 0;
@@ -43,11 +50,59 @@ layout {
         .y_colors      = .{ @get_color(4),         @get_color(5) },
         .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
       });
+      // Snake position k for PE (Px, Py): even rows go east, odd rows go
+      // west. snake(0) = (0,0), snake(P*P-1) is at row P-1.
+      const snake_pos: u16 = if (Py % 2 == 0) Py * P + Px else Py * P + (P - 1 - Px);
+      const recv_ext: i32 = @as(i32, P * P - 1 - snake_pos) * @as(i32, Mt) * @as(i32, Nt);
+      const send_ext: i32 = if (snake_pos == 0) 0
+                            else @as(i32, P * P - snake_pos) * @as(i32, Mt) * @as(i32, Nt);
+      // Hop colour bindings: PE snake_pos receives on hop colour
+      // (6 + snake_pos) and sends on hop colour (6 + snake_pos - 1). Use
+      // colour 0 as a harmless placeholder where the slot is unused (no
+      // queue is bound to it in pe.csl when ext == 0).
+      const recv_color: color = if (snake_pos < P * P - 1) @get_color(6 + snake_pos)
+                                else @get_color(0);
+      const send_color: color = if (snake_pos > 0) @get_color(6 + snake_pos - 1)
+                                else @get_color(0);
       @set_tile_code(Cb + Px, Rb + Py, "pe.csl", .{
         .memcpy_params = memcpy_params_summa,
         .c2d_params = c2d_params,
         .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,
+        .gather = gather,
+        .snake_pos = snake_pos,
+        .recv_ext = recv_ext,
+        .send_ext = send_ext,
+        .recv_color = recv_color,
+        .send_color = send_color,
       });
+    }
+  }
+
+  // Slice 2c hop routes: for each j in 0..P*P-2, hop colour (6+j) carries
+  // data from snake-(j+1) to snake-j. Both PEs are physical neighbours by
+  // construction of the boustrophedon snake — sender sets tx toward the
+  // receiver, receiver sets rx from the sender's direction.
+  if (gather > 0) {
+    var j: u16 = 0;
+    while (j < P * P - 1) : (j += 1) {
+      // snake(j) and snake(j+1) → (col, row) for both.
+      const rj:  u16 = j / P;
+      const rj1: u16 = (j + 1) / P;
+      const cj:  u16 = if (rj  % 2 == 0) j  % P else P - 1 - (j  % P);
+      const cj1: u16 = if (rj1 % 2 == 0) (j + 1) % P else P - 1 - ((j + 1) % P);
+      // Sender at snake-(j+1) sends in direction `tx_to_recv` toward snake-j.
+      // Receiver at snake-j receives from direction `rx_from_send`.
+      const same_row: bool = (rj == rj1);
+      const east_of:  bool = same_row and (cj1 > cj);  // snake-(j+1) east of snake-j
+      const txDir: direction = if (same_row) (if (east_of) WEST else EAST) else NORTH;
+      const rxDir: direction = if (same_row) (if (east_of) EAST else WEST) else SOUTH;
+      const hop:   color     = @get_color(6 + j);
+      // Sender (snake-(j+1)) — pull from RAMP, tx toward the receiver.
+      @set_color_config(Cb + cj1, Rb + rj1, hop, .{
+        .routes = .{ .rx = .{ RAMP }, .tx = .{ txDir } } });
+      // Receiver (snake-j) — rx from the sender's direction, push to RAMP.
+      @set_color_config(Cb + cj, Rb + rj, hop, .{
+        .routes = .{ .rx = .{ rxDir }, .tx = .{ RAMP } } });
     }
   }
 
@@ -67,10 +122,13 @@ layout {
     }
   }
 
-  // export symbol names — same as the standalone SUMMA template so the host
-  // runner is unchanged (the A/B/C buffers live on the sub-block PEs).
+  // export symbol names. Slice 2b.2 leaves A/B/C as the cliff-format
+  // host I/O (read C as P*P slabs); slice 2c additionally exports
+  // C_full, which holds the gathered full M*N result on PE(Cb, Rb)
+  // after the post-SUMMA chain completes.
   @export_name("A", [*]f32, true);
   @export_name("B", [*]f32, true);
   @export_name("C", [*]f32, true);
+  @export_name("C_full", [*]f32, true);
   @export_name("main", fn()void);
 }

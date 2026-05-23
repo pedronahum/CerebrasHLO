@@ -21,11 +21,31 @@ param Nt: i16;
 // not the SUMMA tile, so P must be supplied explicitly via cslc --params.
 param P: u16;
 
+// Slice 2c post-SUMMA gather (DESIGN.md §17.5). When `gather > 0` the PE
+// chains its C_tile along a snake of P*P-1 hop colours onto PE(0,0), which
+// ends with the full M*N result at offset 0..M*N. The chain reuses
+// kSpatialGemmSubrectC2dPeCsl's queues 2-5 (SUMMA's c2d uses 2-5 for x/y
+// broadcasts) only after SUMMA finishes; we pick disjoint output queue 6
+// and input queue 6 to avoid races during the SUMMA -> gather handoff. The
+// hop colours live in the 6..6+P*P-2 range, disjoint from c2d's 0/1/4/5.
+//
+// snake_pos = this PE's position k in the boustrophedon order
+// (snake(0)=PE(0,0), snake(P*P-1)=last). recv_ext / send_ext are the chain
+// extents in f32 elements for this PE; recv/send_color the hop colours.
+param gather:      u16   = 0;
+param snake_pos:   u16   = 0;
+param recv_ext:    i32   = 0;
+param send_ext:    i32   = 0;
+param recv_color:  color;
+param send_color:  color;
+
 // Task IDs
 const EXIT:            local_task_id = @get_local_task_id(12);
 const compute_task_id: local_task_id = @get_local_task_id(13);
 const x_task_id:       local_task_id = @get_local_task_id(14);
 const y_task_id:       local_task_id = @get_local_task_id(15);
+const gather_done_id:  local_task_id = @get_local_task_id(16);
+const gather_exit_id:  local_task_id = @get_local_task_id(17);
 
 const mpi_x = @import_module("./collectives_2d_subrect/pe.csl", .{
     .dim_params = c2d_params.x,
@@ -60,6 +80,20 @@ var ptr_C : [*]f32 = &C_tile;
 // Temporary buffers for storing in-flight tiles of A and B
 var A_buffer = @zeros([Mt*Kt]f32);
 var B_buffer = @zeros([Kt*Nt]f32);
+
+// Slice 2c: gather workspace. PE k holds its own C_tile (Mt*Nt) at offset
+// 0..Mt*Nt and appends each forwarded tail at offset Mt*Nt+. PE 0 ends
+// with the whole M*N tensor (= P*P*Mt*Nt). Every PE sizes it to the full
+// length so a single comptime constant suffices — PE memory ~46 KB, so
+// P*P*Mt*Nt*4 must stay under that (P=4 with Mt=Nt=16 gives 16 KB).
+const TOTAL: u16 = P * P * @as(u16, Mt) * @as(u16, Nt);
+var gather_buf = @zeros([TOTAL]f32);
+var gather_buf_ptr: [*]f32 = &gather_buf;
+
+const SLAB: i32 = @as(i32, Mt) * @as(i32, Nt);
+
+const gather_iq = @get_input_queue(6);
+const gather_oq = @get_output_queue(6);
 
 var px: u16;
 var py: u16;
@@ -120,8 +154,66 @@ task compute() void {
   }
 }
 
+// ---- Slice 2c: post-SUMMA gather along the snake ----
+// `send_to_prev` flushes the accumulated buffer at offset 0..send_ext to the
+// previous snake PE; `recv_from_next` pulls the tail into offset SLAB..SLAB+
+// recv_ext. The exit path (PE 0 after recv, or any PE after its send) just
+// unblocks the host cmd stream.
+fn send_to_prev() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf,
+                                   .extent = send_ext });
+  const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+              .extent = send_ext, .output_queue = gather_oq
+            } else .{
+              .fabric_color = send_color, .extent = send_ext,
+              .output_queue = gather_oq
+            });
+  @fmovs(f, m, .{ .async = true, .activate = gather_exit_id });
+}
+
+fn recv_from_next() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf[SLAB],
+                                   .extent = recv_ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = recv_ext,
+                                   .input_queue = gather_iq });
+  @fmovs(m, f, .{ .async = true, .activate = gather_done_id });
+}
+
+// Called once SUMMA finishes (the original f_exit point). When the gather
+// is enabled, copy C_tile into the head of gather_buf and start the chain;
+// otherwise just unblock the host (slice-2b.2 cliff-output mode).
 task f_exit() void {
-  // the user must unblock cmd color for every PE
+  if (gather == 0) {
+    sys_mod.unblock_cmd_stream();
+  } else {
+    // Stage C_tile at the start of gather_buf (slab 0).
+    const dst = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf,
+                                       .extent = SLAB });
+    const src = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile,
+                                       .extent = SLAB });
+    @fmovs(dst, src);
+    // Snake-last PE has no receive; it sends its own slab immediately.
+    if (recv_ext == 0) {
+      send_to_prev();
+    } else {
+      recv_from_next();
+    }
+  }
+}
+
+// After the receive completes: PE 0 owns the whole tensor — unblock host.
+// Every other PE forwards its accumulated buffer to its predecessor.
+task gather_done() void {
+  if (send_ext == 0) {
+    sys_mod.unblock_cmd_stream();
+  } else {
+    send_to_prev();
+  }
+}
+
+// After the send completes the PE has flushed its share; the host cmd
+// stream is unblocked. (PE 0 reaches the "done" path above instead.)
+task gather_exit() void {
   sys_mod.unblock_cmd_stream();
 }
 
@@ -130,10 +222,27 @@ comptime {
   @bind_local_task(compute, compute_task_id);
   @bind_local_task(x_done, x_task_id);
   @bind_local_task(y_done, y_task_id);
+  @bind_local_task(gather_done, gather_done_id);
+  @bind_local_task(gather_exit, gather_exit_id);
   @block(compute_task_id);
+
+  // Gather queues only live on PEs that actually use them (avoids the
+  // "unused queue with duplicate colour -> deadlock" CSL gotcha).
+  if (gather > 0) {
+    if (recv_ext > 0) {
+      @initialize_queue(gather_iq, .{ .color = recv_color });
+    }
+    if (send_ext > 0) {
+      @initialize_queue(gather_oq,
+        if (@is_arch("wse3")) .{ .color = send_color } else .{});
+    }
+  }
 
   @export_symbol(ptr_A, "A");
   @export_symbol(ptr_B, "B");
   @export_symbol(ptr_C, "C");
+  // The gathered full result lives on PE(0,0)'s gather_buf when gather > 0;
+  // the host pulls it via this symbol.
+  @export_symbol(gather_buf_ptr, "C_full");
   @export_symbol(main);
 }
