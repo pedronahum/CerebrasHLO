@@ -108,5 +108,24 @@ int main(int argc, char **argv) {
          << "wrote " << pePath << "\n"
          << "wrote " << manifestPath << "\n"
          << "wrote " << sourcemapPath << "\n";
+
+  // Extra files emitted alongside the core four — e.g. pe_summa.csl + the
+  // collectives_2d_subrect/* fork for the slice-2b spatial composer
+  // (DESIGN.md §17.5). Each path is relative to outDir; create intermediate
+  // directories as needed.
+  for (const auto &[relPath, contents] : result->extraFiles) {
+    SmallString<128> p(outDir);
+    sys::path::append(p, relPath);
+    SmallString<128> parent(p);
+    sys::path::remove_filename(parent);
+    if (std::error_code ec = sys::fs::create_directories(parent)) {
+      errs() << "error: cannot create " << parent << ": " << ec.message()
+             << "\n";
+      return 1;
+    }
+    if (failed(writeFile(p, contents)))
+      return 1;
+    outs() << "wrote " << p << "\n";
+  }
   return 0;
 }

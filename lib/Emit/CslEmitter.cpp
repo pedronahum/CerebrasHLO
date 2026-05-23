@@ -14,8 +14,9 @@
 //===----------------------------------------------------------------------===//
 #include "cerebrashlo/Emit/CslEmitter.h"
 
-#include "FlashAttention.h" // generated: kernels/flash_attention/ embedded
-#include "SpatialGemm.h"    // generated: kernels/spatial_gemm/ embedded
+#include "FlashAttention.h"      // generated: kernels/flash_attention/ embedded
+#include "SpatialGemm.h"         // generated: kernels/spatial_gemm/ embedded
+#include "SpatialGemmSubrect.h"  // generated: kernels/spatial_gemm_subrect/ embedded
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Format.h"
@@ -1286,6 +1287,85 @@ FailureOr<EmitResult> emitGemm(ProgramOp program) {
     result.peCsl = kSpatialGemmPeCsl;
     result.manifestJson = buildSpatialManifest(*spec);
     result.sourcemapJson = buildSpatialSourcemap(*spec);
+  }
+  return result;
+}
+
+/// Composed spatial GEMM (DESIGN.md §17.5 slice 2b): emit the relocatable
+/// SUMMA template that sits inside a wider composer grid. The MVP scope is
+/// a 1-rect program (so the wider grid degenerates to the [P,P] sub-block
+/// at origin (0,0)); slice 2b.2 will generalise to mixed [P,P] + [1,1]
+/// layouts as composed-program support grows.
+///
+/// Differs from `emitGemm`'s spatial path in two ways:
+///   1. Emits the 6-file sub-rect kernel (pe.csl + layout.csl + filler.csl
+///      + the vendor fork of <collectives_2d>), not the SDK's 2-file kernel.
+///   2. Carries W/H/Cb/Rb cslc params so the same template can later sit at
+///      a non-zero origin inside a composer's wider grid.
+FailureOr<EmitResult> emitComposedSpatial(ProgramOp program) {
+  FailureOr<GemmSpec> spec = matchGemm(program);
+  if (failed(spec))
+    return failure();
+  if (spec->grid <= 1) {
+    program.emitOpError("emitComposedSpatial expects a spatial gemm (P>1)");
+    return failure();
+  }
+  int64_t P = spec->grid, Mt = spec->m / P, Kt = spec->k / P,
+          Nt = spec->n / P;
+  // For the MVP, the sub-block fills the whole composer grid: W=H=P, origin
+  // (0,0). Slice 2b.2 will set W/H to the composer's wider grid and choose
+  // an origin that leaves room for [1,1] cells around the block.
+  int64_t W = P, H = P, Cb = 0, Rb = 0;
+
+  EmitResult result;
+  result.layoutCsl = kSpatialGemmSubrectLayoutCsl;
+  result.peCsl = kSpatialGemmSubrectPeCsl;
+  result.extraFiles = {
+      {"filler.csl", kSpatialGemmSubrectFillerCsl},
+      {"collectives_2d_subrect/params.csl",
+       kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl", kSpatialGemmSubrectC2dPeCsl},
+      {"collectives_2d_subrect/ctrl_wavelet.csl",
+       kSpatialGemmSubrectC2dCtrlCsl},
+  };
+
+  // Manifest mirrors `buildSpatialManifest` but carries the extra W/H/Cb/Rb
+  // cslc params and labels the kernel `spatial_gemm_subrect` (so the runner
+  // can branch on origin if needed).
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n"
+       << "  \"arch\": \"wse3\",\n"
+       << "  \"kernel\": \"spatial_gemm_subrect\",\n"
+       << "  \"launch\": \"main\",\n"
+       << "  \"grid\": [" << P << ", " << P << "],\n"
+       << "  \"tile\": { \"Mt\": " << Mt << ", \"Kt\": " << Kt
+       << ", \"Nt\": " << Nt << " },\n"
+       << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
+       << "  \"cslc_params\": \"W:" << W << ",H:" << H << ",Cb:" << Cb
+       << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
+       << ",Nt:" << Nt << "\",\n"
+       << "  \"fabric_dims\": [" << (W + 7) << ", " << (H + 2) << "],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n"
+       << "  \"inputs\": [\n"
+       << "    { \"name\": \"A\", \"shape\": [" << spec->m << ", " << spec->k
+       << "], \"dtype\": \"f32\" },\n"
+       << "    { \"name\": \"B\", \"shape\": [" << spec->k << ", " << spec->n
+       << "], \"dtype\": \"f32\" }\n"
+       << "  ],\n"
+       << "  \"outputs\": [\n"
+       << "    { \"name\": \"C\", \"shape\": [" << spec->m << ", " << spec->n
+       << "], \"dtype\": \"f32\" }\n"
+       << "  ]\n}\n";
+  }
+  {
+    llvm::raw_string_ostream os(result.sourcemapJson);
+    os << "{\n  \"entries\": [\n"
+       << "    { \"file\": \"pe.csl\", \"line\": 1, \"fabric_op\": "
+       << "\"fabric.kernel\", \"fabric_loc\": \"" << jsonEscape(spec->kernelLoc)
+       << "\", \"detail\": \"spatial_gemm_subrect SUMMA " << P << "x" << P
+       << " at origin (" << Cb << "," << Rb << ")\" }\n  ]\n}\n";
   }
   return result;
 }
@@ -5837,8 +5917,19 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
   }
 
   StringRef callee = kernel.getCallee();
-  if (callee == "gemm")
+  if (callee == "gemm") {
+    // A spatial gemm carrying explicit `shard [P,P]` layout on its kernel
+    // result is a slice-2a-produced IR — route it through the sub-rect
+    // template (DESIGN.md §17.5 slice 2b). The legacy P3 standalone gemm
+    // (no shard layout, just a [P,P] rect shape) stays on the SDK SUMMA
+    // path so the existing p3_gemm example and bench tooling are unaffected.
+    DTensorType resT;
+    if (!kernel.getOutputs().empty())
+      resT = dyn_cast<DTensorType>(kernel.getOutputs()[0].getType());
+    if (resT && blockShardFactor(resT) > 1)
+      return emitComposedSpatial(program);
     return emitGemm(program);
+  }
   if (callee == "attention")
     return emitAttention(program);
   if (callee == "flash_attention")
