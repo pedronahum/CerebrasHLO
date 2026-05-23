@@ -1370,6 +1370,182 @@ FailureOr<EmitResult> emitComposedSpatial(ProgramOp program) {
   return result;
 }
 
+/// Composed spatial GEMM with a downstream [1,1] @add consumer
+/// (DESIGN.md §17.5 slice 2d). Matches the slice-2a IR shape: one
+/// [P,P] rect carrying shard[P,P] @gemm; one program-level fabric.relayout
+/// narrowing it to unsharded; one [1,1] rect with @add consuming the
+/// relayout plus a host dist. Emits the slice-2c.3 CSL — SUMMA + on-fabric
+/// gather + on-fabric route + add at the consumer — by stamping the
+/// embedded sub-rect templates with gather/route_out/consumer_kind=1.
+FailureOr<EmitResult> emitComposedSpatialAdd(ProgramOp program) {
+  // ---- pattern match ----
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 2) {
+    program.emitOpError("composed spatial+add expects exactly 2 fabric.rects");
+    return failure();
+  }
+  SmallVector<RelayoutOp> relayouts;
+  program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
+  if (relayouts.size() != 1) {
+    program.emitOpError("composed spatial+add expects exactly 1 program-level "
+                        "fabric.relayout (the spatial gemm output gather)");
+    return failure();
+  }
+  RectOp gemmRect = rects[0], addRect = rects[1];
+  ArrayRef<int64_t> gShape = gemmRect.getShape();
+  if (gShape.size() != 2 || gShape[0] != gShape[1] || gShape[0] < 2) {
+    gemmRect.emitOpError("composed spatial+add: first rect must be a PxP "
+                         "(P>1) spatial gemm");
+    return failure();
+  }
+  int P = static_cast<int>(gShape[0]);
+  ArrayRef<int64_t> aShape = addRect.getShape();
+  if (aShape.size() != 2 || aShape[0] != 1 || aShape[1] != 1) {
+    addRect.emitOpError("composed spatial+add: second rect must be [1,1]");
+    return failure();
+  }
+
+  // Locate the two kernels and their dists/collect.
+  KernelOp gemmK, addK;
+  SmallVector<DistOp> gemmDists, addDists;
+  gemmRect.walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op))
+      gemmK = k;
+    if (auto d = dyn_cast<DistOp>(op))
+      gemmDists.push_back(d);
+  });
+  CollectOp collectY;
+  addRect.walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op))
+      addK = k;
+    if (auto d = dyn_cast<DistOp>(op))
+      addDists.push_back(d);
+    if (auto c = dyn_cast<CollectOp>(op))
+      collectY = c;
+  });
+  if (!gemmK || gemmK.getCallee() != "gemm" || gemmDists.size() != 2) {
+    gemmRect.emitOpError("composed spatial+add: first rect must hold @gemm "
+                         "with two fabric.dist operands");
+    return failure();
+  }
+  if (!addK || addK.getCallee() != "add" || addDists.size() != 1 || !collectY) {
+    addRect.emitOpError("composed spatial+add: second rect must hold @add "
+                        "with one fabric.dist operand and one fabric.collect");
+    return failure();
+  }
+
+  // Validate dimensions: gemm I/O is f32 2-D shard[P,P]; relayout source
+  // matches gemm result; add second operand and output shape match.
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType a = dtOf(gemmK.getInputs()[0]),
+              b = dtOf(gemmK.getInputs()[1]),
+              c = dtOf(gemmK.getOutputs()[0]);
+  for (DTensorType t : {a, b, c}) {
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
+        blockShardFactor(t) != P) {
+      gemmK.emitOpError("composed spatial+add: gemm operands must be f32 2-D "
+                        "dtensors with shard[P,P] layout");
+      return failure();
+    }
+  }
+  int64_t M = a.getShape()[0], K = a.getShape()[1], N = b.getShape()[1];
+  if (b.getShape()[0] != K || c.getShape()[0] != M || c.getShape()[1] != N) {
+    gemmK.emitOpError("composed spatial+add: gemm shapes are not A@B=C");
+    return failure();
+  }
+  if (M % P || K % P || N % P) {
+    gemmK.emitOpError("composed spatial+add: M, K, N must divide P");
+    return failure();
+  }
+  int64_t Mt = M / P, Kt = K / P, Nt = N / P;
+
+  // The add consumer: layout matches the relayout result (= unsharded).
+  DTensorType y = dtOf(addK.getOutputs()[0]);
+  if (!y || y.getShape().size() != 2 || y.getShape()[0] != M ||
+      y.getShape()[1] != N) {
+    addK.emitOpError("composed spatial+add: add output shape must match M x N");
+    return failure();
+  }
+
+  // Name mapping: the IR uses g0/g1/g2/Y; the embedded templates export
+  // A/B/D/Y at known PE coordinates. Carry the IR -> device map in the
+  // manifest so the host runner can h2d/d2h by IR name.
+  std::string gemmA = gemmDists[0].getName().str();
+  std::string gemmB = gemmDists[1].getName().str();
+  std::string addD  = addDists[0].getName().str();
+  std::string outY  = collectY.getName().str();
+
+  // Placement: [P,P] sub-block at (Cb=1, Rb=0), consumer at PE(0, 0) —
+  // one-hop WEST route. Mirrors examples/p3_gemm_subrect/run_compose.sh.
+  int Cb = 1, Rb = 0;
+  int W = Cb + P + 3;            // SUMMA + 3-column margin
+  int Hgrid = std::max(Rb + P, 1);
+  int routeColorId = 2;
+  int consumerCol = 0, consumerRow = 0;
+
+  EmitResult result;
+  result.layoutCsl = kSpatialGemmSubrectLayoutCsl;
+  result.peCsl     = kSpatialGemmSubrectPeCsl;
+  result.extraFiles = {
+      {"filler.csl",                            kSpatialGemmSubrectFillerCsl},
+      {"pe_consumer.csl",                       kSpatialGemmSubrectConsumerCsl},
+      {"pe_consumer_add.csl",                   kSpatialGemmSubrectConsumerAddCsl},
+      {"collectives_2d_subrect/params.csl",     kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl",         kSpatialGemmSubrectC2dPeCsl},
+      {"collectives_2d_subrect/ctrl_wavelet.csl", kSpatialGemmSubrectC2dCtrlCsl},
+  };
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n"
+       << "  \"arch\": \"wse3\",\n"
+       << "  \"kernel\": \"spatial_gemm_subrect_add\",\n"
+       << "  \"launch\": \"main\",\n"
+       << "  \"grid\": [" << P << ", " << P << "],\n"
+       << "  \"tile\": { \"Mt\": " << Mt << ", \"Kt\": " << Kt
+       << ", \"Nt\": " << Nt << " },\n"
+       << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
+       << "  \"consumer\": [" << consumerCol << ", " << consumerRow << "],\n"
+       << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
+       << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
+       << ",Nt:" << Nt << ",gather:1,route_out:1,route_color_id:"
+       << routeColorId << ",consumer_col:" << consumerCol
+       << ",consumer_row:" << consumerRow << ",consumer_kind:1\",\n"
+       << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n"
+       << "  \"inputs\": [\n"
+       << "    { \"name\": \"" << gemmA << "\", \"shape\": [" << M << ", "
+       << K << "], \"dtype\": \"f32\", \"device_name\": \"A\", "
+       << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"" << gemmB << "\", \"shape\": [" << K << ", "
+       << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
+       << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"" << addD << "\", \"shape\": [" << M << ", " << N
+       << "], \"dtype\": \"f32\", \"device_name\": \"D\", "
+       << "\"pe\": [" << consumerCol << ", " << consumerRow
+       << "], \"tiling\": \"snake\" }\n"
+       << "  ],\n"
+       << "  \"outputs\": [\n"
+       << "    { \"name\": \"" << outY << "\", \"shape\": [" << M << ", " << N
+       << "], \"dtype\": \"f32\", \"device_name\": \"Y\", "
+       << "\"pe\": [" << consumerCol << ", " << consumerRow
+       << "], \"tiling\": \"snake\" }\n"
+       << "  ]\n}\n";
+  }
+  {
+    llvm::raw_string_ostream os(result.sourcemapJson);
+    os << "{\n  \"entries\": [\n"
+       << "    { \"file\": \"pe.csl\", \"line\": 1, "
+       << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
+       << jsonEscape(locStr(gemmK))
+       << "\", \"detail\": \"spatial_gemm_subrect_add SUMMA " << P << "x"
+       << P << " at (" << Cb << "," << Rb << ") -> add at PE("
+       << consumerCol << "," << consumerRow << ")\" }\n  ]\n}\n";
+  }
+  return result;
+}
+
 //===----------------------------------------------------------------------===//
 // @attention — single-PE fused attention (DESIGN.md §6, P3).
 //===----------------------------------------------------------------------===//
@@ -5863,6 +6039,23 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     program.walk([&](KernelOp) { ++kernelCount; });
     if (relayouts.size() == 1 && kernelCount == 0)
       return emitRelayoutKernel(program, relayouts[0]);
+    // Slice 2d (DESIGN.md §17.5): the front-door pattern `[P,P] gemm +
+    // shard[P,P] -> [] relayout + [1,1] add' lowers to the slice-2c.3
+    // composed CSL — SUMMA + on-fabric gather + on-fabric route + add at
+    // the consumer. Match the topology and dispatch.
+    SmallVector<RectOp> rects;
+    program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+    if (relayouts.size() == 1 && rects.size() == 2 &&
+        rects[0].getShape().size() == 2 && rects[0].getShape()[0] > 1 &&
+        rects[0].getShape()[0] == rects[0].getShape()[1] &&
+        rects[1].getShape().size() == 2 && rects[1].getShape()[0] == 1 &&
+        rects[1].getShape()[1] == 1) {
+      KernelOp gK, aK;
+      rects[0].walk([&](KernelOp k) { gK = k; });
+      rects[1].walk([&](KernelOp k) { aK = k; });
+      if (gK && aK && gK.getCallee() == "gemm" && aK.getCallee() == "add")
+        return emitComposedSpatialAdd(program);
+    }
     relayouts[0].emitOpError("CSL emitter: this fabric.relayout placement is "
                              "not yet lowered (DESIGN.md §17.5 step 5)");
     return failure();
