@@ -38,6 +38,12 @@ param recv_ext:    i32   = 0;
 param send_ext:    i32   = 0;
 param recv_color:  color;
 param send_color:  color;
+// Slice 2c.2: when set on the gather destination (snake_pos == 0), the PE
+// sends the gathered M*N tensor on `route_color` after the gather completes.
+// Other PEs ignore this — only snake-0 has the full buffer to forward.
+param route_out:   u16   = 0;
+param route_color: color;
+param route_ext:   i32   = 0;
 
 // Task IDs
 const EXIT:            local_task_id = @get_local_task_id(12);
@@ -46,6 +52,7 @@ const x_task_id:       local_task_id = @get_local_task_id(14);
 const y_task_id:       local_task_id = @get_local_task_id(15);
 const gather_done_id:  local_task_id = @get_local_task_id(16);
 const gather_exit_id:  local_task_id = @get_local_task_id(17);
+const route_done_id:   local_task_id = @get_local_task_id(18);
 
 const mpi_x = @import_module("./collectives_2d_subrect/pe.csl", .{
     .dim_params = c2d_params.x,
@@ -94,6 +101,9 @@ const SLAB: i32 = @as(i32, Mt) * @as(i32, Nt);
 
 const gather_iq = @get_input_queue(6);
 const gather_oq = @get_output_queue(6);
+// Disjoint queue for the post-gather route hand-off so it can't race
+// the in-block gather chain on the same color resources.
+const route_oq  = @get_output_queue(7);
 
 var px: u16;
 var py: u16;
@@ -201,11 +211,31 @@ task f_exit() void {
   }
 }
 
-// After the receive completes: PE 0 owns the whole tensor — unblock host.
+// Slice 2c.2: snake-0 has finished its gather — push the full result onto
+// the outgoing route if route_out is set, otherwise just unblock the host.
+fn send_route() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf,
+                                   .extent = route_ext });
+  const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+              .extent = route_ext, .output_queue = route_oq
+            } else .{
+              .fabric_color = route_color, .extent = route_ext,
+              .output_queue = route_oq
+            });
+  @fmovs(f, m, .{ .async = true, .activate = route_done_id });
+}
+
+// After the receive completes: PE 0 owns the whole tensor.
+//   * If route_out is set, push it onto the outgoing route.
+//   * Otherwise (or on every other PE) just unblock the host.
 // Every other PE forwards its accumulated buffer to its predecessor.
 task gather_done() void {
   if (send_ext == 0) {
-    sys_mod.unblock_cmd_stream();
+    if (route_out > 0) {
+      send_route();
+    } else {
+      sys_mod.unblock_cmd_stream();
+    }
   } else {
     send_to_prev();
   }
@@ -217,6 +247,11 @@ task gather_exit() void {
   sys_mod.unblock_cmd_stream();
 }
 
+// Slice 2c.2 route hand-off completed on snake-0.
+task route_done() void {
+  sys_mod.unblock_cmd_stream();
+}
+
 comptime {
   @bind_local_task(f_exit, EXIT);
   @bind_local_task(compute, compute_task_id);
@@ -224,6 +259,7 @@ comptime {
   @bind_local_task(y_done, y_task_id);
   @bind_local_task(gather_done, gather_done_id);
   @bind_local_task(gather_exit, gather_exit_id);
+  @bind_local_task(route_done,  route_done_id);
   @block(compute_task_id);
 
   // Gather queues only live on PEs that actually use them (avoids the
@@ -236,6 +272,12 @@ comptime {
       @initialize_queue(gather_oq,
         if (@is_arch("wse3")) .{ .color = send_color } else .{});
     }
+  }
+  // Slice 2c.2: only snake-0 has the full buffer, so only that PE binds
+  // the outgoing route queue.
+  if (route_out > 0 and snake_pos == 0) {
+    @initialize_queue(route_oq,
+      if (@is_arch("wse3")) .{ .color = route_color } else .{});
   }
 
   @export_symbol(ptr_A, "A");

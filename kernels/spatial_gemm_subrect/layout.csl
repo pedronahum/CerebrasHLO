@@ -25,6 +25,19 @@ param Nt: u16;
 // the full M*N tensor at gather_buf offset 0..M*N. The P*P-1 hop colours
 // live in 6..6+P*P-2 (disjoint from c2d's 0/1/4/5).
 param gather: u16 = 0;
+// Slice 2c.2: when route_out > 0, after the gather completes on PE(Cb, Rb)
+// the full result is pushed onto `route_color_id` (a colour id, not a
+// `color` value — `@get_color` is comptime) toward the consumer cell at
+// (consumer_col, consumer_row). For the MVP the consumer must be a direct
+// physical neighbour of PE(Cb, Rb); intermediate forwarding is a later
+// increment.
+param route_out:        u16 = 0;
+// c2d uses 0/1/4/5; the gather hops own 6..6+P*P-2; SDK memcpy reserves
+// 21-23. That leaves 2 and 3 as the only fabric colours free for the
+// post-gather route (which is fine — a single hop needs just one colour).
+param route_color_id:   u16 = 2;
+param consumer_col:     u16 = 0;
+param consumer_row:     u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -64,6 +77,14 @@ layout {
                                 else @get_color(0);
       const send_color: color = if (snake_pos > 0) @get_color(6 + snake_pos - 1)
                                 else @get_color(0);
+      // Slice 2c.2: only snake-0 binds the outgoing route queue. The other
+      // PEs get a harmless placeholder; their `route_out` is also forced to
+      // 0 so the queue isn't initialised on them either.
+      const route_color_pe:  color = @get_color(route_color_id);
+      const route_out_pe:    u16   = if (snake_pos == 0) route_out else @as(u16, 0);
+      const route_ext_pe:    i32   = if (route_out_pe > 0)
+                                       @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt)
+                                     else @as(i32, 0);
       @set_tile_code(Cb + Px, Rb + Py, "pe.csl", .{
         .memcpy_params = memcpy_params_summa,
         .c2d_params = c2d_params,
@@ -74,6 +95,9 @@ layout {
         .send_ext = send_ext,
         .recv_color = recv_color,
         .send_color = send_color,
+        .route_out = route_out_pe,
+        .route_color = route_color_pe,
+        .route_ext = route_ext_pe,
       });
     }
   }
@@ -106,7 +130,11 @@ layout {
     }
   }
 
-  // Filler everywhere else: one no-op tile code per cell.
+  // Filler everywhere else, except the consumer cell (slice 2c.2) gets
+  // pe_consumer.csl when route_out > 0. The consumer is required to be
+  // outside the sub-block; layouts that place it inside fall through to
+  // the filler path and the route_out logic on snake-0 will fail
+  // gracefully (the route's tx direction would also be unset).
   var fx: u16 = 0;
   while (fx < W) : (fx += 1) {
     var fy: u16 = 0;
@@ -114,12 +142,41 @@ layout {
     while (fy < H) : (fy += 1) {
       const in_summa = (fx >= Cb) and (fx < Cb + P) and
                        (fy >= Rb) and (fy < Rb + P);
-      if (!in_summa) {
+      const is_consumer = (route_out > 0) and (fx == consumer_col) and
+                          (fy == consumer_row);
+      if (!in_summa and !is_consumer) {
         @set_tile_code(fx, fy, "filler.csl", .{
           .memcpy_params = memcpy_params_filler,
         });
+      } else if (is_consumer) {
+        @set_tile_code(fx, fy, "pe_consumer.csl", .{
+          .memcpy_params = memcpy_params_filler,
+          .route_color = @get_color(route_color_id),
+          .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+        });
       }
     }
+  }
+
+  // Slice 2c.2: the outgoing route hop from PE(Cb, Rb) to the consumer cell.
+  // For the MVP the consumer must be a direct physical neighbour of
+  // PE(Cb, Rb) — we pick the tx/rx directions from their relative position.
+  if (route_out > 0) {
+    const same_row_route:  bool = (consumer_row == Rb);
+    const east_of_consumer: bool = same_row_route and (Cb > consumer_col);
+    const txDir: direction = if (same_row_route)
+                               (if (east_of_consumer) WEST else EAST)
+                             else (if (consumer_row < Rb) NORTH else SOUTH);
+    const rxDir: direction = if (same_row_route)
+                               (if (east_of_consumer) EAST else WEST)
+                             else (if (consumer_row < Rb) SOUTH else NORTH);
+    const route_hop: color = @get_color(route_color_id);
+    // Producer snake-0 = PE(Cb, Rb): RAMP -> outgoing direction.
+    @set_color_config(Cb, Rb, route_hop, .{
+      .routes = .{ .rx = .{ RAMP }, .tx = .{ txDir } } });
+    // Consumer: incoming direction -> RAMP.
+    @set_color_config(consumer_col, consumer_row, route_hop, .{
+      .routes = .{ .rx = .{ rxDir }, .tx = .{ RAMP } } });
   }
 
   // export symbol names. Slice 2b.2 leaves A/B/C as the cliff-format
@@ -130,5 +187,7 @@ layout {
   @export_name("B", [*]f32, true);
   @export_name("C", [*]f32, true);
   @export_name("C_full", [*]f32, true);
+  // Slice 2c.2: the consumer cell exports the routed tensor here.
+  @export_name("D_full", [*]f32, true);
   @export_name("main", fn()void);
 }

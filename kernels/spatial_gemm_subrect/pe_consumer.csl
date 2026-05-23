@@ -1,0 +1,39 @@
+// CerebrasHLO sub-rect downstream consumer (DESIGN.md §17.5 slice 2c.2).
+//
+// A one-cell receiver that takes the gathered M*N tensor coming from the
+// sub-rect's PE(Cb, Rb) on `route_color` and stashes it in a host-visible
+// buffer. The MVP role is a passthrough — the host reads `D_full` to
+// confirm the on-fabric route delivered correctly. Slice 2c.3 will replace
+// the passthrough with a real compute kernel (an add, a gelu, etc.) that
+// fuses the received tensor with another operand on this PE.
+
+param memcpy_params;
+param route_color: color;
+param ext:         i32;  // element count in the incoming buffer (= M*N)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const route_iq      = @get_input_queue(7);
+const route_done_id: local_task_id = @get_local_task_id(10);
+
+// `D_full` exposes the received tensor; the host pulls it back to verify
+// the round-trip matches A @ B.
+var D_full     = @zeros([ext]f32);
+var D_full_ptr: [*]f32 = &D_full;
+
+fn main() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &D_full, .extent = ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = ext, .input_queue = route_iq });
+  @fmovs(m, f, .{ .async = true, .activate = route_done_id });
+}
+
+task route_done() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(route_done, route_done_id);
+  @initialize_queue(route_iq, .{ .color = route_color });
+  @export_symbol(D_full_ptr, "D_full");
+  @export_symbol(main);
+}
