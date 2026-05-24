@@ -1886,6 +1886,241 @@ FailureOr<EmitResult> emitComposedSpatialNGemmsParallel(ProgramOp program) {
   return result;
 }
 
+/// Chained spatial gemms — the transformer FFN pattern (DESIGN.md §17.5
+/// slice 2b.3 chained). Matches the 4-rect / 3-relayout IR shape produced
+/// by --xern-to-fabric on a two-gemm chain:
+///
+///   [P,P] gemm₁(A1, B1)  -shard→unsharded->  [1,1] consumer₁(., D1)
+///                                                     |
+///                                               unsharded→shard[P,P]
+///                                                     v
+///   [P,P] gemm₂(., B2)   -shard→unsharded->  [1,1] consumer₂(., D2) → Y
+///
+/// Block 2's A operand is delivered on-fabric from consumer 1's output (no
+/// host h2d of A2). Stamps the embedded layout_chained.csl template; the
+/// CSL side does the pre-SUMMA scatter + runtime route reset itself (see
+/// kernels/spatial_gemm_subrect/pe.csl finish_scatter + the slice 2b.3
+/// commit). MVP: both consumers must be @add (the inter_out streaming path
+/// is only wired in pe_consumer_add.csl today; threading it through the
+/// other consumer kinds is task #26).
+FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  SmallVector<RelayoutOp> relayouts;
+  program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
+  if (rects.size() != 4 || relayouts.size() != 3) {
+    program.emitOpError("composed spatial chain: expected 4 rects + 3 "
+                        "relayouts (gemm₁ → consumer₁ → gemm₂ → consumer₂)");
+    return failure();
+  }
+
+  // rect ordering: [P,P] gemm₁, [1,1] cons₁, [P,P] gemm₂, [1,1] cons₂.
+  auto is11 = [](RectOp r) {
+    auto s = r.getShape();
+    return s.size() == 2 && s[0] == 1 && s[1] == 1;
+  };
+  auto isPxP = [](RectOp r, int *P_out) {
+    auto s = r.getShape();
+    if (s.size() != 2 || s[0] < 2 || s[0] != s[1])
+      return false;
+    if (P_out)
+      *P_out = static_cast<int>(s[0]);
+    return true;
+  };
+  int P1 = 0, P2 = 0;
+  if (!isPxP(rects[0], &P1) || !is11(rects[1]) || !isPxP(rects[2], &P2) ||
+      !is11(rects[3])) {
+    program.emitOpError("composed spatial chain: rect shapes must be "
+                        "[P,P], [1,1], [P,P], [1,1]");
+    return failure();
+  }
+  if (P1 != P2) {
+    program.emitOpError("composed spatial chain: both gemm sub-blocks must "
+                        "share the same P (got ")
+        << P1 << " vs " << P2 << ")";
+    return failure();
+  }
+  int P = P1;
+
+  // Extract kernels + dists + collect for each rect.
+  KernelOp gK1, cK1, gK2, cK2;
+  SmallVector<DistOp> gDists1, cDists1, gDists2, cDists2;
+  CollectOp collectY;
+  rects[0].walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op))
+      gK1 = k;
+    if (auto d = dyn_cast<DistOp>(op))
+      gDists1.push_back(d);
+  });
+  rects[1].walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op))
+      cK1 = k;
+    if (auto d = dyn_cast<DistOp>(op))
+      cDists1.push_back(d);
+  });
+  rects[2].walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op))
+      gK2 = k;
+    if (auto d = dyn_cast<DistOp>(op))
+      gDists2.push_back(d);
+  });
+  rects[3].walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op))
+      cK2 = k;
+    if (auto d = dyn_cast<DistOp>(op))
+      cDists2.push_back(d);
+    if (auto c = dyn_cast<CollectOp>(op))
+      collectY = c;
+  });
+  if (!gK1 || !cK1 || !gK2 || !cK2 || !collectY) {
+    program.emitOpError("composed spatial chain: missing kernel / collect");
+    return failure();
+  }
+  if (gK1.getCallee() != "gemm" || gK2.getCallee() != "gemm") {
+    program.emitOpError("composed spatial chain: rect[0] and rect[2] must be "
+                        "@gemm");
+    return failure();
+  }
+  // MVP: both consumers must be @add. inter_out streaming is only wired in
+  // pe_consumer_add.csl right now; task #26 generalises it.
+  if (cK1.getCallee() != "add" || cK2.getCallee() != "add") {
+    cK1.emitOpError("composed spatial chain MVP: both consumers must be "
+                    "@add (inter_out streaming for other consumer kinds is "
+                    "queued — task #26)");
+    return failure();
+  }
+  if (gDists1.size() != 2 || cDists1.size() != 1 || gDists2.size() != 1 ||
+      cDists2.size() != 1) {
+    program.emitOpError("composed spatial chain: dist counts must be "
+                        "gemm₁=2, cons₁=1, gemm₂=1 (A2 from inter route), "
+                        "cons₂=1");
+    return failure();
+  }
+
+  // Validate shapes: each gemm result is f32 2-D shard[P,P]; M=K=N across
+  // the chain (block 2's K = block 1's N; both consumers have same M*N).
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType a1 = dtOf(gK1.getInputs()[0]), b1 = dtOf(gK1.getInputs()[1]),
+              c1 = dtOf(gK1.getOutputs()[0]);
+  DTensorType a2 = dtOf(gK2.getInputs()[0]), b2 = dtOf(gK2.getInputs()[1]),
+              c2 = dtOf(gK2.getOutputs()[0]);
+  for (DTensorType t : {a1, b1, c1, a2, b2, c2}) {
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
+        blockShardFactor(t) != P) {
+      program.emitOpError("composed spatial chain: gemm operands must be "
+                          "f32 2-D dtensors with shard[P,P] layout");
+      return failure();
+    }
+  }
+  int64_t M = a1.getShape()[0], K_dim = a1.getShape()[1], N = b1.getShape()[1];
+  // Block 2: A2 has shape [M, N] (= block 1's output), B2 [N, P_out].
+  // For the MVP we require the chain to be square (M=K=N=output of block 2)
+  // so the same layout dimensions work for both blocks.
+  if (a2.getShape()[0] != M || a2.getShape()[1] != N ||
+      b2.getShape()[0] != N || c2.getShape()[0] != M ||
+      b2.getShape()[1] != N || c2.getShape()[1] != N) {
+    program.emitOpError("composed spatial chain MVP: all dimensions must be "
+                        "equal (square chain, M=K=N across both blocks)");
+    return failure();
+  }
+  if (M % P || K_dim % P || N % P) {
+    program.emitOpError("composed spatial chain: M / K / N must divide P");
+    return failure();
+  }
+  int64_t Mt = M / P, Kt = K_dim / P, Nt = N / P;
+
+  // Name mapping: g0=A1, g1=B1, g2=D1, g3=B2, g4=D2, output Y from cons₂.
+  std::string A1name = gDists1[0].getName().str();
+  std::string B1name = gDists1[1].getName().str();
+  std::string D1name = cDists1[0].getName().str();
+  std::string B2name = gDists2[0].getName().str();
+  std::string D2name = cDists2[0].getName().str();
+  std::string Yname = collectY.getName().str();
+
+  // Placement mirrors examples/p2_two_gemms_chained/run.sh — block 1 at
+  // (1, 0), consumer 1 at (0, 0), block 2 directly below with 1-row gap
+  // (so its snake-0 is at (1, P+1)), consumer 2 at (1, P) (north of
+  // block 2 snake-0). Inter-block route runs south down column 0 from
+  // (0, 0) and bends east into (1, P+1).
+  int Cb1 = 1, Rb1 = 0;
+  int Cb2 = Cb1, Rb2 = Rb1 + P + 1;
+  int cons1Col = Cb1 - 1, cons1Row = Rb1;
+  int cons2Col = Cb1, cons2Row = Rb1 + P;
+  int W = Cb1 + P + 1;          // block + 1-column margin
+  int Hgrid = Rb1 + 2 * P + 2;  // block 1 + gap + block 2 + margin
+
+  EmitResult result;
+  result.layoutCsl = kSpatialGemmSubrectLayoutChainedCsl;
+  result.peCsl = kSpatialGemmSubrectPeCsl;
+  result.extraFiles = {
+      {"filler.csl", kSpatialGemmSubrectFillerCsl},
+      {"pe_consumer.csl", kSpatialGemmSubrectConsumerCsl},
+      {"pe_consumer_add.csl", kSpatialGemmSubrectConsumerAddCsl},
+      {"pe_consumer_gelu.csl", kSpatialGemmSubrectConsumerGeluCsl},
+      {"my_broadcast.csl", kSpatialGemmSubrectMyBroadcastCsl},
+      {"collectives_2d_subrect/params.csl",
+       kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl", kSpatialGemmSubrectC2dPeCsl},
+      {"collectives_2d_subrect/ctrl_wavelet.csl",
+       kSpatialGemmSubrectC2dCtrlCsl},
+  };
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n"
+       << "  \"arch\": \"wse3\",\n"
+       << "  \"kernel\": \"spatial_gemm_subrect_chained\",\n"
+       << "  \"launch\": \"main\",\n"
+       << "  \"P\": " << P << ",\n"
+       << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt
+       << ",\n"
+       << "  \"block1_origin\": [" << Cb1 << ", " << Rb1 << "],\n"
+       << "  \"block2_origin\": [" << Cb2 << ", " << Rb2 << "],\n"
+       << "  \"consumer1\": [" << cons1Col << ", " << cons1Row << "],\n"
+       << "  \"consumer2\": [" << cons2Col << ", " << cons2Row << "],\n"
+       << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb1:" << Cb1
+       << ",Rb1:" << Rb1 << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
+       << ",Nt:" << Nt << ",consumer1_kind:1,consumer2_kind:1\",\n"
+       << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n"
+       << "  \"inputs\": [\n"
+       << "    { \"name\": \"" << A1name << "\", \"shape\": [" << M << ", "
+       << K_dim
+       << "], \"dtype\": \"f32\", \"device_name\": \"A\", \"pe\": [" << Cb1
+       << ", " << Rb1 << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"" << B1name << "\", \"shape\": [" << K_dim << ", "
+       << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
+       << Cb1 << ", " << Rb1 << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"" << D1name << "\", \"shape\": [" << M << ", "
+       << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
+       << cons1Col << ", " << cons1Row << "], \"tiling\": \"snake\" },\n"
+       << "    { \"name\": \"" << B2name << "\", \"shape\": [" << N << ", "
+       << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
+       << Cb2 << ", " << Rb2 << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"" << D2name << "\", \"shape\": [" << M << ", "
+       << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
+       << cons2Col << ", " << cons2Row << "], \"tiling\": \"snake\" }\n"
+       << "  ],\n"
+       << "  \"outputs\": [\n"
+       << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", " << N
+       << "], \"dtype\": \"f32\", \"device_name\": \"Y\", \"pe\": ["
+       << cons2Col << ", " << cons2Row << "], \"tiling\": \"snake\" }\n"
+       << "  ]\n}\n";
+  }
+  {
+    llvm::raw_string_ostream os(result.sourcemapJson);
+    os << "{\n  \"entries\": [\n"
+       << "    { \"file\": \"pe.csl\", \"line\": 1, "
+       << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
+       << jsonEscape(locStr(gK1)) << "\", \"detail\": \""
+       << "spatial_gemm_subrect_chained " << P << "x" << P << " @ block1("
+       << Cb1 << "," << Rb1 << ") → cons1(" << cons1Col << "," << cons1Row
+       << ") → inter-route → block2(" << Cb2 << "," << Rb2 << ") → cons2("
+       << cons2Col << "," << cons2Row << ")\" }\n  ]\n}\n";
+  }
+  return result;
+}
+
 //===----------------------------------------------------------------------===//
 // @attention — single-PE fused attention (DESIGN.md §6, P3).
 //===----------------------------------------------------------------------===//
@@ -6586,6 +6821,213 @@ std::string buildPassthroughManifest(const PassthroughSpec &spec) {
   return out;
 }
 
+//===----------------------------------------------------------------------===//
+// Single-rect elementwise binary emitter — `fabric.kernel @{add, multiply,
+// subtract, maximum, minimum, divide}(A, B) -> C` on a 1x1 PE rectangle.
+// Mirrors emitGemm's structure: one CSL buffer per dist + collect, a
+// `main()` that walks each element and applies the op. The N-D operand
+// shape is flattened to a single contiguous f32 array (CSL doesn't care
+// about shape semantics beyond the total element count — same as how the
+// gemm emitter treats M*K and K*N).
+//
+// CerebrasStableHLO's S1 importer (its DESIGN.md §6) lowers a function
+// of the shape `f(a, b) = a OP b` to `fabric.kernel @OP(a, b) -> y` on a
+// [1, 1] rect; this is the emitter side of that path.
+//===----------------------------------------------------------------------===//
+
+struct EwiseSpec {
+  std::string op;                  // "add" / "multiply" / "subtract" / ...
+  std::string opSymbol;            // "+" / "*" / "-" / "/" / "@max" / "@min"
+  Tensor a, b, c;
+  std::vector<int64_t> shape;
+  std::string kernelLoc;
+  std::vector<int64_t> fabricDims;
+  std::vector<int64_t> fabricOffsets;
+};
+
+FailureOr<EwiseSpec> matchEwiseSingle(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) return failure();
+  RectOp rect = rects.front();
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != 1 || rshape[1] != 1) return failure();
+
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op))
+      kernel = k;
+  if (!kernel) return failure();
+
+  EwiseSpec spec;
+  spec.op = kernel.getCallee().str();
+  if (spec.op == "add")        spec.opSymbol = "+";
+  else if (spec.op == "multiply") spec.opSymbol = "*";
+  else if (spec.op == "subtract") spec.opSymbol = "-";
+  else if (spec.op == "divide")   spec.opSymbol = "/";
+  // maximum / minimum are handled as a per-element conditional below
+  // because CSL doesn't have an infix operator for them.
+  else if (spec.op == "maximum") spec.opSymbol = "max";
+  else if (spec.op == "minimum") spec.opSymbol = "min";
+  else return failure();
+
+  if (kernel.getInputs().size() != 2 || kernel.getOutputs().size() != 1)
+    return failure();
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType ta = dt(kernel.getInputs()[0]);
+  DTensorType tb = dt(kernel.getInputs()[1]);
+  DTensorType tc = dt(kernel.getOutputs()[0]);
+  for (DTensorType t : {ta, tb, tc}) {
+    if (!t || !t.getElementType().isF32()) return failure();
+  }
+  if (ta.getShape() != tb.getShape() || ta.getShape() != tc.getShape())
+    return failure();
+
+  auto distA = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto distB = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  if (!distA || !distB) return failure();
+  CollectOp collect;
+  for (Operation *user : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(user)) collect = c;
+  if (!collect) return failure();
+
+  spec.a = {distA.getName().str(), hostDtypeOf(ta.getElementType()),
+            locStr(distA)};
+  spec.b = {distB.getName().str(), hostDtypeOf(tb.getElementType()),
+            locStr(distB)};
+  spec.c = {collect.getName().str(), hostDtypeOf(tc.getElementType()),
+            locStr(collect)};
+  spec.shape.assign(tc.getShape().begin(), tc.getShape().end());
+  spec.kernelLoc = locStr(kernel);
+  ArrayRef<int64_t> pd = program.getFabricDims();
+  spec.fabricDims.assign(pd.begin(), pd.end());
+  if (auto origin = rect.getOrigin())
+    spec.fabricOffsets.assign(origin->begin(), origin->end());
+  else
+    spec.fabricOffsets = {0, 0};
+  return spec;
+}
+
+std::string buildPeEwiseCsl(const EwiseSpec &spec,
+                            std::vector<SrcEntry> &smap) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto mark = [&](StringRef op, StringRef loc, StringRef detail) {
+    os.flush();
+    smap.push_back({"pe.csl", lineOf(out), op.str(), loc.str(), detail.str()});
+  };
+  int64_t N = flatElems(spec.shape);
+  const std::string &A = spec.a.name, &B = spec.b.name, &C = spec.c.name;
+
+  os << "// CerebrasHLO single-rect @" << spec.op << " — generated.\n"
+     << "// y[i] = a[i] " << spec.opSymbol << " b[i],  N = " << N << "\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+        "memcpy_params);\n\n"
+     << "const N: i16 = " << N << ";\n\n";
+
+  mark("fabric.dist", spec.a.loc, A);
+  os << "var " << A << ": [N]f32;\n";
+  mark("fabric.dist", spec.b.loc, B);
+  os << "var " << B << ": [N]f32;\n";
+  mark("fabric.collect", spec.c.loc, C);
+  os << "var " << C << ": [N]f32;\n\n"
+     << "var " << A << "_ptr: [*]f32 = &" << A << ";\n"
+     << "var " << B << "_ptr: [*]f32 = &" << B << ";\n"
+     << "var " << C << "_ptr: [*]f32 = &" << C << ";\n\n";
+
+  mark("fabric.kernel", spec.kernelLoc, spec.op);
+  os << "fn main() void {\n"
+     << "  for (@range(i16, N)) |i| {\n";
+  if (spec.op == "maximum" || spec.op == "minimum") {
+    StringRef cmp = spec.op == "maximum" ? ">" : "<";
+    os << "    if (" << A << "[i] " << cmp << " " << B << "[i]) {\n"
+       << "      " << C << "[i] = " << A << "[i];\n"
+       << "    } else {\n"
+       << "      " << C << "[i] = " << B << "[i];\n"
+       << "    }\n";
+  } else {
+    os << "    " << C << "[i] = " << A << "[i] " << spec.opSymbol << " "
+       << B << "[i];\n";
+  }
+  os << "  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << A << "_ptr, \"" << A << "\");\n"
+     << "  @export_symbol(" << B << "_ptr, \"" << B << "\");\n"
+     << "  @export_symbol(" << C << "_ptr, \"" << C << "\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  os.flush();
+  return out;
+}
+
+std::string buildLayoutEwiseCsl(const EwiseSpec &spec) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO single-rect @" << spec.op << " layout — generated.\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = 1, .height = 1 });\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n"
+     << "  });\n\n"
+     << "  @export_name(\"" << spec.a.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << spec.b.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << spec.c.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildEwiseManifest(const EwiseSpec &spec) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto shapeJson = [&](ArrayRef<int64_t> shape) {
+    os << "[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (i) os << ", ";
+      os << shape[i];
+    }
+    os << "]";
+  };
+  auto io = [&](const Tensor &t) {
+    os << "    { \"name\": \"" << t.name << "\", \"shape\": ";
+    shapeJson(spec.shape);
+    os << ", \"dtype\": \"" << t.hostDtype << "\" }";
+  };
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"" << spec.op << "\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [4, 1] },\n"
+     << "  \"fabric_dims\": [8, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n";
+  io(spec.a);
+  os << ",\n";
+  io(spec.b);
+  os << "\n  ],\n"
+     << "  \"outputs\": [\n";
+  io(spec.c);
+  os << "\n  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitEwiseSingle(ProgramOp program,
+                                      const EwiseSpec &spec) {
+  EmitResult r;
+  std::vector<SrcEntry> smap;
+  r.peCsl = buildPeEwiseCsl(spec, smap);
+  r.layoutCsl = buildLayoutEwiseCsl(spec);
+  r.manifestJson = buildEwiseManifest(spec);
+  r.sourcemapJson = buildSourcemap(smap);
+  return r;
+}
+
 FailureOr<EmitResult> emitPassthrough(ProgramOp program,
                                      const PassthroughSpec &spec) {
   EmitResult r;
@@ -6631,6 +7073,35 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
            aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
            aK.getCallee() == "div" || aK.getCallee() == "rmsnorm"))
         return emitComposedSpatial2Op(program);
+    }
+    // Slice 2b.3 chained (DESIGN.md §17.5): the transformer FFN pattern.
+    // 4 rects + 3 relayouts where the chain is gemm₁→consumer₁→gemm₂→
+    // consumer₂; rect[2]'s gemm has only one host dist because its A
+    // operand arrives on-fabric from rect[1]'s consumer via the middle
+    // relayout (unsharded → shard[P,P]). The two-relayout-direction
+    // signature distinguishes the chained from the K-parallel pattern
+    // (parallel has only shard→unsharded relayouts).
+    if (rects.size() == 4 && relayouts.size() == 3) {
+      auto isSquarePxP = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] > 1 && s[0] == s[1];
+      };
+      auto is11ch = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] == 1 && s[1] == 1;
+      };
+      if (isSquarePxP(rects[0]) && is11ch(rects[1]) &&
+          isSquarePxP(rects[2]) && is11ch(rects[3])) {
+        KernelOp g1, c1, g2, c2;
+        rects[0].walk([&](KernelOp k) { g1 = k; });
+        rects[1].walk([&](KernelOp k) { c1 = k; });
+        rects[2].walk([&](KernelOp k) { g2 = k; });
+        rects[3].walk([&](KernelOp k) { c2 = k; });
+        if (g1 && c1 && g2 && c2 && g1.getCallee() == "gemm" &&
+            g2.getCallee() == "gemm" && c1.getCallee() == "add" &&
+            c2.getCallee() == "add")
+          return emitComposedSpatialChain(program);
+      }
     }
     // Slice 2b.3 multi-block (DESIGN.md §17.5): N parallel
     // `[P,P] gemm + relayout + [1,1] consumer` chains (N = 2..4) —
@@ -6755,6 +7226,12 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     return emitLinear(program);
   if (callee == "swiglu")
     return emitSwiglu(program);
+  // Single-PE binary elementwise: @add / @multiply / @subtract / @divide /
+  // @maximum / @minimum. The N-D operand shape is flattened; CSL only sees
+  // the total element count, mirroring how @gemm is N-aware but not
+  // shape-aware. CerebrasStableHLO's S1 importer lands here.
+  if (auto es = matchEwiseSingle(program); succeeded(es))
+    return emitEwiseSingle(program, *es);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }
