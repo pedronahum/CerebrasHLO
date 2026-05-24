@@ -220,112 +220,14 @@ fn broadcast(root: u16, buf: [*]u32, count: u16, callback: local_task_id) void {
   start_data_transfer();
 }
 
-fn scatter(root: u16, send_buf: [*]u32, recv_buf: [*]u32, count: u16, callback: local_task_id) void {
 
-  // WARNING: block LOCK in the beginning and only
-  // unblock LOCK when the operation finishes
-  @block(C_LOCK);
-
-  @assert(lib_initialized);
-  // Request a scatter network rooted at `root`
-  cur_network_cfg = Network_Config {
-    .root = root,
-    .count = count,
-    .type = Ftype.scatter
-  };
-  // Initialize the FSM state to store `send_buf`, `recv_buf`, and `callback`
-  fsm_state = FSM_State {
-    .send_buf = send_buf,
-    .recv_buf = recv_buf,
-    .state = StateEnum.Configure_network,
-    .callback = callback,
-    .counter = 0
-  };
-  // all ops must clear filter and switch first
-  clear_filter_and_switch();
-  // reconfigure the routing and filter on C0 and start the FSM
-  configure_scatter_network();
-  start_data_transfer();
-}
-
-fn gather(root: u16, send_buf: [*]u32, recv_buf: [*]u32, count: u16, callback: local_task_id) void {
-
-  // WARNING: block LOCK in the beginning and only
-  // unblock LOCK when the operation finishes
-  @block(C_LOCK);
-
-  @assert(lib_initialized);
-  // Request a gather network rooted at `root`
-  cur_network_cfg = Network_Config {
-    .root = root,
-    .count = count,
-    .type = Ftype.gather
-  };
-  // Initialize the FSM state to store `send_buf`, `recv_buf`, and `callback`
-  fsm_state = FSM_State {
-    .send_buf = send_buf,
-    .recv_buf = recv_buf,
-    .state = StateEnum.Configure_network,
-    .callback = callback,
-    .counter = 0
-  };
-  // all ops must clear filter and switch first
-  clear_filter_and_switch();
-  // reconfigure the routing and switch on C0 and start the FSM
-  configure_gather_network();
-  start_data_transfer();
-}
 
 // `fadds` only works on f32 data
-fn reduce_fadds(root: u16, send_buf: [*]f32, recv_buf: [*]f32, count: u16, callback: local_task_id) void {
-
-  // WARNING: block LOCK in the beginning and only
-  // unblock LOCK when the operation finishes
-  @block(C_LOCK);
-
-  @assert(lib_initialized);
-  // Request a gather network rooted at `root`
-  cur_network_cfg = Network_Config {
-    .root = root,
-    .count = count,
-    .type = Ftype.reduce_fadds
-  };
-  // Initialize the FSM state to store `send_buf`, `recv_buf`, and `callback`
-  fsm_state = FSM_State {
-    .send_buf = @ptrcast([*]u32, send_buf),
-    .recv_buf = @ptrcast([*]u32, recv_buf),
-    .state = StateEnum.Configure_network,
-    .callback = callback,
-    .counter = 0
-  };
-  // all ops must clear filter and switch first
-  clear_filter_and_switch();
-  // reconfigure the routing and switch on C0 and C1, then start the FSM
-  configure_reduce_network(DATA_COLOR_0);
-  configure_reduce_network(DATA_COLOR_1);
-  start_data_transfer();
-}
-
-
-// initiate_teardowns() is called when the operation {broadcast, gather, scatter,
-// reduce_adds} finishes the data transfer.
-// The root should send out teardown wavelets to all others PEs to turn C0 and C1
 // back to teardown mode.
 fn initiate_teardowns() void {
-  switch (cur_network_cfg.type) {
-    Ftype.broadcast => {
-      teardown_broadcast_network();
-    },
-    Ftype.scatter => {
-      teardown_scatter_network();
-    },
-    Ftype.gather => {
-      teardown_gather_network();
-    },
-    Ftype.reduce_fadds => {
-      teardown_reduce_network();
-    }
-  }
+  // CerebrasHLO trim: SUMMA only uses Ftype.broadcast — the scatter /
+  // gather / reduce_fadds arms are removed so cslc can drop their helpers.
+  teardown_broadcast_network();
 }
 
 // Broadcast-network specific teardown initiation
@@ -343,15 +245,6 @@ fn teardown_broadcast_network() void {
 }
 
 // Scatter-network specific teardown initiation
-fn teardown_scatter_network() void {
-  // Only the `cur_network_cfg.root` PE needs to send out a teardown wavelet
-  // The same logic as `broadcast` applies here: `scatter` is another
-  // `root` -> all other PE operation
-  if (pe_id == cur_network_cfg.root) {
-    ctrl_buf[0] = comptime ctrl.wavelet(.{ .cmd0 = .{ .no_ce = true, .type = ctrl.Cmd.Teardown } });
-    mem_to_fabout_no_activate(ctrl_out, ctrl_mem);
-  }
-}
 
 // Gather-network specific teardown initiation
 // In gather-networks, the PEs on either end (pe_0, pe_max) are responsible
@@ -381,48 +274,6 @@ fn teardown_scatter_network() void {
 // |                     v                     |
 // teardown  teardown  teardown  teardown   teardown
 //
-fn teardown_gather_network() void {
-
-  const cur_root = cur_network_cfg.root;
-
-  if (pe_id == 0) {
-
-    // If we're PE0 and we're the root, we must wait for teardowns from
-    // the other end of our row or columns. DATA_COLOR_0 has tx = RAMP in this
-    // case, and we cannot send out any teardowns
-    if (cur_root == 0) {
-      return;
-    }
-    // Otherwise, send a teardown wavelet to POS_DIR (EAST or SOUTH)
-    ctrl_buf[0] = comptime ctrl.wavelet(.{ .cmd0 = .{ .no_ce = true, .type = ctrl.Cmd.Teardown } });
-    mem_to_fabout_no_activate(ctrl_out, ctrl_mem);
-
-  } else if (pe_id == NUM_PES - 1) {
-
-    // Analogous logic to `(pe_id == 0) and (cur_root == 0)` above
-    if (cur_root == NUM_PES - 1) {
-      return;
-    }
-    if (cur_root != 0) {
-      // In cases where we are the last PE and the current root is somewhere
-      // in the middle of our row or column, we tear down every whose pe_id is
-      // greater than the root, then rely on the "guard PE" (root + 1) to
-      // pop `cmd0` and let `cmd1` flip the root PE's switch. This then allows
-      // the root PE to be torn down by the teardown wavelet from PE0.
-      ctrl_buf[0] = comptime ctrl.wavelet(.{ .cmd0 = .{ .no_ce = true, .type = ctrl.Cmd.Teardown },
-                                            .cmd1 = .{ .no_ce = true, .type = ctrl.Cmd.Reset }});
-    } else {
-      // On the other hand, if we are the last PE and the current root is PE0,
-      // PE0 does not have a switch. This is because there are no PEs with
-      // pe_id < 0, and therefore, no-one to send it wavelets from NEG_DIR.
-      // So, in this case, we (the last PE) are responsible for tearing down
-      // the root as well as all other PEs.
-      ctrl_buf[0] = comptime ctrl.wavelet(.{ .cmd0 = .{ .no_ce = true, .type = ctrl.Cmd.Teardown },
-                                             .cmd1 = .{ .no_ce = true, .type = ctrl.Cmd.Teardown }});
-    }
-    mem_to_fabout_no_activate(ctrl_out, ctrl_mem);
-  }
-}
 
 // The extreme PEs (pid=0 and pid=w-1) send out 2 TDs, one for C0 and the other for C1.
 // Each "send" uses a different output queue but the SAME DSR.
@@ -457,66 +308,6 @@ var td_reduce_state : u16 = 0;
 // neighbor.
 // The exceptions are neg of P0 and pos of last PE because both only
 // have R --> R, so TD only affects itself.
-fn teardown_reduce_network() void {
-
-  const cur_root = cur_network_cfg.root;
-
-  ctrl_buf[0] = comptime ctrl.wavelet(.{ .cmd0 = .{ .no_ce = true, .type = ctrl.Cmd.Teardown } });
-
-  if (0 == td_reduce_state){
-    // td_reduce_state = 0
-    // - the extreme PEs send a TD on the color with R->R
-    //   the DSD operation actives ACTIVATE_FSM_TASK_ID after TD is sent out
-    // - other PEs activate ACTIVATE_FSM_TASK_ID directly
-    if (pe_id == 0) {
-      // (3) pid = 0 sends TD on neg direction (C0) --> receives TD on neg direction
-      // PE0 sends out a teardown on DATA_COLOR_0 (which is in RAMP -> RAMP on this PE)
-      mem_to_fabout(ctrl_out, ctrl_mem);
-    }else if (pe_id == NUM_PES - 1) {
-      // (4) last PE sends TD on pos direction --> receive TD on pos direction
-      // The last PE sends out a teardown on whatever color it has stored in RAMP -> RAMP,
-      if (NUM_PES % 2 == 0) {
-        mem_to_fabout(ctrl_out, ctrl_mem);
-      } else {
-        mem_to_fabout(color1_ctrl_out, ctrl_mem);
-      }
-    }else{
-      // other PEs, 0 < pid < w, activate ACTIVATE_FSM_TASK_ID directly
-      @activate(ACTIVATE_FSM_TASK_ID);
-    }
-    // goto next state
-    td_reduce_state += 1;
-  }else{
-    // td_reduce_state = 1
-    // - all PEs except the root send a TD to either positive direction or negative direction.
-    //   the DSD operation does not activate ACTIVATE_FSM_TASK_ID after TD is sent out
-    //   because the operation is done.
-
-    // (1) 0 <= pid < root sends TD on pos direction --> also receives TD on pos direction
-    //     0 < pid <= root receives TD from neg direction
-    // NOTE: if root = 0, skip this part
-    if ((0 <= pe_id) and (pe_id < cur_root) ){
-      if (reduce_color_pos == DATA_COLOR_0){
-        mem_to_fabout_no_activate(ctrl_out, ctrl_mem);
-      }else{
-        mem_to_fabout_no_activate(color1_ctrl_out, ctrl_mem);
-      }
-    }
-
-    // (2) root < pid < w sends TD on neg direction -->  also receives TD on neg direction
-    // root <= pid < w-1 receives TD from pos direction
-    // NOTE: if root = w-1, skip this part
-    if ( (cur_root < pe_id) and (pe_id < NUM_PES) ){
-      if (reduce_color_neg == DATA_COLOR_0){
-        mem_to_fabout_no_activate(ctrl_out, ctrl_mem);
-      }else{
-        mem_to_fabout_no_activate(color1_ctrl_out, ctrl_mem);
-      }
-    }
-    // reset the state
-    td_reduce_state = 0;
-  }
-}
 
 // This function reconfigures the router to a broadcast network rooted at
 // cur_network_cfg.root
@@ -601,28 +392,9 @@ fn clear_filter_and_switch() void {
 
 // Set up a filter that scatters data among the NUM_PEs many PEs in chunks
 // of `cur_network_cfg.count`
-fn configure_scatter_filter() void {
-  const chunk_size = cur_network_cfg.count;
-  const send_size = NUM_PES * cur_network_cfg.count;
-
-  const init_counter = (send_size - pe_id * chunk_size) % send_size;
-
-  const filter_id = @get_filter_id(DATA_COLOR_0);
-  // SDR removes the "limits" on the counter filter, instead, we need to set
-  // the pass_cnt and drop_cnt. To be compatible with old API which still uses
-  // "limits", we need to set pass_cnt (in this case, max_counter) before
-  // calling set_max_counter(). Otherwise the drop_cnt may not be set correctly.
-  tile_config.filters.set_max_counter(filter_id, chunk_size - 1);
-  tile_config.filters.set_active_limit(filter_id, send_size - 1);
-  tile_config.filters.set_counter(filter_id, init_counter);
-}
 
 // A scatter network is a broadcast network + a non-trivial filter,
 // so we can reuse the code from `configure_broadcast_network`
-fn configure_scatter_network() void {
-  configure_scatter_filter();
-  configure_broadcast_network();
-}
 
 // A gather network features all PEs sending data towards the root PE
 // All PEs are equipped with switches that are used to sequence data being
@@ -654,107 +426,6 @@ fn configure_scatter_network() void {
 //  After it sends out the last wavelet, pos0 --> pos1 because of
 //  .advance_switch = true
 //
-fn configure_gather_network() void {
-
-  // (1) configure the routing before the switch position.
-  const root = cur_network_cfg.root;
-
-  const addr = color_config.get_color_config_addr(DATA_COLOR_0);
-
-  if (pe_id == root) {
-
-    // We are the root. If we're at either end, the routing is simple:
-    // no switches needed.
-    if (pe_id == 0) {
-      color_config.reset_routes(addr, .{.tx = RAMP, .rx = POS_DIR});
-    } else if (pe_id == NUM_PES - 1) {
-      color_config.reset_routes(addr, .{.tx = RAMP, .rx = NEG_DIR});
-    } else {
-      // If we're in the middle, then we need a switch to receive first from
-      // NEG_DIR, then receive from the POS_DIR
-      color_config.reset_routes(addr, .{.tx = RAMP, .rx = NEG_DIR});
-    }
-
-  } else if (pe_id == 0) {
-    // If PE0 is not the root, then it must just transmit to POS_DIR
-    color_config.reset_routes(addr, .{.tx = POS_DIR, .rx = RAMP});
-
-  } else if (pe_id == NUM_PES - 1) {
-
-    // If the last PE is not the root, it must just transmit NEG_DIR
-    color_config.reset_routes(addr, .{.tx = NEG_DIR, .rx = RAMP});
-
-  } else if (pe_id < root) {
-
-    // If we are a PE with `pe_id < root`, we transmit to POS_DIR and have a
-    // switch that allows us to act as just a NEG_DIR -> POS_DIR conduit
-    color_config.reset_routes(addr, .{.tx = POS_DIR, .rx = RAMP});
-
-  } else {
-    // If we are a PE with `pe_id > root`, we transmit to NEG_DIR and have a
-    // switch that allows us to act as just a POS_DIR -> NEG_DIR conduit
-    color_config.reset_routes(addr, .{.tx = NEG_DIR, .rx = RAMP});
-  }
-
-  // (2) configure the switch position which needs to inherit configuration
-  // from pos0.
-  // disable the switch for all PEs
-  // the middle PE will reconfigure pos1 later
-  switch_config.clear_current_position(DATA_COLOR_0);
-  switch_config.set_invalid_for_all_switch_positions(DATA_COLOR_0);
-
-  if (pe_id == root) {
-
-    // We are the root. If we're at either end, the routing is simple:
-    // no switches needed, so we skip pid = 0 and pid=w-1.
-    if ((pe_id > 0) and (pe_id < NUM_PES - 1)){
-      // If we're in the middle, then we need a switch to receive first from
-      // NEG_DIR, then receive from the POS_DIR
-      switch_config.set_rx_switch_pos1(DATA_COLOR_0, POS_DIR);
-      switch_config.set_current_switch_position(DATA_COLOR_0, 0);
-    }
-
-  } else if (pe_id == 0) {
-    // If PE0 is not the root, then it must just transmit to POS_DIR
-
-  } else if (pe_id == NUM_PES - 1) {
-
-    // If the last PE is not the root, it must just transmit NEG_DIR
-
-  } else if (pe_id < root) {
-
-    // If we are a PE with `pe_id < root`, we transmit to POS_DIR and have a
-    // switch that allows us to act as just a NEG_DIR -> POS_DIR conduit
-    switch_config.set_rx_switch_pos1(DATA_COLOR_0, NEG_DIR);
-    switch_config.set_current_switch_position(DATA_COLOR_0, 0);
-
-  } else {
-    // If we are a PE with `pe_id > root`, we transmit to NEG_DIR and have a
-    // switch that allows us to act as just a POS_DIR -> NEG_DIR conduit
-    switch_config.set_rx_switch_pos1(DATA_COLOR_0, POS_DIR);
-    switch_config.set_current_switch_position(DATA_COLOR_0, 0);
-  }
-  // The PE at `root + 1` is the "guard PE" which pops a command.
-  // This is important so that the last PE (pe_id == NUM_PES - 1) can send a
-  // command wavelet which tears down all PEs with pe_id > root and then
-  // flips the root PE's switch.
-  // This, in turn, allows the teardown wavelet sent from NEG_DIR to tear down
-  // the root and also find a destination (at the root). Without this mechanism,
-  // the NEG_DIR teardown wavelet would remain in the network and block all
-  // subsequent operations.
-  if (pe_id == root + 1) {
-    switch_config.set_pop_mode(DATA_COLOR_0, tile_config.target.pop_mode.ALWAYS_POP);
-  }
-
-  // NOTE: we don't need to insert NOP here because switch_config and teardown.exit()
-  // work on different config reg, there is no race condition.
-
-  // clear teardown-in-progress bit
-  // WARNING: if we clear TIP bit before routing is reconfigured, it stalls broadcast
-  // on WSE3. However it seems working on gather.
-  // To make it consistent, we always clear TIP after routing/switch is reconfigured.
-  tile_config.teardown.exit(DATA_COLOR_0);
-}
 
 
 // Reduce is complicated: it works with 2 colors instead of 1 (alternating colors strategy)
@@ -790,36 +461,6 @@ fn configure_gather_network() void {
 //    | |       |        |     |                                       |     | |
 //      v                v                                             v       v
 //
-fn configure_reduce_network(td_color: color) void {
-
-  const root = cur_network_cfg.root;
-
-  const addr = color_config.get_color_config_addr(td_color);
-
-  if (td_color == reduce_color_neg) {
-    if (pe_id == 0) {
-      color_config.reset_routes(addr, .{.tx = RAMP, .rx = RAMP});
-    } else if (pe_id <= root) {
-      color_config.reset_routes(addr, .{.tx = RAMP, .rx = NEG_DIR});
-    } else {
-      color_config.reset_routes(addr, .{.tx = NEG_DIR, .rx = RAMP});
-    }
-  } else if (td_color == reduce_color_pos) {
-    if (pe_id == NUM_PES - 1) {
-      color_config.reset_routes(addr, .{.tx = RAMP, .rx = RAMP});
-    } else if (pe_id < root) {
-      color_config.reset_routes(addr, .{.tx = POS_DIR, .rx = RAMP});
-    } else {
-      color_config.reset_routes(addr, .{.tx = RAMP, .rx = POS_DIR});
-    }
-  }
-
-  // clear teardown-in-progress bit
-  // WARNING: if we clear TIP bit before routing is reconfigured, it stalls broadcast
-  // on WSE3. However it seems working on gather and reduce.
-  // To make it consistent, we always clear TIP after routing/switch is reconfigured.
-  tile_config.teardown.exit(td_color);
-}
 
 // The "library backend" is implemented as a finite state machine due to the
 // large amount of async behavior tied togther simply with task activations
@@ -883,122 +524,8 @@ fn transfer_data_broadcast() void {
 // However, because we cannot set up a RAMP -> RAMP route in addition to
 // RAMP -> EAST, WEST, the root PE must also copy over its own chunk of the
 // data to the `recv_buffer`
-fn transfer_data_scatter() void {
-  if (cur_network_cfg.root == pe_id) {
-    // scatter has the same routing as broadcast, it does not have R --> R,
-    // so the root does not send data to itself, we need another mov32 to
-    // copy data from `send_buf` to `recv_buf`
-    // WARNING: only single set of DSR is used, so we must perform non-async
-    // task first
-
-    // (1) copy data locally
-    var dst = @set_dsd_length(mem, cur_network_cfg.count);
-    dst = @set_dsd_base_addr(dst, fsm_state.recv_buf);
-
-    var src = @set_dsd_length(mem, cur_network_cfg.count);
-    src = @set_dsd_base_addr(src, fsm_state.send_buf);
-    src = @increment_dsd_offset(src, @as(i16, pe_id * cur_network_cfg.count), u32);
-
-    // Copy over the root's chunk of the data from `send_buf` to `recv_buf`
-    @load_to_dsr(dest_dsr, dst); // dest DSR points to `recv_buf`
-    @load_to_dsr(src1_dsr, src); // s1dsr points to `send_buf`
-    @mov32(dest_dsr, src1_dsr);
-    //@mov32(dst, src);
-
-    // (2) broadcast data to other PEs
-    fabout = @set_dsd_length(fabout, cur_network_cfg.count * NUM_PES);
-    mem = @set_dsd_length(mem, cur_network_cfg.count * NUM_PES);
-    mem = @set_dsd_base_addr(mem, fsm_state.send_buf);
-
-    // NOTE: at the end of this data transfer, we activate ACTIVATE_FSM_TASK_ID
-    mem_to_fabout(fabout, mem);
-
-  } else {
-    fabin = @set_dsd_length(fabin, cur_network_cfg.count);
-    mem = @set_dsd_length(mem, cur_network_cfg.count);
-    mem = @set_dsd_base_addr(mem, fsm_state.recv_buf);
-
-    // NOTE: at the end of this data transfer, we activate ACTIVATE_FSM_TASK_ID
-    fabin_to_mem(mem, fabin);
-  }
-
-  // when we next run through `fsm()`, we'll be in the `Callback` state ready
-  // to do `@activate(fsm_state.callback)`
-  fsm_state.state = StateEnum.Callback;
-}
 
 // Transfer data in gather if we are the `root` PE
-fn transfer_data_gather_root(root: u16, count: u16) void {
-  // In `gather`, if we are the root, we must receive first from
-  // NEG_DIR, then copy our own data over, then receive from POS_DIR
-  if (fsm_state.counter == root) {
-
-    // If our counter is at the `root`, this means that we should copy data
-    // over from `send_buf` to `recv_buf` locally
-    mem = @set_dsd_length(mem, count);
-    const src = @set_dsd_base_addr(mem, fsm_state.send_buf);
-    mem = @set_dsd_base_addr(mem, fsm_state.recv_buf);
-    mem = @increment_dsd_offset(mem, @as(i16, root * count), u32);
-
-    @load_to_dsr(dest_dsr, mem);
-    @load_to_dsr(src1_dsr, src);
-    @mov32(dest_dsr, src1_dsr);
-    //@mov32(mem, src);
-    fsm_state.counter += 1;
-
-    // If we are the last PE in the row or column, then there is no step
-    // after this! No data to receive from POS_DIR, so, we move to the
-    // `StateEnum.Callback` state.
-    if (root == NUM_PES - 1) {
-      fsm_state.state = StateEnum.Callback;
-    }
-    @activate(ACTIVATE_FSM_TASK_ID);
-
-  } else if (fsm_state.counter == 0) {
-
-    // If our `fsm_state.counter` is 0 and we are in this case
-    // (instead of the `fsm_state.counter == root` case above), we know that
-    // `root != 0`. We are now receiving data from NEG_DIR, but that data
-    // is arriving in reverse order because this allows us to ingest all
-    // data in a single mem1d_dsd operation.
-
-    const neg_dir_size = count * root;
-
-    fabin = @set_dsd_length(fabin, neg_dir_size);
-
-    mem = @set_dsd_base_addr(mem, fsm_state.recv_buf);
-    mem = @set_dsd_length(mem, neg_dir_size);
-    mem = @increment_dsd_offset(mem, @as(i16, neg_dir_size) - 1, u32);
-
-    // Because we are receiving data in reverse order, we create a fresh
-    // dsd with stride negative 1.
-    const rev = @set_dsd_stride(mem, -1);
-
-    fabin_to_mem(rev, fabin);
-
-    // Once we are done ingesting data from NEG_DIR, we move onto the `root`
-    // state
-    fsm_state.counter = root;
-
-  } else {
-
-    // Finally, we are ingesting data from POS_DIR, and we receive this data
-    // in the correct order. This is a simple receive operation.
-    @assert(fsm_state.counter == root + 1);
-
-    const offset = (root + 1) * count;
-    const pos_dir_size = (NUM_PES - root - 1) * count;
-
-    fabin = @set_dsd_length(fabin, pos_dir_size);
-
-    mem = @set_dsd_base_addr(mem, fsm_state.recv_buf);
-    mem = @set_dsd_length(mem, pos_dir_size);
-    mem = @increment_dsd_offset(mem, @as(i16, offset), u32);
-
-    fabin_to_mem(mem, fabin);
-    fsm_state.state = StateEnum.Callback;
-  }
-}
 
 // We need to use functions like these instead of putting DSD ops directly into
 // the code in order to trick the DSR allocator to reuse DSRs. All instances
@@ -1013,6 +540,12 @@ fn fabin_to_mem(m: mem1d_dsd, f: fabin_dsd) void {
 }
 
 // Same as `fabin_to_mem`
+fn mem_to_fabout_no_activate(f: fabout_dsd, m: mem1d_dsd) void {
+  @load_to_dsr(dest_dsr, f, .{ .async = true });
+  @load_to_dsr(src1_dsr, m);
+  @mov32(dest_dsr, src1_dsr, .{.async=true} );
+}
+
 fn mem_to_fabout(f: fabout_dsd, m: mem1d_dsd) void {
   @load_to_dsr(dest_dsr, f, .{ .async = true, .activate = ACTIVATE_FSM_TASK_ID });
   @load_to_dsr(src1_dsr, m);
@@ -1025,13 +558,6 @@ fn mem_to_fabout(f: fabout_dsd, m: mem1d_dsd) void {
 //  @fadds(dst, src0, src1, .{ .async = true, .activate = ACTIVATE_FSM_TASK_ID });
 //}
 
-fn fadds_fabout_fabin_mem(dst: fabout_dsd, src0: fabin_dsd, src1: mem1d_dsd) void {
-  @load_to_dsr(dest_dsr, dst, .{ .async = true, .activate = ACTIVATE_FSM_TASK_ID });
-  @load_to_dsr(src0_dsr, src0, .{ .async = true});
-  @load_to_dsr(src1_dsr, src1);
-  @fadds(dest_dsr, src0_dsr, src1_dsr, .{.async=true} );
-  //@fadds(dst, src0, src1, .{ .async = true, .activate = ACTIVATE_FSM_TASK_ID });
-}
 
 // the microthread ID for the thread is determined in the following order:
 // 1) destination (dst)
@@ -1043,180 +569,19 @@ fn fadds_fabout_fabin_mem(dst: fabout_dsd, src0: fabin_dsd, src1: mem1d_dsd) voi
 // 2) If src1 has a non-zero length, that length is used.
 // 3) If dst has a non-zero length, that length is used
 
-fn fadds_mem_fabin_mem(dst: mem1d_dsd, src0: fabin_dsd, src1: mem1d_dsd) void {
-  @load_to_dsr(dest_dsr, dst);
-  @load_to_dsr(src0_dsr, src0, .{ .async = true, .activate = ACTIVATE_FSM_TASK_ID });
-  @load_to_dsr(src1_dsr, src1);
-  @fadds(dest_dsr, src0_dsr, src1_dsr, .{.async=true} );
-  //@fadds(dst, src0, src1, .{ .async = true, .activate = ACTIVATE_FSM_TASK_ID });
-}
 
 // Same as `fabin_to_mem`
-fn mem_to_fabout_no_activate(f: fabout_dsd, m: mem1d_dsd) void {
-  @load_to_dsr(dest_dsr, f, .{ .async = true });
-  @load_to_dsr(src1_dsr, m);
-  @mov32(dest_dsr, src1_dsr, .{.async=true} );
-  //@mov32(f, m, .{ .async = true });
-}
 
 // Gather is a multi-phase FSM
-fn transfer_data_gather() void {
-
-  const root = cur_network_cfg.root;
-  const count = cur_network_cfg.count;
-  if (root == pe_id) {
-
-    transfer_data_gather_root(root, count);
-
-  } else if (fsm_state.counter == 0) {
-    // We're a non-root node, responsible for sending our data towards the root
-    // in the first pass through the FSM
-
-    fabout_adv = @set_dsd_length(fabout_adv, count);
-    mem = @set_dsd_length(mem, count);
-    mem = @set_dsd_base_addr(mem, fsm_state.send_buf);
-
-    var tmp = mem;
-    // If our `pe_id` is less than `root`, then we must send data in reverse
-    // to allow the root PE to receive it in a single `mem1d_dsd` operation.
-    // To avoid breaking `mem` by setting a negative stride, we do these
-    // operations with a temporary DSD `tmp`.
-    if (pe_id < root) {
-      tmp = @increment_dsd_offset(tmp, @as(i16, count) - 1, u32);
-      tmp = @set_dsd_stride(tmp, - 1);
-    }
-
-    // If we are PE0 and the root is somewhere in the middle of our row or
-    // column, after we are done sending our data, we are responsible for
-    // sending the control wavelet that flips root's switch to allow it to
-    // start receiving from POS_DIR
-    const send_ctrl_wavelet = (pe_id == 0) and (root != NUM_PES - 1);
-    if (!send_ctrl_wavelet) {
-      // If we are not in that case, we are done and can move to the callback
-      // state
-      fsm_state.state = StateEnum.Callback;
-    }
-    mem_to_fabout(fabout_adv, tmp);
-
-    fsm_state.counter += 1;
-  } else {
-    // We send a single control wavelet to flip root's switch, allowing it to
-    // start receiving from POS_DIR
-    @assert(pe_id == 0);
-    @assert(root != NUM_PES - 1);
-
-    ctrl_buf[0] = comptime ctrl.wavelet(.{ .cmd0 = .{ .no_ce = true, .type = ctrl.Cmd.Advance } });
-    mem_to_fabout(ctrl_out, ctrl_mem);
-    fsm_state.state = StateEnum.Callback;
-  }
-}
 
 // Reduce is the only function in this library that involves both COLOR_0 and
 // COLOR_1
-fn transfer_data_reduce() void {
-
-  const count = cur_network_cfg.count;
-  const root = cur_network_cfg.root;
-
-  reduce_pos_fabin = @set_dsd_length(reduce_pos_fabin, count);
-  reduce_neg_fabin = @set_dsd_length(reduce_neg_fabin, count);
-
-  reduce_pos_fabout = @set_dsd_length(reduce_pos_fabout, count);
-  reduce_neg_fabout = @set_dsd_length(reduce_neg_fabout, count);
-
-  mem = @set_dsd_length(mem, count);
-
-  // If we are the root on the first pass through the FSM, we receive/aggregate
-  // data from *other* PEs
-  if (pe_id == root and fsm_state.counter == 0) {
-    mem = @set_dsd_base_addr(mem, fsm_state.recv_buf);
-
-    switch (pe_id) {
-      0 => {
-        fabin_to_mem(mem, reduce_pos_fabin);
-      },
-      (NUM_PES - 1) => {
-        fabin_to_mem(mem, reduce_neg_fabin);
-      },
-      else => {
-        // WSE3 does not support 2 FABIN source operands.
-        // Instead of "mem = reduce_pos_fabin + reduce_neg_fabin", we can do
-        // "mem = reduce_pos_fabin"
-        // "mem = reduce_neg_fabin + mem"
-        fabin_to_mem(mem, reduce_pos_fabin);
-      }
-    }
-    // We need another run through the FSM so that we can add in our own local
-    // copy of the data
-    fsm_state.counter += 1;
-  } else if (pe_id == root and fsm_state.counter == 1) {
-    // fsm_state.counter = 1
-    // - pe_id = 0 or (NUM_PES - 1) skips this branch and execute next branch
-    // - pe_id = [1, (NUM_PES - 1)) executes this branch
-    // "mem = reduce_neg_fabin + mem"
-    mem = @set_dsd_base_addr(mem, fsm_state.recv_buf);
-    switch (pe_id) {
-      0 => {
-        @activate(ACTIVATE_FSM_TASK_ID);
-      },
-      (NUM_PES - 1) => {
-        @activate(ACTIVATE_FSM_TASK_ID);
-      },
-      else => {
-        fadds_mem_fabin_mem(mem, reduce_neg_fabin, mem);
-      }
-    }
-    fsm_state.counter += 1;
-  } else if (pe_id == root) {
-    // fsm_state.counter = 2
-    // Add in our own local copy of the data
-    mem = @set_dsd_length(mem, count);
-    const src = @set_dsd_base_addr(mem, fsm_state.send_buf);
-    const dst = @set_dsd_base_addr(mem, fsm_state.recv_buf);
-    // all operands are mem1d
-    @load_to_dsr(dest_dsr, dst);
-    @load_to_dsr(src0_dsr, dst);
-    @load_to_dsr(src1_dsr, src);
-    @fadds(dest_dsr, src0_dsr, src1_dsr);
-    //@fadds(dst, dst, src);
-    fsm_state.state = StateEnum.Callback;
-    @activate(ACTIVATE_FSM_TASK_ID);
-
-  } else {
-
-    // If we are not the root, we simply need to figure out which DSDs to use,
-    // then send/receive data through the appropriate ones
-    mem = @set_dsd_base_addr(mem, fsm_state.send_buf);
-    if (pe_id == 0) {
-      mem_to_fabout(reduce_pos_fabout, mem);
-    } else if (pe_id == NUM_PES - 1) {
-      mem_to_fabout(reduce_neg_fabout, mem);
-    } else if (pe_id < root) {
-      fadds_fabout_fabin_mem(reduce_pos_fabout, reduce_neg_fabin, mem);
-    } else {
-      fadds_fabout_fabin_mem(reduce_neg_fabout, reduce_pos_fabin, mem);
-    }
-    fsm_state.state = StateEnum.Callback;
-  }
-}
 
 // Function that dispatches appropriate type of data-transfer function depending
 // on the type of collective communication primitive being used
 fn transfer_data() void {
-  switch (cur_network_cfg.type) {
-    Ftype.broadcast => {
-      transfer_data_broadcast();
-    },
-    Ftype.scatter => {
-      transfer_data_scatter();
-    },
-    Ftype.gather => {
-      transfer_data_gather();
-    },
-    else => {
-      transfer_data_reduce();
-    }
-  }
+  // CerebrasHLO trim: only the broadcast arm remains.
+  transfer_data_broadcast();
 }
 
 
@@ -1271,30 +636,16 @@ comptime {
 var num_tds: u16 = 0;
 
 fn teardown_handler_0() void {
-  if (cur_network_cfg.type == Ftype.reduce_fadds ){
-    // reduce op uses C0 and C1
-    num_tds += 1;
-    if (num_tds == 2){ // receive TD from C0 and C1
-       num_tds = 0; // reset num_tds
-       // LOCK can be picked only when the operation finishes
-       @activate(C_LOCK);
-    }
-  }else{
-    // others {bcast, gather, scatter} only use C0
-    // LOCK can be picked only when the operation finishes
-    @activate(C_LOCK);
-  }
+  // CerebrasHLO trim: with only Ftype.broadcast in use, the reduce_fadds
+  // dual-colour TD path is unreachable.
+  @activate(C_LOCK);
 }
 
 fn teardown_handler_1() void {
-  // only reduce op uses C0 and C1
-  @assert(cur_network_cfg.type == Ftype.reduce_fadds );
-  num_tds += 1;
-  if (num_tds == 2){ // receive TD from C0 and C1
-    num_tds = 0; // reset num_tds
-    // LOCK can be picked only when the operation finishes
-    @activate(C_LOCK);
-  }
+  // CerebrasHLO trim: reduce_fadds is removed; this handler is bound to
+  // DATA_COLOR_1's TD but should never fire because broadcast only uses
+  // C0. Keep it as a no-op so the @set_teardown_handler(C1) call still
+  // resolves.
 }
 
 
