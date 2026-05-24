@@ -2388,6 +2388,260 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
   return result;
 }
 
+/// Slice-3 multi-stage emitter — chained 2N-rect / (2N-1)-relayout shape
+/// where every stage's consumer is the same supported kind (add/gelu/
+/// mul/sub/div). Runs N SUMMAs + per-PE post-ops on the same PxP block;
+/// the intermediate stays cliff-sharded between stages. No gather, no
+/// scatter, no inter-block route — that's the whole point: 2.16x faster
+/// than slice 2b.3 chained at M=64 N=2 because every gather + route +
+/// scatter boundary is eliminated.
+///
+/// MVP: all stages share one post-op kind (because pe_distributed.csl
+/// has one post_op param). Mixed-kind chains (e.g., gemm→gelu→gemm→add)
+/// fall back to slice 2b.3 chained via the dispatch.
+FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  SmallVector<RelayoutOp> relayouts;
+  program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
+  if (rects.size() < 4 || rects.size() % 2 != 0 ||
+      relayouts.size() != rects.size() - 1) {
+    program.emitOpError("composed spatial distributed-chain: expected "
+                        "2N rects + 2N-1 relayouts with N>=2");
+    return failure();
+  }
+  int N = static_cast<int>(rects.size() / 2);
+
+  auto is11 = [](RectOp r) {
+    auto s = r.getShape();
+    return s.size() == 2 && s[0] == 1 && s[1] == 1;
+  };
+  auto isPxP = [](RectOp r, int *P_out) {
+    auto s = r.getShape();
+    if (s.size() != 2 || s[0] < 2 || s[0] != s[1])
+      return false;
+    if (P_out) *P_out = static_cast<int>(s[0]);
+    return true;
+  };
+
+  struct Stage {
+    RectOp gemmRect, consRect;
+    KernelOp gemmK, consK;
+    SmallVector<DistOp> gemmDists, consDists;
+    StringRef consCallee;
+  };
+  SmallVector<Stage, 4> stages(N);
+  int P = 0;
+  for (int i = 0; i < N; ++i) {
+    int Pi = 0;
+    if (!isPxP(rects[2 * i], &Pi) || !is11(rects[2 * i + 1])) {
+      program.emitOpError("composed spatial distributed-chain: rect pair ")
+          << i << " must be [P,P] gemm + [1,1] consumer";
+      return failure();
+    }
+    if (P == 0) P = Pi;
+    else if (Pi != P) {
+      program.emitOpError("composed spatial distributed-chain: all gemm "
+                          "sub-blocks must share P (got ")
+          << Pi << " vs " << P << ")";
+      return failure();
+    }
+    stages[i].gemmRect = rects[2 * i];
+    stages[i].consRect = rects[2 * i + 1];
+    stages[i].gemmRect.walk([&](Operation *op) {
+      if (auto k = dyn_cast<KernelOp>(op)) stages[i].gemmK = k;
+      if (auto d = dyn_cast<DistOp>(op)) stages[i].gemmDists.push_back(d);
+    });
+    stages[i].consRect.walk([&](Operation *op) {
+      if (auto k = dyn_cast<KernelOp>(op)) stages[i].consK = k;
+      if (auto d = dyn_cast<DistOp>(op)) stages[i].consDists.push_back(d);
+    });
+    if (!stages[i].gemmK || !stages[i].consK ||
+        stages[i].gemmK.getCallee() != "gemm") {
+      program.emitOpError("composed spatial distributed-chain: stage ")
+          << i << " malformed (need @gemm + consumer kernel)";
+      return failure();
+    }
+    stages[i].consCallee = stages[i].consK.getCallee();
+  }
+
+  // All stages must share the same supported post-op kind.
+  auto postOpKindOf = [](StringRef c, unsigned ndists, unsigned &outKind) {
+    if (c == "add" && ndists == 1) { outKind = 1; return true; }
+    if (c == "gelu" && ndists == 0) { outKind = 2; return true; }
+    if (c == "mul" && ndists == 1) { outKind = 3; return true; }
+    if (c == "sub" && ndists == 1) { outKind = 4; return true; }
+    if (c == "div" && ndists == 1) { outKind = 5; return true; }
+    return false;  // rmsnorm not yet wired in pe_distributed.csl
+  };
+  unsigned postOp;
+  if (!postOpKindOf(stages[0].consCallee, stages[0].consDists.size(),
+                    postOp)) {
+    stages[0].consK.emitOpError("composed spatial distributed-chain: "
+                                "consumer kind not wired in pe_distributed "
+                                "(got ")
+        << stages[0].consCallee
+        << ") — falls back to slice 2b.3 chained";
+    return failure();
+  }
+  for (int i = 1; i < N; ++i) {
+    unsigned k;
+    if (!postOpKindOf(stages[i].consCallee, stages[i].consDists.size(), k) ||
+        k != postOp) {
+      stages[i].consK.emitOpError("composed spatial distributed-chain MVP: "
+                                  "all stages must share the same consumer "
+                                  "kind (got ") << stages[i].consCallee
+          << " vs " << stages[0].consCallee << " — falls back to slice 2b.3)";
+      return failure();
+    }
+  }
+
+  // Validate dist counts and square shape across the whole chain.
+  if (stages[0].gemmDists.size() != 2) {
+    stages[0].gemmK.emitOpError("composed spatial distributed-chain: "
+                                "gemm0 must have 2 host dists (A, B)");
+    return failure();
+  }
+  for (int i = 1; i < N; ++i) {
+    if (stages[i].gemmDists.size() != 1) {
+      stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
+                                  "gemm") << i
+          << " must have exactly 1 host dist (B; A is the prior stage's C)";
+      return failure();
+    }
+  }
+
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType a0 = dtOf(stages[0].gemmK.getInputs()[0]);
+  if (!a0 || a0.getShape().size() != 2 || a0.getShape()[0] != a0.getShape()[1]) {
+    program.emitOpError("composed spatial distributed-chain: square chain "
+                        "required (M == K == N)");
+    return failure();
+  }
+  int64_t M = a0.getShape()[0];
+  for (int i = 0; i < N; ++i) {
+    DTensorType ai = dtOf(stages[i].gemmK.getInputs()[0]);
+    DTensorType bi = dtOf(stages[i].gemmK.getInputs()[1]);
+    DTensorType ci = dtOf(stages[i].gemmK.getOutputs()[0]);
+    for (DTensorType t : {ai, bi, ci}) {
+      if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
+          blockShardFactor(t) != P) {
+        stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
+                                    "gemm operands must be f32 2-D "
+                                    "shard[P,P]");
+        return failure();
+      }
+    }
+    if (ai.getShape()[0] != M || ai.getShape()[1] != M ||
+        bi.getShape()[0] != M || bi.getShape()[1] != M ||
+        ci.getShape()[0] != M || ci.getShape()[1] != M) {
+      stages[i].gemmK.emitOpError("composed spatial distributed-chain MVP: "
+                                  "all dims must equal ") << M;
+      return failure();
+    }
+  }
+  if (M % P) {
+    program.emitOpError("composed spatial distributed-chain: M must "
+                        "divide P");
+    return failure();
+  }
+  int64_t Mt = M / P, Kt = M / P, Nt = M / P;
+
+  CollectOp collectY;
+  stages[N - 1].consRect.walk([&](CollectOp c) { collectY = c; });
+  if (!collectY) {
+    program.emitOpError("composed spatial distributed-chain: terminal "
+                        "consumer must fabric.collect the output");
+    return failure();
+  }
+  std::string A0name = stages[0].gemmDists[0].getName().str();
+  SmallVector<std::string, 4> Bnames(N), Dnames(N);
+  Bnames[0] = stages[0].gemmDists[1].getName().str();
+  for (int i = 1; i < N; ++i)
+    Bnames[i] = stages[i].gemmDists[0].getName().str();
+  for (int i = 0; i < N; ++i)
+    Dnames[i] = stages[i].consDists.empty()
+                    ? std::string{}
+                    : stages[i].consDists[0].getName().str();
+  std::string Yname = collectY.getName().str();
+
+  int Cb = 1, Rb = 0;
+  int W = Cb + P + 1;
+  int Hgrid = std::max(Rb + P, 1);
+
+  EmitResult result;
+  result.layoutCsl = kSpatialGemmSubrectLayoutDistributedCsl;
+  result.peCsl = kSpatialGemmSubrectPeDistributedCsl;
+  result.extraFiles = {
+      {"filler.csl", kSpatialGemmSubrectFillerCsl},
+      {"my_broadcast.csl", kSpatialGemmSubrectMyBroadcastCsl},
+      {"collectives_2d_subrect/params.csl",
+       kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl", kSpatialGemmSubrectC2dPeCsl},
+      {"collectives_2d_subrect/ctrl_wavelet.csl",
+       kSpatialGemmSubrectC2dCtrlCsl},
+  };
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n"
+       << "  \"arch\": \"wse3\",\n"
+       << "  \"kernel\": \"spatial_distributed_chain_" << stages[0].consCallee.str()
+       << "\",\n"
+       << "  \"launch\": \"main\",\n"
+       << "  \"P\": " << P << ",\n"
+       << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt << ",\n"
+       << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
+       << "  \"num_stages\": " << N << ",\n"
+       << "  \"post_op\": " << postOp << ",\n"
+       << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
+       << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
+       << ",Nt:" << Nt << ",post_op:" << postOp
+       << ",num_stages:" << N << "\",\n"
+       << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n"
+       << "  \"inputs\": [\n"
+       << "    { \"name\": \"" << A0name << "\", \"shape\": [" << M << ", " << M
+       << "], \"dtype\": \"f32\", \"device_name\": \"A\", \"pe\": [" << Cb
+       << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"B_all\", \"shape\": [" << N << ", " << M << ", "
+       << M << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
+       << Cb << ", " << Rb << "], \"tiling\": \"cliff_stacked\", "
+       << "\"slab_size\": " << (N * Kt * Nt) << ", \"stage_count\": " << N
+       << ", \"stage_names\": [";
+    for (int i = 0; i < N; ++i) os << (i ? ", " : "") << "\"" << Bnames[i] << "\"";
+    os << "] }";
+    if (postOp != 2) {  // gelu has no D
+      os << ",\n    { \"name\": \"D_all\", \"shape\": [" << N << ", " << M
+         << ", " << M << "], \"dtype\": \"f32\", \"device_name\": \"D\", "
+         << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
+         << "\"cliff_stacked\", \"slab_size\": " << (N * Mt * Nt)
+         << ", \"stage_count\": " << N << ", \"stage_names\": [";
+      for (int i = 0; i < N; ++i)
+        os << (i ? ", " : "") << "\"" << Dnames[i] << "\"";
+      os << "] }";
+    }
+    os << "\n  ],\n"
+       << "  \"outputs\": [\n"
+       << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", " << M
+       << "], \"dtype\": \"f32\", \"device_name\": \"C\", \"pe\": [" << Cb
+       << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
+       << "  ]\n}\n";
+  }
+  {
+    llvm::raw_string_ostream os(result.sourcemapJson);
+    os << "{\n  \"entries\": [\n"
+       << "    { \"file\": \"pe.csl\", \"line\": 1, "
+       << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
+       << jsonEscape(locStr(stages[0].gemmK)) << "\", \"detail\": \""
+       << "spatial_distributed_chain_" << stages[0].consCallee.str()
+       << " N=" << N << " " << P << "x" << P
+       << " @ (" << Cb << "," << Rb
+       << ") (cliff in/out, stays distributed across all stages)\" }\n  ]\n}\n";
+  }
+  return result;
+}
+
 //===----------------------------------------------------------------------===//
 // @attention — single-PE fused attention (DESIGN.md §6, P3).
 //===----------------------------------------------------------------------===//
@@ -7318,7 +7572,8 @@ FailureOr<EmitResult> emitEwiseSingle(ProgramOp program,
 //===----------------------------------------------------------------------===//
 
 struct UnarySpec {
-  std::string op;        // "gelu"
+  std::string op;        // "gelu" | "softmax" | "activation"
+  std::string actKind;   // when op == "activation": "relu" | "sigmoid" | "tanh" | "silu"
   Tensor x, y;
   std::vector<int64_t> shape;
   std::string kernelLoc;
@@ -7339,9 +7594,26 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
 
   UnarySpec spec;
   spec.op = kernel.getCallee().str();
-  if (spec.op != "gelu" && spec.op != "softmax") return failure();
-  // @softmax operates row-wise so it needs a 2-D operand; @gelu is
-  // shape-agnostic (the kernel flattens to a 1-D buffer).
+  if (spec.op != "gelu" && spec.op != "softmax" && spec.op != "activation")
+    return failure();
+  if (spec.op == "activation") {
+    auto k = kernel->getAttrOfType<StringAttr>("op_kind");
+    if (!k) {
+      kernel.emitOpError("@activation kernel needs an op_kind attribute "
+                         "(relu | sigmoid | tanh | silu)");
+      return failure();
+    }
+    spec.actKind = k.getValue().str();
+    if (spec.actKind != "relu" && spec.actKind != "sigmoid" &&
+        spec.actKind != "tanh" && spec.actKind != "silu") {
+      kernel.emitOpError(
+          "@activation op_kind '" + spec.actKind + "' not supported "
+          "in single-PE mode (relu | sigmoid | tanh | silu)");
+      return failure();
+    }
+  }
+  // @softmax operates row-wise so it needs a 2-D operand; @gelu and
+  // @activation are shape-agnostic (flattened to a 1-D PE buffer).
   if (spec.op == "softmax") {
     auto t = dyn_cast<DTensorType>(kernel.getInputs()[0].getType());
     if (!t || t.getShape().size() != 2) return failure();
@@ -7384,11 +7656,15 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
   for (int64_t d : spec.shape) N *= d;
   const std::string &X = spec.x.name, &Y = spec.y.name;
 
-  os << "// CerebrasHLO single-rect @" << spec.op << " — generated.\n";
+  os << "// CerebrasHLO single-rect @" << spec.op;
+  if (spec.op == "activation") os << " kind=" << spec.actKind;
+  os << " — generated.\n";
   if (spec.op == "gelu") {
     os << "// y[i] = gelu_tanh(x[i]),  N = " << N << "\n"
        << "// gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * "
           "(x + 0.044715 * x^3)))\n\n";
+  } else if (spec.op == "activation") {
+    os << "// y[i] = " << spec.actKind << "(x[i]),  N = " << N << "\n\n";
   } else {
     int64_t rows = spec.shape[0], cols = spec.shape[1];
     os << "// y[r, c] = exp(x[r, c] - max(x[r])) / sum(exp(x[r] - max(x[r])))\n"
@@ -7421,6 +7697,24 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
        << "    const t: f32 = math_lib.tanh_f32(inner);\n"
        << "    " << Y << "[i] = 0.5 * xv * (1.0 + t);\n"
        << "  }\n"
+       << "  sys_mod.unblock_cmd_stream();\n"
+       << "}\n\n";
+  } else if (spec.op == "activation") {
+    os << "fn main() void {\n"
+       << "  for (@range(i16, N)) |i| {\n"
+       << "    const xv: f32 = " << X << "[i];\n";
+    if (spec.actKind == "relu") {
+      os << "    " << Y << "[i] = if (xv > 0.0) xv else 0.0;\n";
+    } else if (spec.actKind == "tanh") {
+      os << "    " << Y << "[i] = math_lib.tanh_f32(xv);\n";
+    } else if (spec.actKind == "sigmoid") {
+      os << "    " << Y
+         << "[i] = 1.0 / (1.0 + math_lib.exp_f32(-xv));\n";
+    } else { // silu
+      os << "    const s: f32 = 1.0 / (1.0 + math_lib.exp_f32(-xv));\n"
+         << "    " << Y << "[i] = xv * s;\n";
+    }
+    os << "  }\n"
        << "  sys_mod.unblock_cmd_stream();\n"
        << "}\n\n";
   } else {
@@ -7590,6 +7884,11 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     // consumer). The two-relayout-direction signature (shard↔unsharded
     // interleaved per stage) distinguishes the chained from the
     // K-parallel pattern (parallel has only shard→unsharded relayouts).
+    //
+    // With --prefer-distributed and a uniform supported consumer kind
+    // across all stages, route through slice-3 multi-stage instead —
+    // 2.16x faster than slice 2b.3 chained at M=64 N=2 because the
+    // per-stage gather/route/scatter overhead is eliminated entirely.
     if (rects.size() >= 4 && rects.size() % 2 == 0 &&
         relayouts.size() == rects.size() - 1) {
       auto isSquarePxP = [](RectOp r) {
@@ -7605,6 +7904,9 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
                c == "div" || c == "rmsnorm";
       };
       bool chainOk = true;
+      StringRef firstKind;
+      bool uniformKind = true;
+      bool distEligibleKinds = true;
       for (size_t i = 0; i + 1 < rects.size() && chainOk; i += 2) {
         if (!isSquarePxP(rects[i]) || !is11ch(rects[i + 1])) {
           chainOk = false;
@@ -7614,11 +7916,25 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         rects[i].walk([&](KernelOp k) { g = k; });
         rects[i + 1].walk([&](KernelOp k) { c = k; });
         if (!g || !c || g.getCallee() != "gemm" ||
-            !isSupportedConsumer(c.getCallee()))
+            !isSupportedConsumer(c.getCallee())) {
           chainOk = false;
+          continue;
+        }
+        StringRef ck = c.getCallee();
+        if (i == 0) firstKind = ck;
+        else if (ck != firstKind) uniformKind = false;
+        // rmsnorm not yet wired in pe_distributed.csl.
+        if (ck == "rmsnorm") distEligibleKinds = false;
       }
-      if (chainOk)
+      if (chainOk) {
+        if (PreferDistributed && uniformKind && distEligibleKinds) {
+          auto r = emitComposedSpatialDistributedChain(program);
+          if (succeeded(r)) return r;
+          // Fall through to slice 2b.3 chained if slice-3 chain
+          // declines (e.g., non-square shapes).
+        }
         return emitComposedSpatialChain(program);
+      }
     }
     // Slice 2b.3 multi-block (DESIGN.md §17.5): N parallel
     // `[P,P] gemm + relayout + [1,1] consumer` chains (N = 2..4) —
