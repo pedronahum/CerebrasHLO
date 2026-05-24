@@ -1,0 +1,46 @@
+// CerebrasHLO sub-rect downstream consumer with a @mul kernel
+// (DESIGN.md §17.5 slice 2d coverage). Mirrors pe_consumer_add.csl but
+// uses @fmuls for an element-wise multiply (gemm-then-scale pattern).
+//
+// Two buffers, computed in place: D = C_in * D, exported as both "D"
+// and "Y" so the host runner is unchanged. The multiplication is per-
+// element with no on-device reorder; the host pre-orders D into snake
+// order, same as the add path.
+
+param memcpy_params;
+param route_color: color;
+param ext:         i32;  // element count of the routed tensor (= M*N)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const route_iq      = @get_input_queue(7);
+const route_done_id: local_task_id = @get_local_task_id(10);
+
+var C_in = @zeros([ext]f32);
+var D    = @zeros([ext]f32);
+
+var C_in_ptr: [*]f32 = &C_in;
+var D_ptr:    [*]f32 = &D;
+
+fn main() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = ext, .input_queue = route_iq });
+  @fmovs(m, f, .{ .async = true, .activate = route_done_id });
+}
+
+task route_done() void {
+  const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = &D,    .extent = ext });
+  @fmuls(d, c, d);
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(route_done, route_done_id);
+  @initialize_queue(route_iq, .{ .color = route_color });
+  @export_symbol(C_in_ptr, "C_in");
+  @export_symbol(D_ptr,    "D");
+  // Alias: D holds the post-mul result; the host reads it as "Y".
+  @export_symbol(D_ptr,    "Y");
+  @export_symbol(main);
+}

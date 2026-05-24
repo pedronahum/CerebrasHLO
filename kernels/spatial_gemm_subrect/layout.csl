@@ -42,6 +42,7 @@ param consumer_row:     u16 = 0;
 //   0 -> pe_consumer.csl       (passthrough — exports D_full)
 //   1 -> pe_consumer_add.csl   (Y = C_in + D, host-supplied D)
 //   2 -> pe_consumer_gelu.csl  (Y = gelu(C_in), no host operand)
+//   3 -> pe_consumer_mul.csl   (Y = C_in * D, host-supplied D)
 param consumer_kind:    u16 = 0;
 // Slice 2c follow-on: when streaming > 0 the gather sends slab-by-slab so
 // no PE holds the full M*N — gather_buf shrinks to a single SLAB on every
@@ -181,6 +182,12 @@ layout {
           });
         } else if (consumer_kind == 2) {
           @set_tile_code(fx, fy, "pe_consumer_gelu.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else if (consumer_kind == 3) {
+          @set_tile_code(fx, fy, "pe_consumer_mul.csl", .{
             .memcpy_params = memcpy_params_filler,
             .route_color = @get_color(route_color_id),
             .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),

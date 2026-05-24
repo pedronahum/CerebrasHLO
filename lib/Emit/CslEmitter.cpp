@@ -1434,8 +1434,8 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
                         "consumer kernel and a fabric.collect");
     return failure();
   }
-  // Downstream consumer dispatch: add (2 operands: route + host D) and gelu
-  // (1 operand: route only) are the two currently-wired kernels.
+  // Downstream consumer dispatch: add / mul (2 operands: route + host D)
+  // and gelu (1 operand: route only) are the currently-wired kernels.
   StringRef consumerCallee = addK.getCallee();
   int consumerKind;
   unsigned wantDists;
@@ -1445,9 +1445,12 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
   } else if (consumerCallee == "gelu" && addDists.size() == 0) {
     consumerKind = 2;
     wantDists = 0;
+  } else if (consumerCallee == "mul" && addDists.size() == 1) {
+    consumerKind = 3;
+    wantDists = 1;
   } else {
-    addK.emitOpError("composed spatial 2-op: only @add (with 1 host dist) "
-                     "or @gelu (no host dist) is wired today; got ")
+    addK.emitOpError("composed spatial 2-op: only @add / @mul (with 1 host "
+                     "dist) or @gelu (no host dist) is wired today; got ")
         << consumerCallee << " with " << addDists.size() << " dist(s)";
     return failure();
   }
@@ -1511,6 +1514,7 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
       {"pe_consumer.csl",                         kSpatialGemmSubrectConsumerCsl},
       {"pe_consumer_add.csl",                     kSpatialGemmSubrectConsumerAddCsl},
       {"pe_consumer_gelu.csl",                    kSpatialGemmSubrectConsumerGeluCsl},
+      {"pe_consumer_mul.csl",                     kSpatialGemmSubrectConsumerMulCsl},
       {"my_broadcast.csl",                        kSpatialGemmSubrectMyBroadcastCsl},
       // c2d/params.csl is still used by layout.csl for the DimParams
       // struct shape; the rest of the vendor fork is no longer imported
@@ -6092,7 +6096,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       rects[0].walk([&](KernelOp k) { gK = k; });
       rects[1].walk([&](KernelOp k) { aK = k; });
       if (gK && aK && gK.getCallee() == "gemm" &&
-          (aK.getCallee() == "add" || aK.getCallee() == "gelu"))
+          (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
+           aK.getCallee() == "mul"))
         return emitComposedSpatial2Op(program);
     }
     relayouts[0].emitOpError("CSL emitter: this fabric.relayout placement is "
