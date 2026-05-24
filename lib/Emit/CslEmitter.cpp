@@ -1604,6 +1604,276 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
   return result;
 }
 
+/// Multi-block spatial composer (DESIGN.md §17.5 slice 2b.3 MVP) —
+/// detects K=2 parallel `[P,P] gemm + relayout + [1,1] consumer`
+/// chains in the program and emits them as two independent SUMMA
+/// sub-blocks at disjoint corners of a single wider grid. Both chains
+/// run concurrently; the host reads each consumer's `Y` from its own
+/// PE coords. Currently restricted to K=2 — the layout_multi.csl file
+/// hardcodes two block placements; K>2 needs a small generalisation
+/// of the layout (a comptime loop over a K-element block array).
+FailureOr<EmitResult> emitComposedSpatial2GemmsParallel(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 4) {
+    program.emitOpError("composed spatial multi: expected 4 rects (gemm0, "
+                        "consumer0, gemm1, consumer1)");
+    return failure();
+  }
+  SmallVector<RelayoutOp> relayouts;
+  program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
+  if (relayouts.size() != 2) {
+    program.emitOpError("composed spatial multi: expected 2 relayouts "
+                        "(one per gemm output)");
+    return failure();
+  }
+
+  struct Chain {
+    RectOp gemmRect, addRect;
+    KernelOp gemmK, addK;
+    SmallVector<DistOp> gemmDists;
+    SmallVector<DistOp> addDists;
+    CollectOp collectY;
+    int64_t M, K, N, Mt, Kt, Nt;
+    int consumerKind;
+    unsigned wantDists;
+    std::string gemmA, gemmB, addD, outY;
+    StringRef consumerCallee;
+  };
+
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  Chain chains[2];
+  int P_global = 0;
+  for (int i = 0; i < 2; ++i) {
+    Chain &ch = chains[i];
+    ch.gemmRect = rects[2 * i];
+    ch.addRect = rects[2 * i + 1];
+    ArrayRef<int64_t> gs = ch.gemmRect.getShape();
+    ArrayRef<int64_t> as = ch.addRect.getShape();
+    if (gs.size() != 2 || gs[0] != gs[1] || gs[0] < 2 || as.size() != 2 ||
+        as[0] != 1 || as[1] != 1) {
+      ch.gemmRect.emitOpError("composed spatial multi: pair " +
+                              std::to_string(i) +
+                              " must be PxP gemm + [1,1] consumer");
+      return failure();
+    }
+    int P = static_cast<int>(gs[0]);
+    if (P_global == 0)
+      P_global = P;
+    else if (P_global != P) {
+      ch.gemmRect.emitOpError(
+          "composed spatial multi: all gemm sub-blocks must share the same "
+          "P (got ")
+          << P << " vs " << P_global << ")";
+      return failure();
+    }
+    ch.gemmRect.walk([&](Operation *op) {
+      if (auto k = dyn_cast<KernelOp>(op))
+        ch.gemmK = k;
+      if (auto d = dyn_cast<DistOp>(op))
+        ch.gemmDists.push_back(d);
+    });
+    ch.addRect.walk([&](Operation *op) {
+      if (auto k = dyn_cast<KernelOp>(op))
+        ch.addK = k;
+      if (auto d = dyn_cast<DistOp>(op))
+        ch.addDists.push_back(d);
+      if (auto c = dyn_cast<CollectOp>(op))
+        ch.collectY = c;
+    });
+    if (!ch.gemmK || ch.gemmK.getCallee() != "gemm" ||
+        ch.gemmDists.size() != 2 || !ch.addK) {
+      ch.gemmRect.emitOpError("composed spatial multi: pair " +
+                              std::to_string(i) +
+                              " malformed (gemm with 2 dists + consumer "
+                              "kernel)");
+      return failure();
+    }
+    DTensorType a = dtOf(ch.gemmK.getInputs()[0]),
+                b = dtOf(ch.gemmK.getInputs()[1]),
+                c = dtOf(ch.gemmK.getOutputs()[0]);
+    for (DTensorType t : {a, b, c}) {
+      if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
+          blockShardFactor(t) != P) {
+        ch.gemmK.emitOpError("composed spatial multi: gemm operands must be "
+                             "f32 2-D dtensors with shard[P,P] layout");
+        return failure();
+      }
+    }
+    ch.M = a.getShape()[0];
+    ch.K = a.getShape()[1];
+    ch.N = b.getShape()[1];
+    if (b.getShape()[0] != ch.K || c.getShape()[0] != ch.M ||
+        c.getShape()[1] != ch.N) {
+      ch.gemmK.emitOpError("composed spatial multi: gemm shapes are not A@B=C");
+      return failure();
+    }
+    if (ch.M % P || ch.K % P || ch.N % P) {
+      ch.gemmK.emitOpError("composed spatial multi: M/K/N must divide P");
+      return failure();
+    }
+    ch.Mt = ch.M / P;
+    ch.Kt = ch.K / P;
+    ch.Nt = ch.N / P;
+    ch.consumerCallee = ch.addK.getCallee();
+    if (ch.consumerCallee == "add" && ch.addDists.size() == 1) {
+      ch.consumerKind = 1;
+      ch.wantDists = 1;
+    } else if (ch.consumerCallee == "gelu" && ch.addDists.size() == 0) {
+      ch.consumerKind = 2;
+      ch.wantDists = 0;
+    } else if (ch.consumerCallee == "mul" && ch.addDists.size() == 1) {
+      ch.consumerKind = 3;
+      ch.wantDists = 1;
+    } else if (ch.consumerCallee == "sub" && ch.addDists.size() == 1) {
+      ch.consumerKind = 4;
+      ch.wantDists = 1;
+    } else if (ch.consumerCallee == "div" && ch.addDists.size() == 1) {
+      ch.consumerKind = 5;
+      ch.wantDists = 1;
+    } else if (ch.consumerCallee == "rmsnorm" && ch.addDists.size() == 1) {
+      ch.consumerKind = 6;
+      ch.wantDists = 1;
+    } else {
+      ch.addK.emitOpError("composed spatial multi: unsupported consumer "
+                          "callee on pair ")
+          << i << ": " << ch.consumerCallee;
+      return failure();
+    }
+    ch.gemmA = ch.gemmDists[0].getName().str();
+    ch.gemmB = ch.gemmDists[1].getName().str();
+    ch.addD = ch.wantDists > 0 ? ch.addDists[0].getName().str() : "";
+    if (ch.collectY)
+      ch.outY = ch.collectY.getName().str();
+    else
+      ch.outY = "Y" + std::to_string(i); // synthetic name for the
+                                          // unread chain
+  }
+  if (chains[0].M != chains[1].M || chains[0].N != chains[1].N ||
+      chains[0].K != chains[1].K) {
+    program.emitOpError("composed spatial multi: both pairs must share the "
+                        "same M/K/N (MVP restriction)");
+    return failure();
+  }
+  int P = P_global;
+  int64_t Mt = chains[0].Mt, Kt = chains[0].Kt, Nt = chains[0].Nt;
+  int64_t M = chains[0].M, K = chains[0].K, N = chains[0].N;
+
+  // Placement: two P×P sub-blocks placed in a row, with a consumer cell
+  // adjacent (WEST) to each. For P=4:
+  //   col:  0      1..4   5      6      7..10
+  //         cons0  block0 margin cons1  block1
+  int Cb0 = 1, Rb0 = 0;
+  int consumerCol0 = 0, consumerRow0 = 0;
+  int Cb1 = Cb0 + P + 2, Rb1 = 0;
+  int consumerCol1 = Cb1 - 1, consumerRow1 = 0;
+  int W = Cb1 + P + 3;
+  int Hgrid = std::max(P, 1);
+  int routeColorId = 2;
+
+  EmitResult result;
+  result.layoutCsl = kSpatialGemmSubrectLayoutMultiCsl;
+  result.peCsl = kSpatialGemmSubrectPeCsl;
+  result.extraFiles = {
+      {"filler.csl", kSpatialGemmSubrectFillerCsl},
+      {"pe_consumer.csl", kSpatialGemmSubrectConsumerCsl},
+      {"pe_consumer_add.csl", kSpatialGemmSubrectConsumerAddCsl},
+      {"pe_consumer_gelu.csl", kSpatialGemmSubrectConsumerGeluCsl},
+      {"pe_consumer_mul.csl", kSpatialGemmSubrectConsumerMulCsl},
+      {"pe_consumer_sub.csl", kSpatialGemmSubrectConsumerSubCsl},
+      {"pe_consumer_div.csl", kSpatialGemmSubrectConsumerDivCsl},
+      {"pe_consumer_rmsnorm.csl", kSpatialGemmSubrectConsumerRmsCsl},
+      {"my_broadcast.csl", kSpatialGemmSubrectMyBroadcastCsl},
+      {"collectives_2d_subrect/params.csl",
+       kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl", kSpatialGemmSubrectC2dPeCsl},
+      {"collectives_2d_subrect/ctrl_wavelet.csl",
+       kSpatialGemmSubrectC2dCtrlCsl},
+  };
+
+  llvm::raw_string_ostream os(result.manifestJson);
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"spatial_gemm_subrect_multi\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"grid\": [" << P << ", " << P << "],\n"
+     << "  \"tile\": { \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": "
+     << Nt << " },\n"
+     << "  \"origins\": [[" << Cb0 << ", " << Rb0 << "], [" << Cb1 << ", "
+     << Rb1 << "]],\n"
+     << "  \"consumers\": [[" << consumerCol0 << ", " << consumerRow0
+     << "], [" << consumerCol1 << ", " << consumerRow1 << "]],\n"
+     << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",P:" << P
+     << ",Mt:" << Mt << ",Kt:" << Kt << ",Nt:" << Nt
+     << ",gather:1,route_out:1,route_color_id:" << routeColorId
+     << ",streaming:1"
+     << ",Cb0:" << Cb0 << ",Rb0:" << Rb0
+     << ",consumer_col0:" << consumerCol0
+     << ",consumer_row0:" << consumerRow0
+     << ",consumer_kind0:" << chains[0].consumerKind
+     << ",Cb1:" << Cb1 << ",Rb1:" << Rb1
+     << ",consumer_col1:" << consumerCol1
+     << ",consumer_row1:" << consumerRow1
+     << ",consumer_kind1:" << chains[1].consumerKind << "\",\n"
+     << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n"
+     << "    { \"name\": \"" << chains[0].gemmA << "\", \"shape\": [" << M
+     << ", " << K << "], \"dtype\": \"f32\", \"device_name\": \"A\", "
+     << "\"pe\": [" << Cb0 << ", " << Rb0 << "], \"tiling\": \"cliff\" },\n"
+     << "    { \"name\": \"" << chains[0].gemmB << "\", \"shape\": [" << K
+     << ", " << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
+     << "\"pe\": [" << Cb0 << ", " << Rb0 << "], \"tiling\": \"cliff\" }";
+  auto emitConsumerInput = [&](const Chain &ch, int cc, int cr) {
+    if (ch.wantDists == 0)
+      return;
+    bool isRms = ch.consumerKind == 6;
+    const char *dev = isRms ? "gamma" : "D";
+    const char *tile = isRms ? "row_major" : "snake";
+    os << ",\n    { \"name\": \"" << ch.addD << "\", \"shape\": [";
+    if (isRms)
+      os << N;
+    else
+      os << M << ", " << N;
+    os << "], \"dtype\": \"f32\", \"device_name\": \"" << dev
+       << "\", \"pe\": [" << cc << ", " << cr << "], \"tiling\": \""
+       << tile << "\" }";
+  };
+  emitConsumerInput(chains[0], consumerCol0, consumerRow0);
+  os << ",\n"
+     << "    { \"name\": \"" << chains[1].gemmA << "\", \"shape\": [" << M
+     << ", " << K << "], \"dtype\": \"f32\", \"device_name\": \"A\", "
+     << "\"pe\": [" << Cb1 << ", " << Rb1 << "], \"tiling\": \"cliff\" },\n"
+     << "    { \"name\": \"" << chains[1].gemmB << "\", \"shape\": [" << K
+     << ", " << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
+     << "\"pe\": [" << Cb1 << ", " << Rb1 << "], \"tiling\": \"cliff\" }";
+  emitConsumerInput(chains[1], consumerCol1, consumerRow1);
+  os << "\n  ],\n"
+     << "  \"outputs\": [\n"
+     << "    { \"name\": \"" << chains[0].outY << "\", \"shape\": [" << M
+     << ", " << N << "], \"dtype\": \"f32\", \"device_name\": \"Y\", "
+     << "\"pe\": [" << consumerCol0 << ", " << consumerRow0
+     << "], \"tiling\": \"snake\" },\n"
+     << "    { \"name\": \"" << chains[1].outY << "\", \"shape\": [" << M
+     << ", " << N << "], \"dtype\": \"f32\", \"device_name\": \"Y\", "
+     << "\"pe\": [" << consumerCol1 << ", " << consumerRow1
+     << "], \"tiling\": \"snake\" }\n"
+     << "  ]\n}\n";
+
+  {
+    llvm::raw_string_ostream so(result.sourcemapJson);
+    so << "{\n  \"entries\": [\n"
+       << "    { \"file\": \"pe.csl\", \"line\": 1, "
+       << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
+       << jsonEscape(locStr(chains[0].gemmK))
+       << "\", \"detail\": \"spatial_gemm_subrect_multi PxP=" << P
+       << " @ (" << Cb0 << "," << Rb0 << ") / (" << Cb1 << "," << Rb1
+       << ")\" }\n  ]\n}\n";
+  }
+  return result;
+}
+
 //===----------------------------------------------------------------------===//
 // @attention — single-PE fused attention (DESIGN.md §6, P3).
 //===----------------------------------------------------------------------===//
@@ -6125,6 +6395,36 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
            aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
            aK.getCallee() == "div" || aK.getCallee() == "rmsnorm"))
         return emitComposedSpatial2Op(program);
+    }
+    // Slice 2b.3 multi-block (DESIGN.md §17.5): K=2 parallel
+    // `[P,P] gemm + relayout + [1,1] consumer` chains — dispatch to
+    // emitComposedSpatial2GemmsParallel.
+    if (relayouts.size() == 2 && rects.size() == 4) {
+      auto isSquarePxP = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] > 1 && s[0] == s[1];
+      };
+      auto is11 = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] == 1 && s[1] == 1;
+      };
+      if (isSquarePxP(rects[0]) && is11(rects[1]) && isSquarePxP(rects[2]) &&
+          is11(rects[3])) {
+        KernelOp g0K, a0K, g1K, a1K;
+        rects[0].walk([&](KernelOp k) { g0K = k; });
+        rects[1].walk([&](KernelOp k) { a0K = k; });
+        rects[2].walk([&](KernelOp k) { g1K = k; });
+        rects[3].walk([&](KernelOp k) { a1K = k; });
+        auto isSupportedConsumer = [](StringRef c) {
+          return c == "add" || c == "gelu" || c == "mul" || c == "sub" ||
+                 c == "div" || c == "rmsnorm";
+        };
+        if (g0K && g1K && g0K.getCallee() == "gemm" &&
+            g1K.getCallee() == "gemm" && a0K && a1K &&
+            isSupportedConsumer(a0K.getCallee()) &&
+            isSupportedConsumer(a1K.getCallee()))
+          return emitComposedSpatial2GemmsParallel(program);
+      }
     }
     relayouts[0].emitOpError("CSL emitter: this fabric.relayout placement is "
                              "not yet lowered (DESIGN.md §17.5 step 5)");

@@ -23,6 +23,7 @@ embed_csl_template(FlashAttention ${PROJECT_SOURCE_DIR}/kernels/flash_attention)
 function(embed_subrect_template)
   set(_DIR ${PROJECT_SOURCE_DIR}/kernels/spatial_gemm_subrect)
   file(READ ${_DIR}/layout.csl                              _LAYOUT)
+  file(READ ${_DIR}/layout_multi.csl                        _LAYOUT_MULTI)
   file(READ ${_DIR}/pe.csl                                  _PE)
   file(READ ${_DIR}/filler.csl                              _FILLER)
   file(READ ${_DIR}/pe_consumer.csl                         _CONSUMER)
@@ -40,8 +41,9 @@ function(embed_subrect_template)
 "// Generated from ${_DIR} at configure time — do not edit.\n"
 "#pragma once\n"
 "namespace cerebrashlo {\nnamespace emit {\n"
-"static const char *kSpatialGemmSubrectLayoutCsl    = R\"CSLTEMPLATE(${_LAYOUT})CSLTEMPLATE\";\n"
-"static const char *kSpatialGemmSubrectPeCsl        = R\"CSLTEMPLATE(${_PE})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectLayoutCsl       = R\"CSLTEMPLATE(${_LAYOUT})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectLayoutMultiCsl  = R\"CSLTEMPLATE(${_LAYOUT_MULTI})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectPeCsl           = R\"CSLTEMPLATE(${_PE})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectFillerCsl    = R\"CSLTEMPLATE(${_FILLER})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectConsumerCsl     = R\"CSLTEMPLATE(${_CONSUMER})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectConsumerAddCsl  = R\"CSLTEMPLATE(${_CONSUMER_ADD})CSLTEMPLATE\";\n"
