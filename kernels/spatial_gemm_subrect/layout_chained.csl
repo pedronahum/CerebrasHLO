@@ -134,20 +134,13 @@ layout {
                                         @as(i32, P) * @as(i32, P) * @as(i32, slab_pe)
                                       else @as(i32, 0);
 
-        // Scatter side: chained blocks only. The colour palette for
-        // inter routes alternates: block k receives on inter_color_id
-        // when k is odd-indexed-from-block-1 (= Bx even? let's compute);
-        // actually inter route INTO block (k+1) is index `k` in
-        // 0..N-2. inter route 0 (cons[0] -> block 1) uses inter_color_id;
-        // inter route 1 (cons[1] -> block 2) uses route2_color_id; and
-        // so on alternating. Hence block k+1 receives on:
-        //   k % 2 == 0  -> inter_color_id
-        //   k % 2 == 1  -> route2_color_id
-        // i.e. block Bx (Bx>=1) receives on (Bx-1)%2 == 0 -> inter_color_id else route2_color_id.
+        // Scatter side: chained blocks only. With the alternating-
+        // column inter-route scheme, every inter route shares
+        // inter_color_id (their physical paths are disjoint by
+        // column choice). So every chained block's snake-0 listens
+        // on inter_color_id for its incoming scatter feed.
         const inter_in_color_id: u16 =
-          if (Bx == 0) @as(u16, 0)
-          else if ((Bx - @as(u16, 1)) % @as(u16, 2) == 0) inter_color_id
-          else route2_color_id;
+          if (Bx == 0) @as(u16, 0) else inter_color_id;
         const scatter_in_pe: u16 = if (is_chained) @as(u16, 1) else @as(u16, 0);
         const scatter_recv_color_pe: color =
           if (is_chained and snake_pos == 0) @get_color(inter_in_color_id)
