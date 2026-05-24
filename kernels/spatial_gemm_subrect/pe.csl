@@ -44,6 +44,14 @@ param send_color:  color;
 param route_out:   u16   = 0;
 param route_color: color;
 param route_ext:   i32   = 0;
+// Slice 2c follow-on (DESIGN.md §17.5): when `streaming > 0`, the gather is
+// chunked slab-by-slab — every PE forwards each slab as it arrives instead
+// of buffering the whole tail. Drops PE(Cb, Rb)'s buffer from P*P*Mt*Nt
+// (= M*N) to a single staging slab, lifting the per-PE memory ceiling on
+// the slice-2d composed path; cost is more fabric round-trips. The
+// buffered path (streaming = 0) stays the default for run_gather.sh and
+// any standalone C_full read on PE(Cb, Rb).
+param streaming:   u16   = 0;
 
 // Task IDs
 const EXIT:            local_task_id = @get_local_task_id(12);
@@ -172,10 +180,25 @@ task compute() void {
 }
 
 // ---- Slice 2c: post-SUMMA gather along the snake ----
-// `send_to_prev` flushes the accumulated buffer at offset 0..send_ext to the
-// previous snake PE; `recv_from_next` pulls the tail into offset SLAB..SLAB+
-// recv_ext. The exit path (PE 0 after recv, or any PE after its send) just
-// unblocks the host cmd stream.
+// Two modes selected by the `streaming` cslc param:
+//
+//   streaming == 0 (buffered): each PE k receives the (P*P - 1 - k)*SLAB
+//     tail in one big fmovs into gather_buf[SLAB..], then sends its full
+//     (P*P - k)*SLAB accumulated buffer to snake-(k-1). Memory cost at
+//     PE 0 is the whole M*N (= P*P*Mt*Nt). Used by the C_full-on-PE(Cb,
+//     Rb) path (run_gather.sh).
+//
+//   streaming == 1: each PE forwards each slab as it arrives — own slab
+//     first, then loop on (chunk recv -> chunk send) over the remaining
+//     P*P - 1 - k chunks. Memory cost drops to one staging slab (SLAB)
+//     on every PE, lifting the M ceiling on the slice-2d composed path.
+//
+// The buffered helpers below are only used when streaming == 0. cslc DCE
+// should drop them in the streaming ELFs, but for now we just bound their
+// extents off the comptime params — when streaming == 1 the layout sets
+// send_ext = recv_ext = 0 so the DSDs degenerate to zero extents (the
+// branch that calls them never fires anyway).
+
 fn send_to_prev() void {
   const m = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf,
                                    .extent = send_ext });
@@ -196,20 +219,67 @@ fn recv_from_next() void {
   @fmovs(m, f, .{ .async = true, .activate = gather_done_id });
 }
 
+// Slice 2c streaming: send the next SLAB-sized chunk from `addr`. Choses
+// the right queue based on whether this PE is snake-0 with route_out (then
+// it goes out on the route hop) or any other PE in the chain (then it goes
+// to snake_pos-1 on the gather hop).
+fn stream_send(addr: [*]f32) void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = addr, .extent = SLAB });
+  if (route_out > 0 and snake_pos == 0) {
+    const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+                .extent = SLAB, .output_queue = route_oq
+              } else .{
+                .fabric_color = route_color, .extent = SLAB,
+                .output_queue = route_oq
+              });
+    @fmovs(f, m, .{ .async = true, .activate = gather_exit_id });
+  } else {
+    const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+                .extent = SLAB, .output_queue = gather_oq
+              } else .{
+                .fabric_color = send_color, .extent = SLAB,
+                .output_queue = gather_oq
+              });
+    @fmovs(f, m, .{ .async = true, .activate = gather_exit_id });
+  }
+}
+
+fn stream_recv() void {
+  // Streaming uses the first SLAB of gather_buf as the staging area; the
+  // layout sizes gather_buf to a single SLAB when streaming = 1.
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf,
+                                   .extent = SLAB });
+  const f = @get_dsd(fabin_dsd, .{ .extent = SLAB, .input_queue = gather_iq });
+  @fmovs(m, f, .{ .async = true, .activate = gather_done_id });
+}
+
+// Streaming-mode FSM counters: chunks already sent / already received on
+// this PE. total_sends = P*P - snake_pos (own slab + all forwarded chunks).
+// total_recvs = P*P - 1 - snake_pos (chunks taken from snake-(k+1)).
+var stream_sent: i16 = 0;
+var stream_recvd: i16 = 0;
+
 // Called once SUMMA finishes (the original f_exit point). When the gather
 // is enabled, copy C_tile into the head of gather_buf and start the chain;
 // otherwise just unblock the host (slice-2b.2 cliff-output mode).
 task f_exit() void {
   if (gather == 0) {
     sys_mod.unblock_cmd_stream();
+  } else if (streaming > 0) {
+    // Streaming path: send own slab first; each subsequent send is
+    // triggered by a recv completion (gather_done) and a recv is armed by
+    // each send completion (gather_exit) until total_sends chunks have
+    // flowed.
+    stream_send(&C_tile);
   } else {
-    // Stage C_tile at the start of gather_buf (slab 0).
+    // Buffered path: stage C_tile at the start of gather_buf, then issue
+    // one big recv from snake-(k+1) followed by one big send to
+    // snake-(k-1) (snake-last skips the recv).
     const dst = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf,
                                        .extent = SLAB });
     const src = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile,
                                        .extent = SLAB });
     @fmovs(dst, src);
-    // Snake-last PE has no receive; it sends its own slab immediately.
     if (recv_ext == 0) {
       send_to_prev();
     } else {
@@ -232,11 +302,17 @@ fn send_route() void {
   @fmovs(f, m, .{ .async = true, .activate = route_done_id });
 }
 
-// After the receive completes: PE 0 owns the whole tensor.
-//   * If route_out is set, push it onto the outgoing route.
-//   * Otherwise (or on every other PE) just unblock the host.
-// Every other PE forwards its accumulated buffer to its predecessor.
+// After a receive completes:
+//   * Streaming: a single slab landed in gather_buf — forward it on.
+//   * Buffered: the full tail landed. PE-0 either kicks the route hand-off
+//     (route_out) or unblocks the host (C_full read); every other PE
+//     forwards the accumulated buffer to its predecessor.
 task gather_done() void {
+  if (streaming > 0) {
+    stream_recvd += 1;
+    stream_send(&gather_buf);
+    return;
+  }
   if (send_ext == 0) {
     if (route_out > 0) {
       send_route();
@@ -248,9 +324,26 @@ task gather_done() void {
   }
 }
 
-// After the send completes the PE has flushed its share; the host cmd
-// stream is unblocked. (PE 0 reaches the "done" path above instead.)
+// After a send completes:
+//   * Streaming: book the chunk, then either arm the next recv (if more
+//     incoming chunks remain) or unblock the host (this PE is done).
+//   * Buffered: this PE has flushed its share; PE-0's buffered path
+//     reaches the "done" path via gather_done instead.
 task gather_exit() void {
+  if (streaming > 0) {
+    stream_sent += 1;
+    const total_sends: i16 = @as(i16, P) * @as(i16, P) - @as(i16, snake_pos);
+    const total_recvs: i16 = total_sends - @as(i16, 1);
+    if (stream_sent >= total_sends) {
+      sys_mod.unblock_cmd_stream();
+    } else if (stream_recvd < total_recvs) {
+      stream_recv();
+    } else {
+      // No more incoming; should not happen if counts agree, but guard.
+      sys_mod.unblock_cmd_stream();
+    }
+    return;
+  }
   sys_mod.unblock_cmd_stream();
 }
 

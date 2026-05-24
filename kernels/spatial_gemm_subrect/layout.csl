@@ -42,6 +42,12 @@ param consumer_row:     u16 = 0;
 //   0 -> pe_consumer.csl       (passthrough — exports D_full)
 //   1 -> pe_consumer_add.csl   (Y = C_in + D, host-supplied D)
 param consumer_kind:    u16 = 0;
+// Slice 2c follow-on: when streaming > 0 the gather sends slab-by-slab so
+// no PE holds the full M*N — gather_buf shrinks to a single SLAB on every
+// PE. Defaults to 0 (buffered) for the standalone C_full-from-PE(Cb,Rb)
+// path; the emitter (emitComposedSpatialAdd) flips it to 1 when route_out
+// is also set.
+param streaming:        u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -81,13 +87,17 @@ layout {
                                 else @get_color(0);
       const send_color: color = if (snake_pos > 0) @get_color(6 + snake_pos - 1)
                                 else @get_color(0);
-      // Per-PE gather_buf size: PE k only ever holds (P*P - k) slabs (its
-      // own + the recv_ext / P*P-1-k slabs forwarded along the chain).
-      // When gather == 0 this whole buffer is unused; allocate a 1-element
-      // stub to keep the comptime const positive.
+      // Per-PE gather_buf size:
+      //   * Buffered (streaming == 0): PE k holds (P*P - k) slabs — its
+      //     own + recv tail forwarded along the chain.
+      //   * Streaming (streaming > 0): each PE just stages one in-flight
+      //     slab; total memory drops from up to M*N down to SLAB.
+      //   * gather == 0: unused, allocate a 1-element stub to keep the
+      //     comptime const positive.
       const slab_pe: u16 = @as(u16, Mt) * @as(u16, Nt);
-      const buf_pe:  u16 = if (gather > 0) (P * P - snake_pos) * slab_pe
-                           else @as(u16, 1);
+      const buf_pe:  u16 = if (gather == 0) @as(u16, 1)
+                           else if (streaming > 0) slab_pe
+                           else (P * P - snake_pos) * slab_pe;
       // Slice 2c.2: only snake-0 binds the outgoing route queue. The other
       // PEs get a harmless placeholder; their `route_out` is also forced to
       // 0 so the queue isn't initialised on them either.
@@ -110,6 +120,7 @@ layout {
         .route_color = route_color_pe,
         .route_ext = route_ext_pe,
         .gather_buf_size = buf_pe,
+        .streaming = streaming,
       });
     }
   }

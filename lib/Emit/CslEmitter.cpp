@@ -1510,7 +1510,8 @@ FailureOr<EmitResult> emitComposedSpatialAdd(ProgramOp program) {
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
        << ",Nt:" << Nt << ",gather:1,route_out:1,route_color_id:"
        << routeColorId << ",consumer_col:" << consumerCol
-       << ",consumer_row:" << consumerRow << ",consumer_kind:1\",\n"
+       << ",consumer_row:" << consumerRow
+       << ",consumer_kind:1,streaming:1\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
