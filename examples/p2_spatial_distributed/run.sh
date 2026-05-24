@@ -27,7 +27,8 @@ echo "[distributed] cslc params=${PARAMS}"
 rm -rf "${WORK}"
 mkdir -p "${WORK}/collectives_2d_subrect"
 cp "${SRC}/layout_distributed.csl" "${WORK}/layout.csl"
-cp "${SRC}/pe_distributed.csl" "${SRC}/filler.csl" "${SRC}/my_broadcast.csl" "${WORK}/"
+cp "${SRC}/pe_distributed.csl" "${WORK}/pe.csl"
+cp "${SRC}/filler.csl" "${SRC}/my_broadcast.csl" "${WORK}/"
 cp "${SRC}/collectives_2d_subrect/params.csl" \
    "${SRC}/collectives_2d_subrect/pe.csl" \
    "${SRC}/collectives_2d_subrect/ctrl_wavelet.csl" \

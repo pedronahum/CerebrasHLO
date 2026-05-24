@@ -41,7 +41,10 @@ layout {
         .y_colors      = .{ @get_color(4),         @get_color(5) },
         .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
       });
-      @set_tile_code(Cb + Px, Rb + Py, "pe_distributed.csl", .{
+      // Note: the PE source file lives at "pe.csl" both in the emitter
+      // output (writer always names it pe.csl) and in the hand-built run
+      // dirs (which cp pe_distributed.csl -> pe.csl).
+      @set_tile_code(Cb + Px, Rb + Py, "pe.csl", .{
         .memcpy_params = memcpy_params_summa,
         .c2d_params = c2d_params,
         .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,

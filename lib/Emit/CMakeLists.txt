@@ -25,7 +25,9 @@ function(embed_subrect_template)
   file(READ ${_DIR}/layout.csl                              _LAYOUT)
   file(READ ${_DIR}/layout_multi.csl                        _LAYOUT_MULTI)
   file(READ ${_DIR}/layout_chained.csl                      _LAYOUT_CHAINED)
+  file(READ ${_DIR}/layout_distributed.csl                  _LAYOUT_DIST)
   file(READ ${_DIR}/pe.csl                                  _PE)
+  file(READ ${_DIR}/pe_distributed.csl                      _PE_DIST)
   file(READ ${_DIR}/filler.csl                              _FILLER)
   file(READ ${_DIR}/pe_consumer.csl                         _CONSUMER)
   file(READ ${_DIR}/pe_consumer_add.csl                     _CONSUMER_ADD)
@@ -45,7 +47,9 @@ function(embed_subrect_template)
 "static const char *kSpatialGemmSubrectLayoutCsl       = R\"CSLTEMPLATE(${_LAYOUT})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectLayoutMultiCsl  = R\"CSLTEMPLATE(${_LAYOUT_MULTI})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectLayoutChainedCsl = R\"CSLTEMPLATE(${_LAYOUT_CHAINED})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectLayoutDistributedCsl = R\"CSLTEMPLATE(${_LAYOUT_DIST})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectPeCsl           = R\"CSLTEMPLATE(${_PE})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectPeDistributedCsl = R\"CSLTEMPLATE(${_PE_DIST})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectFillerCsl    = R\"CSLTEMPLATE(${_FILLER})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectConsumerCsl     = R\"CSLTEMPLATE(${_CONSUMER})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectConsumerAddCsl  = R\"CSLTEMPLATE(${_CONSUMER_ADD})CSLTEMPLATE\";\n"

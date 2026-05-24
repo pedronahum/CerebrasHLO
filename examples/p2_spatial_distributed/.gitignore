@@ -1,3 +1,5 @@
 csl/
 csl_64/
 csl_2stage/
+csl_emitter/
+from_emitter.fabric.mlir

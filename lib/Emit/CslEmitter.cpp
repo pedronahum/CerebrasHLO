@@ -19,8 +19,20 @@
 #include "SpatialGemmSubrect.h"  // generated: kernels/spatial_gemm_subrect/ embedded
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
+
+// Opt-in: route slice-2d-shaped IR (1 [P,P] gemm + 1 relayout + 1 [1,1]
+// elementwise consumer) through slice-3 stays-distributed emission instead.
+// 2.77x faster at M=K=N=64 P=4; cliff in/out (so existing slice-2d
+// runners would need to read the manifest's tiling field — opt-in to
+// preserve backward compat).
+static llvm::cl::opt<bool> PreferDistributed(
+    "prefer-distributed",
+    llvm::cl::desc("Emit slice-3 stays-distributed CSL for slice-2d-shaped IR "
+                   "(square chain, @add or @mul consumer). Default off."),
+    llvm::cl::init(false));
 
 #include <algorithm>
 #include <cmath>
@@ -2204,6 +2216,169 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
          << blockRow(i) << ")→cons" << i << "(" << consCol(i) << ","
          << consRow(i) << ")";
     os << "\" }\n  ]\n}\n";
+  }
+  return result;
+}
+
+/// Slice 3 stays-distributed emitter — same input pattern as
+/// emitComposedSpatial2Op (1 [P,P] gemm + 1 program-level relayout +
+/// 1 [1,1] elementwise consumer), but emits pe_distributed.csl +
+/// layout_distributed.csl instead. The post-op runs in place on each
+/// PE's local C_tile slab and the output stays cliff-sharded across
+/// the block — no gather, no route, no consumer cell. Square chain
+/// only (M == K == N).
+///
+/// Numbers at M=K=N=64 P=4, gemm + add:
+///   slice 2d (gather + route + add@cons):  359,873 cycles, 56 tiles
+///   slice 3 (this path):                   130,013 cycles, 48 tiles
+///   2.77x speedup, 8 fewer tiles.
+///
+/// Only @add (kind 1) and @mul (kind 3) are wired today; gelu/sub/div/
+/// rmsnorm are queued as task #32.
+FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  SmallVector<RelayoutOp> relayouts;
+  program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
+  if (rects.size() != 2 || relayouts.size() != 1) {
+    program.emitOpError("composed spatial distributed: expected 2 rects + "
+                        "1 relayout (slice-2d-shaped IR)");
+    return failure();
+  }
+  RectOp gemmRect = rects[0], opRect = rects[1];
+  ArrayRef<int64_t> gShape = gemmRect.getShape();
+  if (gShape.size() != 2 || gShape[0] != gShape[1] || gShape[0] < 2) {
+    gemmRect.emitOpError("composed spatial distributed: first rect must be "
+                         "PxP (P>1) spatial gemm");
+    return failure();
+  }
+  int P = static_cast<int>(gShape[0]);
+  ArrayRef<int64_t> aShape = opRect.getShape();
+  if (aShape.size() != 2 || aShape[0] != 1 || aShape[1] != 1) {
+    opRect.emitOpError("composed spatial distributed: second rect must be "
+                       "[1,1]");
+    return failure();
+  }
+
+  KernelOp gemmK, opK;
+  SmallVector<DistOp> gemmDists, opDists;
+  CollectOp collectY;
+  gemmRect.walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op)) gemmK = k;
+    if (auto d = dyn_cast<DistOp>(op)) gemmDists.push_back(d);
+  });
+  opRect.walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op)) opK = k;
+    if (auto d = dyn_cast<DistOp>(op)) opDists.push_back(d);
+    if (auto c = dyn_cast<CollectOp>(op)) collectY = c;
+  });
+  if (!gemmK || gemmK.getCallee() != "gemm" || gemmDists.size() != 2 ||
+      !opK || !collectY) {
+    gemmRect.emitOpError("composed spatial distributed: malformed pattern");
+    return failure();
+  }
+  // Slice-3 MVP supports the same six consumer kinds as the slice-2d
+  // path, but only add (1) and mul (3) are wired in pe_distributed.csl
+  // today. Others fall through to slice 2d via the dispatch.
+  StringRef opCallee = opK.getCallee();
+  unsigned postOp;
+  if (opCallee == "add" && opDists.size() == 1) postOp = 1;
+  else if (opCallee == "mul" && opDists.size() == 1) postOp = 3;
+  else {
+    opK.emitOpError("composed spatial distributed: only @add and @mul are "
+                    "wired in pe_distributed.csl today (got ")
+        << opCallee << " with " << opDists.size() << " dist(s) — falls "
+        << "through to slice 2d)";
+    return failure();
+  }
+
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType a = dtOf(gemmK.getInputs()[0]),
+              b = dtOf(gemmK.getInputs()[1]),
+              c = dtOf(gemmK.getOutputs()[0]);
+  for (DTensorType t : {a, b, c}) {
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
+        blockShardFactor(t) != P) {
+      gemmK.emitOpError("composed spatial distributed: gemm operands must "
+                        "be f32 2-D dtensors with shard[P,P] layout");
+      return failure();
+    }
+  }
+  int64_t M = a.getShape()[0], K_dim = a.getShape()[1], N = b.getShape()[1];
+  if (M != K_dim || K_dim != N) {
+    gemmK.emitOpError("composed spatial distributed: requires square chain "
+                      "(M == K == N) — got ")
+        << M << "x" << K_dim << "x" << N;
+    return failure();
+  }
+  if (M % P) {
+    gemmK.emitOpError("composed spatial distributed: M must divide P");
+    return failure();
+  }
+  int64_t Mt = M / P, Kt = K_dim / P, Nt = N / P;
+
+  std::string gemmA = gemmDists[0].getName().str();
+  std::string gemmB = gemmDists[1].getName().str();
+  std::string opD = opDists[0].getName().str();
+  std::string outY = collectY.getName().str();
+
+  int Cb = 1, Rb = 0;
+  int W = Cb + P + 1;
+  int Hgrid = std::max(Rb + P, 1);
+
+  EmitResult result;
+  result.layoutCsl = kSpatialGemmSubrectLayoutDistributedCsl;
+  result.peCsl = kSpatialGemmSubrectPeDistributedCsl;
+  result.extraFiles = {
+      {"filler.csl", kSpatialGemmSubrectFillerCsl},
+      {"my_broadcast.csl", kSpatialGemmSubrectMyBroadcastCsl},
+      {"collectives_2d_subrect/params.csl",
+       kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl", kSpatialGemmSubrectC2dPeCsl},
+      {"collectives_2d_subrect/ctrl_wavelet.csl",
+       kSpatialGemmSubrectC2dCtrlCsl},
+  };
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n"
+       << "  \"arch\": \"wse3\",\n"
+       << "  \"kernel\": \"spatial_distributed_" << opCallee.str() << "\",\n"
+       << "  \"launch\": \"main\",\n"
+       << "  \"P\": " << P << ",\n"
+       << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt << ",\n"
+       << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
+       << "  \"num_stages\": 1,\n"
+       << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
+       << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
+       << ",Nt:" << Nt << ",post_op:" << postOp << ",num_stages:1\",\n"
+       << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n"
+       << "  \"inputs\": [\n"
+       << "    { \"name\": \"" << gemmA << "\", \"shape\": [" << M << ", "
+       << K_dim << "], \"dtype\": \"f32\", \"device_name\": \"A\", "
+       << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"" << gemmB << "\", \"shape\": [" << K_dim << ", "
+       << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
+       << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"" << opD << "\", \"shape\": [" << M << ", " << N
+       << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": [" << Cb
+       << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
+       << "  ],\n"
+       << "  \"outputs\": [\n"
+       << "    { \"name\": \"" << outY << "\", \"shape\": [" << M << ", " << N
+       << "], \"dtype\": \"f32\", \"device_name\": \"C\", \"pe\": [" << Cb
+       << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
+       << "  ]\n}\n";
+  }
+  {
+    llvm::raw_string_ostream os(result.sourcemapJson);
+    os << "{\n  \"entries\": [\n"
+       << "    { \"file\": \"pe.csl\", \"line\": 1, "
+       << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
+       << jsonEscape(locStr(gemmK)) << "\", \"detail\": \""
+       << "spatial_distributed_" << opCallee.str() << " " << P << "x" << P
+       << " @ (" << Cb << "," << Rb << ") (cliff in/out, no gather)\" }\n  ]\n}\n";
   }
   return result;
 }
@@ -5755,9 +5930,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<bool> outSharded(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
-    if (callee != "gemm" && callee != "rmsnorm" && callee != "add" &&
-        callee != "gelu" && callee != "attention" && callee != "sub" &&
-        callee != "mul" && callee != "div" && callee != "softmax" &&
+    if (callee != "gemm" && callee != "rmsnorm" && callee != "layernorm" &&
+        callee != "add" && callee != "gelu" && callee != "attention" &&
+        callee != "sub" && callee != "mul" && callee != "div" &&
+        callee != "softmax" && callee != "swiglu" &&
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
         callee != "rope" && callee != "slice" && callee != "concat" &&
@@ -5765,11 +5941,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "select" && callee != "clamp" && callee != "pad" &&
         callee != "reverse" && callee != "one_hot" && callee != "qks" &&
         callee != "rms_scale") {
-      Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/@add/"
-                        "@sub/@mul/@div/@gelu/@softmax/@reduce/@reshape/"
-                        "@transpose/@broadcast/@activation/@rope/@slice/"
-                        "@concat/@gather/@scatter/@select/@clamp/@pad/"
-                        "@reverse/@one_hot/@qks/@rms_scale/@attention");
+      Ks[i].emitOpError("graph composer kernels must be @gemm/@rmsnorm/"
+                        "@layernorm/@add/@sub/@mul/@div/@gelu/@softmax/"
+                        "@swiglu/@reduce/@reshape/@transpose/@broadcast/"
+                        "@activation/@rope/@slice/@concat/@gather/@scatter/"
+                        "@select/@clamp/@pad/@reverse/@one_hot/@qks/"
+                        "@rms_scale/@attention");
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
@@ -5791,11 +5968,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                  callee == "one_hot";
     bool ternary = callee == "attention" || callee == "rope" ||
                    callee == "scatter" || callee == "select" ||
-                   callee == "clamp" || callee == "rms_scale";
-    unsigned arity = callee == "concat" ? Ks[i].getInputs().size()
-                     : unary            ? 1
-                     : ternary          ? 3
-                                        : 2;
+                   callee == "clamp" || callee == "rms_scale" ||
+                   callee == "layernorm";
+    bool quaternary = callee == "swiglu";
+    unsigned arity = callee == "concat"   ? Ks[i].getInputs().size()
+                     : unary              ? 1
+                     : ternary            ? 3
+                     : quaternary         ? 4
+                                          : 2;
     if (Ks[i].getInputs().size() != arity ||
         (callee == "concat" && (arity < 2 || arity > 3))) {
       Ks[i].emitOpError("graph composer kernel arity mismatch");
@@ -7366,6 +7546,12 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     // shard[P,P] -> [] relayout + [1,1] add' lowers to the slice-2c.3
     // composed CSL — SUMMA + on-fabric gather + on-fabric route + add at
     // the consumer. Match the topology and dispatch.
+    //
+    // Slice 3 (stays-distributed) is a strict perf improvement over
+    // slice 2d for the same IR pattern (2.77x at M=64 P=4). Opt in via
+    // the `--prefer-distributed` cl::opt; default stays on slice 2d so
+    // existing examples + runners (which expect snake output at a [1,1]
+    // consumer) keep working. Slice 3 only supports add/mul today.
     SmallVector<RectOp> rects;
     program.getBody().walk([&](RectOp r) { rects.push_back(r); });
     if (relayouts.size() == 1 && rects.size() == 2 &&
@@ -7376,11 +7562,19 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       KernelOp gK, aK;
       rects[0].walk([&](KernelOp k) { gK = k; });
       rects[1].walk([&](KernelOp k) { aK = k; });
-      if (gK && aK && gK.getCallee() == "gemm" &&
-          (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
-           aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
-           aK.getCallee() == "div" || aK.getCallee() == "rmsnorm"))
-        return emitComposedSpatial2Op(program);
+      if (gK && aK && gK.getCallee() == "gemm") {
+        if (PreferDistributed &&
+            (aK.getCallee() == "add" || aK.getCallee() == "mul")) {
+          auto r = emitComposedSpatialDistributed(program);
+          if (succeeded(r)) return r;
+          // Distributed emission failed (e.g., shape not square) — fall
+          // through to slice 2d.
+        }
+        if (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
+            aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
+            aK.getCallee() == "div" || aK.getCallee() == "rmsnorm")
+          return emitComposedSpatial2Op(program);
+      }
     }
     // Slice 2b.3 chained (DESIGN.md §17.5): the transformer FFN pattern.
     // 2N rects + (2N-1) relayouts, N>=2, alternating [P,P] gemm and
