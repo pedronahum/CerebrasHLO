@@ -1,76 +1,51 @@
 #!/usr/bin/env bash
-# CerebrasHLO chained gemms (DESIGN.md §17.5 slice 2b.3 chained).
+# CerebrasHLO chained gemms — emitter-driven (DESIGN.md §17.5 slice 2b.3
+# chained).
 #
-# Hand-built end-to-end test for the chained kernel infrastructure
-# (layout_chained.csl + pe.csl scatter FSM + runtime route reset +
-# pe_consumer_add.csl inter_out streaming). The emitter dispatch
-# (emitComposedSpatialChain) lands as a follow-up; this script proves
-# the CSL side works before wiring it through MLIR.
+# Drives the full pipeline through the front door:
+#   1. Xern MLIR -> Fabric IR (--xern-to-fabric, gemm-grid=4 to force the
+#      spatial path at M=K=N=16; in production autoGemmGrid handles this)
+#   2. Fabric IR -> chained CSL (cerebras-hlo-translate dispatches to
+#      emitComposedSpatialChain, which stamps layout_chained.csl plus the
+#      sub-rect templates)
+#   3. cslc compile
+#   4. simulator run + verify against numpy
+#
+# `run_handbuilt.sh` exercises the same pipeline but with a hand-built
+# CSL directory (no emitter); kept around as a fall-back diagnostic and
+# to validate the CSL kernels independently of the MLIR plumbing.
 
 set -euo pipefail
 
 VM=${CEREBRAS_VM:-cs_sdk}
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-SRC="${REPO}/kernels/spatial_gemm_subrect"
-WORK="${REPO}/examples/p2_two_gemms_chained/csl"
+OPT="${REPO}/build/bin/cerebras-hlo-opt"
+TRANSLATE="${REPO}/build/bin/cerebras-hlo-translate"
+XERN="examples/p2_two_gemms_chained/chained.xern.mlir"
+FABRIC="examples/p2_two_gemms_chained/chained.fabric.mlir"
+CSL_DIR="examples/p2_two_gemms_chained/csl"
+MANIFEST="${REPO}/${CSL_DIR}/manifest.json"
 
-P=4
-Mt=4
-Kt=4
-Nt=4
-Cb1=1
-Rb1=0
-W=$((Cb1 + P + 1))         # snake-0 west neighbour + block + margin
-H=$((Rb1 + 2 * P + 2))     # block 1 + gap + block 2 + margin
-Cb2=${Cb1}
-Rb2=$((Rb1 + P + 1))
-CONS1_X=$((Cb1 - 1))
-CONS1_Y=${Rb1}
-CONS2_X=${Cb1}
-CONS2_Y=$((Rb1 + P))
+echo "[chained] step 1/4: Xern MLIR -> Fabric IR (slice 2a + gemm-grid=4)"
+"${OPT}" --xern-to-fabric="gemm-grid=4" "${REPO}/${XERN}" -o "${REPO}/${FABRIC}"
 
-PARAMS="W:${W},H:${H},Cb1:${Cb1},Rb1:${Rb1},P:${P},Mt:${Mt},Kt:${Kt},Nt:${Nt},consumer1_kind:1,consumer2_kind:1"
-FABRIC_DIMS="$((W + 7)),$((H + 2))"
-FABRIC_OFFSETS="4,1"
+echo "[chained] step 2/4: Fabric IR -> chained CSL (slice 2b.3 chained)"
+rm -rf "${REPO}/${CSL_DIR}"
+"${TRANSLATE}" "${REPO}/${FABRIC}" -o "${REPO}/${CSL_DIR}"
 
-echo "[chained] (W,H)=(${W},${H})  block1@(${Cb1},${Rb1})  block2@(${Cb2},${Rb2})"
-echo "[chained] consumer1@(${CONS1_X},${CONS1_Y})  consumer2@(${CONS2_X},${CONS2_Y})"
-echo "[chained] cslc params=${PARAMS}"
+get() { python3 -c "import json;print(json.load(open('${MANIFEST}'))${1})"; }
+PARAMS=$(get "['cslc_params']")
+FDIMS=$(get "['fabric_dims']" | tr -d '[] ')
+FOFF=$(get "['fabric_offsets']" | tr -d '[] ')
 
-rm -rf "${WORK}"
-mkdir -p "${WORK}/collectives_2d_subrect"
-cp "${SRC}/layout_chained.csl" "${WORK}/layout.csl"
-cp "${SRC}/pe.csl" "${SRC}/filler.csl" "${SRC}/my_broadcast.csl" "${WORK}/"
-cp "${SRC}/pe_consumer.csl" "${SRC}/pe_consumer_add.csl" \
-   "${SRC}/pe_consumer_gelu.csl" "${WORK}/"
-cp "${SRC}/collectives_2d_subrect/params.csl" \
-   "${SRC}/collectives_2d_subrect/pe.csl" \
-   "${SRC}/collectives_2d_subrect/ctrl_wavelet.csl" \
-   "${WORK}/collectives_2d_subrect/"
-
-cat >"${WORK}/manifest.json" <<EOF
-{
-  "kernel": "spatial_gemm_chained",
-  "launch": "main",
-  "P": ${P},
-  "Mt": ${Mt}, "Kt": ${Kt}, "Nt": ${Nt},
-  "block1_origin": [${Cb1}, ${Rb1}],
-  "block2_origin": [${Cb2}, ${Rb2}],
-  "consumer1": [${CONS1_X}, ${CONS1_Y}],
-  "consumer2": [${CONS2_X}, ${CONS2_Y}],
-  "fabric_dims": [${FABRIC_DIMS//,/, }],
-  "fabric_offsets": [${FABRIC_OFFSETS//,/, }]
-}
-EOF
-
-echo "[chained] step 1/2: compile CSL (cslc dims=${FABRIC_DIMS})"
+echo "[chained] step 3/4: compile CSL  params=${PARAMS}  dims=${FDIMS}"
 limactl shell "${VM}" -- bash -lc "cd '${REPO}' && python3 runtime/cerebrashlo/cslc_driver.py \
-  --source-dir '${WORK}' --top layout.csl --out out \
-  --arch wse3 --fabric-dims ${FABRIC_DIMS} --fabric-offsets ${FABRIC_OFFSETS} \
+  --source-dir '${CSL_DIR}' --top layout.csl --out out \
+  --arch wse3 --fabric-dims ${FDIMS} --fabric-offsets ${FOFF} \
   --params ${PARAMS} --channels 1"
 
-echo "[chained] step 2/2: run + verify"
+echo "[chained] step 4/4: run + verify  Y₂ = (A₁@B₁ + D₁)@B₂ + D₂"
 limactl shell "${VM}" -- bash -lc "cd '${REPO}' && cs_python examples/p2_two_gemms_chained/run_chained.py \
-  --artifact '${WORK}/out' --manifest '${WORK}/manifest.json'"
+  --artifact '${CSL_DIR}/out' --manifest '${CSL_DIR}/manifest.json'"
 
 echo "[chained] done."
