@@ -1908,13 +1908,16 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
   program.getBody().walk([&](RectOp r) { rects.push_back(r); });
   SmallVector<RelayoutOp> relayouts;
   program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
-  if (rects.size() != 4 || relayouts.size() != 3) {
-    program.emitOpError("composed spatial chain: expected 4 rects + 3 "
-                        "relayouts (gemm₁ → consumer₁ → gemm₂ → consumer₂)");
+  // N chained blocks => 2N rects + (2N-1) relayouts. N >= 2.
+  if (rects.size() < 4 || rects.size() % 2 != 0 ||
+      relayouts.size() != rects.size() - 1) {
+    program.emitOpError("composed spatial chain: expected 2N rects + 2N-1 "
+                        "relayouts with N>=2 (got ")
+        << rects.size() << " rects + " << relayouts.size() << " relayouts)";
     return failure();
   }
+  int N = static_cast<int>(rects.size() / 2);
 
-  // rect ordering: [P,P] gemm₁, [1,1] cons₁, [P,P] gemm₂, [1,1] cons₂.
   auto is11 = [](RectOp r) {
     auto s = r.getShape();
     return s.size() == 2 && s[0] == 1 && s[1] == 1;
@@ -1927,166 +1930,171 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
       *P_out = static_cast<int>(s[0]);
     return true;
   };
-  int P1 = 0, P2 = 0;
-  if (!isPxP(rects[0], &P1) || !is11(rects[1]) || !isPxP(rects[2], &P2) ||
-      !is11(rects[3])) {
-    program.emitOpError("composed spatial chain: rect shapes must be "
-                        "[P,P], [1,1], [P,P], [1,1]");
-    return failure();
-  }
-  if (P1 != P2) {
-    program.emitOpError("composed spatial chain: both gemm sub-blocks must "
-                        "share the same P (got ")
-        << P1 << " vs " << P2 << ")";
-    return failure();
-  }
-  int P = P1;
 
-  // Extract kernels + dists + collect for each rect.
-  KernelOp gK1, cK1, gK2, cK2;
-  SmallVector<DistOp> gDists1, cDists1, gDists2, cDists2;
-  CollectOp collectY;
-  rects[0].walk([&](Operation *op) {
-    if (auto k = dyn_cast<KernelOp>(op))
-      gK1 = k;
-    if (auto d = dyn_cast<DistOp>(op))
-      gDists1.push_back(d);
-  });
-  rects[1].walk([&](Operation *op) {
-    if (auto k = dyn_cast<KernelOp>(op))
-      cK1 = k;
-    if (auto d = dyn_cast<DistOp>(op))
-      cDists1.push_back(d);
-  });
-  rects[2].walk([&](Operation *op) {
-    if (auto k = dyn_cast<KernelOp>(op))
-      gK2 = k;
-    if (auto d = dyn_cast<DistOp>(op))
-      gDists2.push_back(d);
-  });
-  rects[3].walk([&](Operation *op) {
-    if (auto k = dyn_cast<KernelOp>(op))
-      cK2 = k;
-    if (auto d = dyn_cast<DistOp>(op))
-      cDists2.push_back(d);
-    if (auto c = dyn_cast<CollectOp>(op))
-      collectY = c;
-  });
-  if (!gK1 || !cK1 || !gK2 || !cK2 || !collectY) {
-    program.emitOpError("composed spatial chain: missing kernel / collect");
-    return failure();
-  }
-  if (gK1.getCallee() != "gemm" || gK2.getCallee() != "gemm") {
-    program.emitOpError("composed spatial chain: rect[0] and rect[2] must be "
-                        "@gemm");
-    return failure();
-  }
-  // Per-consumer kind dispatch — same six callees as emitComposedSpatial2Op.
-  // inter_out streaming is wired in every pe_consumer_*.csl as of task #26,
-  // so consumer 1 can be any of these; consumer 2 is the terminal stage
-  // (no inter_out) and accepts the same kinds.
-  auto consumerKindOf = [](StringRef callee, unsigned ndists,
-                           unsigned &outKind) -> bool {
-    if (callee == "add" && ndists == 1) {
-      outKind = 1;
-      return true;
-    }
-    if (callee == "gelu" && ndists == 0) {
-      outKind = 2;
-      return true;
-    }
-    if (callee == "mul" && ndists == 1) {
-      outKind = 3;
-      return true;
-    }
-    if (callee == "sub" && ndists == 1) {
-      outKind = 4;
-      return true;
-    }
-    if (callee == "div" && ndists == 1) {
-      outKind = 5;
-      return true;
-    }
-    if (callee == "rmsnorm" && ndists == 1) {
-      outKind = 6;
-      return true;
-    }
-    return false;
+  // Validate alternating [P,P] / [1,1] and extract the per-block pieces.
+  struct Block {
+    RectOp gemmRect;
+    RectOp consRect;
+    KernelOp gemmK;
+    KernelOp consK;
+    SmallVector<DistOp> gemmDists;
+    SmallVector<DistOp> consDists;
+    unsigned consKind = 0;
+    std::string Aname;       // host A name (block 0 only — others get A
+                             // from the inter route, name unused)
+    std::string Bname;
+    std::string Dname;       // empty if cons is @gelu
   };
-  unsigned kind1 = 0, kind2 = 0;
-  if (!consumerKindOf(cK1.getCallee(), cDists1.size(), kind1)) {
-    cK1.emitOpError("composed spatial chain: consumer₁ callee not supported "
-                    "(got ")
-        << cK1.getCallee() << " with " << cDists1.size() << " dist(s))";
-    return failure();
-  }
-  if (!consumerKindOf(cK2.getCallee(), cDists2.size(), kind2)) {
-    cK2.emitOpError("composed spatial chain: consumer₂ callee not supported "
-                    "(got ")
-        << cK2.getCallee() << " with " << cDists2.size() << " dist(s))";
-    return failure();
-  }
-  if (gDists1.size() != 2 || gDists2.size() != 1) {
-    program.emitOpError("composed spatial chain: dist counts must be "
-                        "gemm₁=2, gemm₂=1 (A2 from inter route)");
-    return failure();
-  }
-
-  // Validate shapes: each gemm result is f32 2-D shard[P,P]; M=K=N across
-  // the chain (block 2's K = block 1's N; both consumers have same M*N).
-  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
-  DTensorType a1 = dtOf(gK1.getInputs()[0]), b1 = dtOf(gK1.getInputs()[1]),
-              c1 = dtOf(gK1.getOutputs()[0]);
-  DTensorType a2 = dtOf(gK2.getInputs()[0]), b2 = dtOf(gK2.getInputs()[1]),
-              c2 = dtOf(gK2.getOutputs()[0]);
-  for (DTensorType t : {a1, b1, c1, a2, b2, c2}) {
-    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
-        blockShardFactor(t) != P) {
-      program.emitOpError("composed spatial chain: gemm operands must be "
-                          "f32 2-D dtensors with shard[P,P] layout");
+  SmallVector<Block, 4> blocks(N);
+  int P = 0;
+  for (int i = 0; i < N; ++i) {
+    int Pi = 0;
+    if (!isPxP(rects[2 * i], &Pi) || !is11(rects[2 * i + 1])) {
+      program.emitOpError("composed spatial chain: rect pair ")
+          << i << " must be [P,P] gemm + [1,1] consumer";
+      return failure();
+    }
+    if (P == 0)
+      P = Pi;
+    else if (Pi != P) {
+      program.emitOpError("composed spatial chain: all gemm sub-blocks must "
+                          "share the same P (got ")
+          << Pi << " vs " << P << " at pair " << i << ")";
+      return failure();
+    }
+    blocks[i].gemmRect = rects[2 * i];
+    blocks[i].consRect = rects[2 * i + 1];
+    blocks[i].gemmRect.walk([&](Operation *op) {
+      if (auto k = dyn_cast<KernelOp>(op))
+        blocks[i].gemmK = k;
+      if (auto d = dyn_cast<DistOp>(op))
+        blocks[i].gemmDists.push_back(d);
+    });
+    blocks[i].consRect.walk([&](Operation *op) {
+      if (auto k = dyn_cast<KernelOp>(op))
+        blocks[i].consK = k;
+      if (auto d = dyn_cast<DistOp>(op))
+        blocks[i].consDists.push_back(d);
+    });
+    if (!blocks[i].gemmK || !blocks[i].consK ||
+        blocks[i].gemmK.getCallee() != "gemm") {
+      program.emitOpError("composed spatial chain: pair ")
+          << i << " malformed (need @gemm + consumer kernel)";
       return failure();
     }
   }
-  int64_t M = a1.getShape()[0], K_dim = a1.getShape()[1], N = b1.getShape()[1];
-  // Block 2: A2 has shape [M, N] (= block 1's output), B2 [N, P_out].
-  // For the MVP we require the chain to be square (M=K=N=output of block 2)
-  // so the same layout dimensions work for both blocks.
-  if (a2.getShape()[0] != M || a2.getShape()[1] != N ||
-      b2.getShape()[0] != N || c2.getShape()[0] != M ||
-      b2.getShape()[1] != N || c2.getShape()[1] != N) {
-    program.emitOpError("composed spatial chain MVP: all dimensions must be "
-                        "equal (square chain, M=K=N across both blocks)");
+  // The terminal consumer carries the program output.
+  CollectOp collectY;
+  blocks[N - 1].consRect.walk([&](CollectOp c) { collectY = c; });
+  if (!collectY) {
+    program.emitOpError("composed spatial chain: terminal consumer must "
+                        "fabric.collect the program output");
     return failure();
   }
-  if (M % P || K_dim % P || N % P) {
-    program.emitOpError("composed spatial chain: M / K / N must divide P");
-    return failure();
-  }
-  int64_t Mt = M / P, Kt = K_dim / P, Nt = N / P;
 
-  // Name mapping. D1 / D2 are absent when the respective consumer is @gelu
-  // (no host operand); rmsnorm's host operand is `gamma`, a 1-D length-N
-  // vector laid out row-major (not the M*N snake the elementwise consumers
-  // take). The host runner reads device_name + tiling to figure each one
-  // out.
-  std::string A1name = gDists1[0].getName().str();
-  std::string B1name = gDists1[1].getName().str();
-  std::string D1name = cDists1.empty() ? std::string{} : cDists1[0].getName().str();
-  std::string B2name = gDists2[0].getName().str();
-  std::string D2name = cDists2.empty() ? std::string{} : cDists2[0].getName().str();
+  // Per-consumer kind dispatch (same six callees as emitComposedSpatial2Op).
+  auto consumerKindOf = [](StringRef callee, unsigned ndists,
+                           unsigned &outKind) -> bool {
+    if (callee == "add" && ndists == 1) { outKind = 1; return true; }
+    if (callee == "gelu" && ndists == 0) { outKind = 2; return true; }
+    if (callee == "mul" && ndists == 1) { outKind = 3; return true; }
+    if (callee == "sub" && ndists == 1) { outKind = 4; return true; }
+    if (callee == "div" && ndists == 1) { outKind = 5; return true; }
+    if (callee == "rmsnorm" && ndists == 1) { outKind = 6; return true; }
+    return false;
+  };
+  for (int i = 0; i < N; ++i) {
+    if (!consumerKindOf(blocks[i].consK.getCallee(),
+                        blocks[i].consDists.size(), blocks[i].consKind)) {
+      blocks[i].consK.emitOpError("composed spatial chain: consumer ")
+          << i << " callee not supported (got " << blocks[i].consK.getCallee()
+          << " with " << blocks[i].consDists.size() << " dist(s))";
+      return failure();
+    }
+  }
+  // MVP: all intermediate consumers (0..N-2) must share the same kind so a
+  // single `consumer1_kind` layout slot represents them. Terminal consumer
+  // is independent.
+  for (int i = 1; i < N - 1; ++i) {
+    if (blocks[i].consKind != blocks[0].consKind) {
+      blocks[i].consK.emitOpError(
+          "composed spatial chain MVP: intermediate consumers must all "
+          "share the same kind (per-position distinct kinds queued as a "
+          "follow-up)");
+      return failure();
+    }
+  }
+
+  // Dist counts: block 0 has 2 gemm dists (A0, B0); blocks 1..N-1 have 1
+  // (B_k only — A_k arrives on the inter route).
+  if (blocks[0].gemmDists.size() != 2) {
+    blocks[0].gemmK.emitOpError("composed spatial chain: gemm₀ must have 2 "
+                                "host dists (A, B)");
+    return failure();
+  }
+  for (int i = 1; i < N; ++i) {
+    if (blocks[i].gemmDists.size() != 1) {
+      blocks[i].gemmK.emitOpError("composed spatial chain: gemm")
+          << i << " must have exactly 1 host dist (B; A from inter route)";
+      return failure();
+    }
+  }
+
+  // Validate shapes — square chain (M=K=N across all blocks).
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType a0 = dtOf(blocks[0].gemmK.getInputs()[0]);
+  if (!a0 || a0.getShape().size() != 2) {
+    program.emitOpError("composed spatial chain: gemm₀ A must be 2-D");
+    return failure();
+  }
+  int64_t M = a0.getShape()[0], K_dim = a0.getShape()[1];
+  for (int i = 0; i < N; ++i) {
+    DTensorType ai = dtOf(blocks[i].gemmK.getInputs()[0]);
+    DTensorType bi = dtOf(blocks[i].gemmK.getInputs()[1]);
+    DTensorType ci = dtOf(blocks[i].gemmK.getOutputs()[0]);
+    for (DTensorType t : {ai, bi, ci}) {
+      if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
+          blockShardFactor(t) != P) {
+        blocks[i].gemmK.emitOpError("composed spatial chain: gemm operands "
+                                    "must be f32 2-D dtensors with "
+                                    "shard[P,P] layout");
+        return failure();
+      }
+    }
+    if (ai.getShape()[0] != M || ai.getShape()[1] != K_dim ||
+        bi.getShape()[0] != K_dim || bi.getShape()[1] != K_dim ||
+        ci.getShape()[0] != M || ci.getShape()[1] != K_dim) {
+      blocks[i].gemmK.emitOpError("composed spatial chain MVP: all blocks "
+                                  "must be M=K=N=") << K_dim;
+      return failure();
+    }
+  }
+  if (M % P || K_dim % P) {
+    program.emitOpError("composed spatial chain: M / K must divide P");
+    return failure();
+  }
+  int64_t N_dim = K_dim;  // square chain
+  int64_t Mt = M / P, Kt = K_dim / P, Nt = N_dim / P;
+
+  // Name mapping per block.
+  blocks[0].Aname = blocks[0].gemmDists[0].getName().str();
+  blocks[0].Bname = blocks[0].gemmDists[1].getName().str();
+  for (int i = 1; i < N; ++i)
+    blocks[i].Bname = blocks[i].gemmDists[0].getName().str();
+  for (int i = 0; i < N; ++i)
+    blocks[i].Dname = blocks[i].consDists.empty()
+                          ? std::string{}
+                          : blocks[i].consDists[0].getName().str();
   std::string Yname = collectY.getName().str();
 
-  // Placement mirrors examples/p2_two_gemms_chained/run.sh — block 1 at
-  // (1, 0), consumer 1 at (0, 0), block 2 directly below with 1-row gap
-  // (so its snake-0 is at (1, P+1)), consumer 2 at (1, P) (north of
-  // block 2 snake-0). Inter-block route runs south down column 0 from
-  // (0, 0) and bends east into (1, P+1).
+  // Placement: block i at (Cb1, Rb1 + i*(P+1)); cons[0] at (Cb1-1, Rb1)
+  // (west); cons[i>=1] at (Cb1, Rb_i - 1) (north).
   int Cb1 = 1, Rb1 = 0;
-  int Cb2 = Cb1, Rb2 = Rb1 + P + 1;
-  int cons1Col = Cb1 - 1, cons1Row = Rb1;
-  int cons2Col = Cb1, cons2Row = Rb1 + P;
-  int W = Cb1 + P + 1;          // block + 1-column margin
-  int Hgrid = Rb1 + 2 * P + 2;  // block 1 + gap + block 2 + margin
+  auto blockRow = [&](int i) { return Rb1 + i * (P + 1); };
+  auto consCol = [&](int i) { return i == 0 ? Cb1 - 1 : Cb1; };
+  auto consRow = [&](int i) { return i == 0 ? Rb1 : blockRow(i) - 1; };
+  int W = Cb1 + P + 1;
+  int Hgrid = Rb1 + N * (P + 1) + 1;  // N blocks + N-1 gaps + 1 margin
 
   EmitResult result;
   result.layoutCsl = kSpatialGemmSubrectLayoutChainedCsl;
@@ -2107,8 +2115,6 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
       {"collectives_2d_subrect/ctrl_wavelet.csl",
        kSpatialGemmSubrectC2dCtrlCsl},
   };
-  // Helper: emit one input record. rmsnorm's host operand is a length-N
-  // 1-D `gamma`; everything else is an M*N `D` in snake order.
   auto emitDistInput = [&](llvm::raw_string_ostream &os, StringRef name,
                            unsigned kind, int peCol, int peRow) {
     bool isRms = kind == 6;
@@ -2116,12 +2122,15 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
     const char *tile = isRms ? "row_major" : "snake";
     os << "    { \"name\": \"" << name << "\", \"shape\": [";
     if (isRms)
-      os << N;
+      os << N_dim;
     else
-      os << M << ", " << N;
-    os << "], \"dtype\": \"f32\", \"device_name\": \"" << dev << "\", \"pe\": ["
-       << peCol << ", " << peRow << "], \"tiling\": \"" << tile << "\" }";
+      os << M << ", " << N_dim;
+    os << "], \"dtype\": \"f32\", \"device_name\": \"" << dev
+       << "\", \"pe\": [" << peCol << ", " << peRow << "], \"tiling\": \""
+       << tile << "\" }";
   };
+  unsigned innerKind = blocks[0].consKind;
+  unsigned termKind  = blocks[N - 1].consKind;
   {
     llvm::raw_string_ostream os(result.manifestJson);
     os << "{\n"
@@ -2131,42 +2140,56 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
        << "  \"P\": " << P << ",\n"
        << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt
        << ",\n"
-       << "  \"block1_origin\": [" << Cb1 << ", " << Rb1 << "],\n"
-       << "  \"block2_origin\": [" << Cb2 << ", " << Rb2 << "],\n"
-       << "  \"consumer1\": [" << cons1Col << ", " << cons1Row << "],\n"
-       << "  \"consumer2\": [" << cons2Col << ", " << cons2Row << "],\n"
+       << "  \"num_chained_blocks\": " << N << ",\n"
+       << "  \"block_origins\": [";
+    for (int i = 0; i < N; ++i)
+      os << (i ? ", " : "") << "[" << Cb1 << ", " << blockRow(i) << "]";
+    os << "],\n"
+       << "  \"consumers\": [";
+    for (int i = 0; i < N; ++i)
+      os << (i ? ", " : "") << "[" << consCol(i) << ", " << consRow(i) << "]";
+    os << "],\n"
+       // Back-compat aliases for the existing run_chained.py runner: it
+       // reads block1_origin / block2_origin / consumer1 / consumer2 in
+       // the N=2 case (these match block_origins[0..1] / consumers[0..1]).
+       << "  \"block1_origin\": [" << Cb1 << ", " << blockRow(0) << "],\n"
+       << "  \"block2_origin\": [" << Cb1 << ", " << blockRow(N >= 2 ? 1 : 0)
+       << "],\n"
+       << "  \"consumer1\": [" << consCol(0) << ", " << consRow(0) << "],\n"
+       << "  \"consumer2\": [" << consCol(N >= 2 ? 1 : 0) << ", "
+       << consRow(N >= 2 ? 1 : 0) << "],\n"
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb1:" << Cb1
        << ",Rb1:" << Rb1 << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
-       << ",Nt:" << Nt << ",consumer1_kind:" << kind1
-       << ",consumer2_kind:" << kind2 << "\",\n"
+       << ",Nt:" << Nt << ",num_chained_blocks:" << N
+       << ",consumer1_kind:" << innerKind
+       << ",consumer2_kind:" << termKind << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
        << "  \"inputs\": [\n"
-       << "    { \"name\": \"" << A1name << "\", \"shape\": [" << M << ", "
-       << K_dim
-       << "], \"dtype\": \"f32\", \"device_name\": \"A\", \"pe\": [" << Cb1
-       << ", " << Rb1 << "], \"tiling\": \"cliff\" },\n"
-       << "    { \"name\": \"" << B1name << "\", \"shape\": [" << K_dim << ", "
-       << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
-       << Cb1 << ", " << Rb1 << "], \"tiling\": \"cliff\" }";
-    if (kind1 != 2) {
-      os << ",\n";
-      emitDistInput(os, D1name, kind1, cons1Col, cons1Row);
-    }
-    os << ",\n"
-       << "    { \"name\": \"" << B2name << "\", \"shape\": [" << N << ", "
-       << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
-       << Cb2 << ", " << Rb2 << "], \"tiling\": \"cliff\" }";
-    if (kind2 != 2) {
-      os << ",\n";
-      emitDistInput(os, D2name, kind2, cons2Col, cons2Row);
+       << "    { \"name\": \"" << blocks[0].Aname << "\", \"shape\": [" << M
+       << ", " << K_dim << "], \"dtype\": \"f32\", \"device_name\": \"A\", "
+       << "\"pe\": [" << Cb1 << ", " << blockRow(0)
+       << "], \"tiling\": \"cliff\" }";
+    // B for every block; D for every consumer that has one.
+    for (int i = 0; i < N; ++i) {
+      os << ",\n"
+         << "    { \"name\": \"" << blocks[i].Bname << "\", \"shape\": ["
+         << K_dim << ", " << N_dim
+         << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": [" << Cb1
+         << ", " << blockRow(i) << "], \"tiling\": \"cliff\" }";
+      if (blocks[i].consKind != 2) {
+        os << ",\n";
+        emitDistInput(os, blocks[i].Dname, blocks[i].consKind, consCol(i),
+                      consRow(i));
+      }
     }
     os << "\n  ],\n"
        << "  \"outputs\": [\n"
-       << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", " << N
-       << "], \"dtype\": \"f32\", \"device_name\": \"Y\", \"pe\": ["
-       << cons2Col << ", " << cons2Row << "], \"tiling\": \"snake\" }\n"
+       << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", "
+       << N_dim << "], \"dtype\": \"f32\", \"device_name\": \"Y\", \"pe\": ["
+       << consCol(N - 1) << ", " << consRow(N - 1)
+       << "], \"tiling\": \"snake\" }\n"
        << "  ]\n}\n";
   }
   {
@@ -2174,11 +2197,13 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
     os << "{\n  \"entries\": [\n"
        << "    { \"file\": \"pe.csl\", \"line\": 1, "
        << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
-       << jsonEscape(locStr(gK1)) << "\", \"detail\": \""
-       << "spatial_gemm_subrect_chained " << P << "x" << P << " @ block1("
-       << Cb1 << "," << Rb1 << ") → cons1(" << cons1Col << "," << cons1Row
-       << ") → inter-route → block2(" << Cb2 << "," << Rb2 << ") → cons2("
-       << cons2Col << "," << cons2Row << ")\" }\n  ]\n}\n";
+       << jsonEscape(locStr(blocks[0].gemmK)) << "\", \"detail\": \""
+       << "spatial_gemm_subrect_chained N=" << N << " " << P << "x" << P;
+    for (int i = 0; i < N; ++i)
+      os << (i == 0 ? " @ " : " → ") << "block" << i << "(" << Cb1 << ","
+         << blockRow(i) << ")→cons" << i << "(" << consCol(i) << ","
+         << consRow(i) << ")";
+    os << "\" }\n  ]\n}\n";
   }
   return result;
 }
@@ -6921,12 +6946,17 @@ FailureOr<EwiseSpec> matchEwiseSingle(ProgramOp program) {
       kernel = k;
   if (!kernel) return failure();
 
+  // Accept both StableHLO long names (multiply/subtract/divide) and the
+  // Fabric composer's short names (mul/sub/div). The CerebrasStableHLO
+  // import side now emits short names to keep multi-rect chains
+  // accepted by the composer's allow-list, but hand-written lit tests
+  // sometimes use the StableHLO long form.
   EwiseSpec spec;
   spec.op = kernel.getCallee().str();
   if (spec.op == "add")        spec.opSymbol = "+";
-  else if (spec.op == "multiply") spec.opSymbol = "*";
-  else if (spec.op == "subtract") spec.opSymbol = "-";
-  else if (spec.op == "divide")   spec.opSymbol = "/";
+  else if (spec.op == "multiply" || spec.op == "mul") spec.opSymbol = "*";
+  else if (spec.op == "subtract" || spec.op == "sub") spec.opSymbol = "-";
+  else if (spec.op == "divide"   || spec.op == "div") spec.opSymbol = "/";
   // maximum / minimum are handled as a per-element conditional below
   // because CSL doesn't have an infix operator for them.
   else if (spec.op == "maximum") spec.opSymbol = "max";
@@ -7137,13 +7167,14 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         return emitComposedSpatial2Op(program);
     }
     // Slice 2b.3 chained (DESIGN.md §17.5): the transformer FFN pattern.
-    // 4 rects + 3 relayouts where the chain is gemm₁→consumer₁→gemm₂→
-    // consumer₂; rect[2]'s gemm has only one host dist because its A
-    // operand arrives on-fabric from rect[1]'s consumer via the middle
-    // relayout (unsharded → shard[P,P]). Both consumers can be any of
-    // the six wired kinds (add/gelu/mul/sub/div/rmsnorm); inter_out
-    // streaming on consumer 1 is wired in every pe_consumer_*.csl.
-    if (rects.size() == 4 && relayouts.size() == 3) {
+    // 2N rects + (2N-1) relayouts, N>=2, alternating [P,P] gemm and
+    // [1,1] consumer. Block 0's gemm has 2 host dists; blocks 1..N-1
+    // each have 1 (A arrives via the inter route from the previous
+    // consumer). The two-relayout-direction signature (shard↔unsharded
+    // interleaved per stage) distinguishes the chained from the
+    // K-parallel pattern (parallel has only shard→unsharded relayouts).
+    if (rects.size() >= 4 && rects.size() % 2 == 0 &&
+        relayouts.size() == rects.size() - 1) {
       auto isSquarePxP = [](RectOp r) {
         auto s = r.getShape();
         return s.size() == 2 && s[0] > 1 && s[0] == s[1];
@@ -7156,19 +7187,21 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         return c == "add" || c == "gelu" || c == "mul" || c == "sub" ||
                c == "div" || c == "rmsnorm";
       };
-      if (isSquarePxP(rects[0]) && is11ch(rects[1]) &&
-          isSquarePxP(rects[2]) && is11ch(rects[3])) {
-        KernelOp g1, c1, g2, c2;
-        rects[0].walk([&](KernelOp k) { g1 = k; });
-        rects[1].walk([&](KernelOp k) { c1 = k; });
-        rects[2].walk([&](KernelOp k) { g2 = k; });
-        rects[3].walk([&](KernelOp k) { c2 = k; });
-        if (g1 && c1 && g2 && c2 && g1.getCallee() == "gemm" &&
-            g2.getCallee() == "gemm" &&
-            isSupportedConsumer(c1.getCallee()) &&
-            isSupportedConsumer(c2.getCallee()))
-          return emitComposedSpatialChain(program);
+      bool chainOk = true;
+      for (size_t i = 0; i + 1 < rects.size() && chainOk; i += 2) {
+        if (!isSquarePxP(rects[i]) || !is11ch(rects[i + 1])) {
+          chainOk = false;
+          break;
+        }
+        KernelOp g, c;
+        rects[i].walk([&](KernelOp k) { g = k; });
+        rects[i + 1].walk([&](KernelOp k) { c = k; });
+        if (!g || !c || g.getCallee() != "gemm" ||
+            !isSupportedConsumer(c.getCallee()))
+          chainOk = false;
       }
+      if (chainOk)
+        return emitComposedSpatialChain(program);
     }
     // Slice 2b.3 multi-block (DESIGN.md §17.5): N parallel
     // `[P,P] gemm + relayout + [1,1] consumer` chains (N = 2..4) —
