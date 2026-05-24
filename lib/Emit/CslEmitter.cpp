@@ -1454,10 +1454,15 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
   } else if (consumerCallee == "div" && addDists.size() == 1) {
     consumerKind = 5;
     wantDists = 1;
+  } else if (consumerCallee == "rmsnorm" && addDists.size() == 1) {
+    // rmsnorm's host dist is `gamma`, a 1-D vector of length N (not M*N
+    // like the elementwise consumers).
+    consumerKind = 6;
+    wantDists = 1;
   } else {
-    addK.emitOpError("composed spatial 2-op: only @add/@mul/@sub/@div "
-                     "(with 1 host dist) or @gelu (no host dist) is wired "
-                     "today; got ")
+    addK.emitOpError("composed spatial 2-op: only @add/@mul/@sub/@div/"
+                     "@rmsnorm (with 1 host dist) or @gelu (no host dist) "
+                     "is wired today; got ")
         << consumerCallee << " with " << addDists.size() << " dist(s)";
     return failure();
   }
@@ -1524,6 +1529,7 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
       {"pe_consumer_mul.csl",                     kSpatialGemmSubrectConsumerMulCsl},
       {"pe_consumer_sub.csl",                     kSpatialGemmSubrectConsumerSubCsl},
       {"pe_consumer_div.csl",                     kSpatialGemmSubrectConsumerDivCsl},
+      {"pe_consumer_rmsnorm.csl",                 kSpatialGemmSubrectConsumerRmsCsl},
       {"my_broadcast.csl",                        kSpatialGemmSubrectMyBroadcastCsl},
       // c2d/params.csl is still used by layout.csl for the DimParams
       // struct shape; the rest of the vendor fork is no longer imported
@@ -1561,11 +1567,21 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
        << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
        << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
     if (wantDists > 0) {
-      os << ",\n"
-         << "    { \"name\": \"" << addD << "\", \"shape\": [" << M << ", "
-         << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", "
+      // rmsnorm's host dist is `gamma`, a length-N 1-D vector laid out
+      // row-major (no snake reorder — gamma broadcasts across rows). Every
+      // other consumer takes a host operand `D` shaped like Y and pre-
+      // ordered into the snake layout the route delivers C in.
+      bool isRms = consumerKind == 6;
+      const char *dev = isRms ? "gamma" : "D";
+      const char *tile = isRms ? "row_major" : "snake";
+      os << ",\n    { \"name\": \"" << addD << "\", \"shape\": [";
+      if (isRms)
+        os << N;
+      else
+        os << M << ", " << N;
+      os << "], \"dtype\": \"f32\", \"device_name\": \"" << dev << "\", "
          << "\"pe\": [" << consumerCol << ", " << consumerRow
-         << "], \"tiling\": \"snake\" }";
+         << "], \"tiling\": \"" << tile << "\" }";
     }
     os << "\n  ],\n"
        << "  \"outputs\": [\n"
@@ -6107,7 +6123,7 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       if (gK && aK && gK.getCallee() == "gemm" &&
           (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
            aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
-           aK.getCallee() == "div"))
+           aK.getCallee() == "div" || aK.getCallee() == "rmsnorm"))
         return emitComposedSpatial2Op(program);
     }
     relayouts[0].emitOpError("CSL emitter: this fabric.relayout placement is "

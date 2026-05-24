@@ -31,6 +31,7 @@ function(embed_subrect_template)
   file(READ ${_DIR}/pe_consumer_mul.csl                     _CONSUMER_MUL)
   file(READ ${_DIR}/pe_consumer_sub.csl                     _CONSUMER_SUB)
   file(READ ${_DIR}/pe_consumer_div.csl                     _CONSUMER_DIV)
+  file(READ ${_DIR}/pe_consumer_rmsnorm.csl                 _CONSUMER_RMS)
   file(READ ${_DIR}/my_broadcast.csl                        _MY_BCAST)
   file(READ ${_DIR}/collectives_2d_subrect/params.csl       _C2D_PARAMS)
   file(READ ${_DIR}/collectives_2d_subrect/pe.csl           _C2D_PE)
@@ -48,6 +49,7 @@ function(embed_subrect_template)
 "static const char *kSpatialGemmSubrectConsumerMulCsl  = R\"CSLTEMPLATE(${_CONSUMER_MUL})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectConsumerSubCsl  = R\"CSLTEMPLATE(${_CONSUMER_SUB})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectConsumerDivCsl  = R\"CSLTEMPLATE(${_CONSUMER_DIV})CSLTEMPLATE\";\n"
+"static const char *kSpatialGemmSubrectConsumerRmsCsl  = R\"CSLTEMPLATE(${_CONSUMER_RMS})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectMyBroadcastCsl  = R\"CSLTEMPLATE(${_MY_BCAST})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectC2dParamsCsl = R\"CSLTEMPLATE(${_C2D_PARAMS})CSLTEMPLATE\";\n"
 "static const char *kSpatialGemmSubrectC2dPeCsl     = R\"CSLTEMPLATE(${_C2D_PE})CSLTEMPLATE\";\n"

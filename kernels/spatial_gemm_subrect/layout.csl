@@ -45,6 +45,8 @@ param consumer_row:     u16 = 0;
 //   3 -> pe_consumer_mul.csl   (Y = C_in * D, host-supplied D)
 //   4 -> pe_consumer_sub.csl   (Y = C_in - D, host-supplied D)
 //   5 -> pe_consumer_div.csl   (Y = C_in / D, host-supplied D)
+//   6 -> pe_consumer_rmsnorm.csl (Y = C_in * gamma / sqrt(mean(C_in^2)+eps),
+//                                 host-supplied 1-D gamma of length N)
 param consumer_kind:    u16 = 0;
 // Slice 2c follow-on: when streaming > 0 the gather sends slab-by-slab so
 // no PE holds the full M*N — gather_buf shrinks to a single SLAB on every
@@ -206,6 +208,15 @@ layout {
             .route_color = @get_color(route_color_id),
             .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
           });
+        } else if (consumer_kind == 6) {
+          // rmsnorm needs P/Mt/Nt to walk the snake layout when doing the
+          // per-row reduction; the other consumers don't care about it.
+          @set_tile_code(fx, fy, "pe_consumer_rmsnorm.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .P = P, .Mt = Mt, .Nt = Nt,
+          });
         } else {
           @set_tile_code(fx, fy, "pe_consumer.csl", .{
             .memcpy_params = memcpy_params_filler,
@@ -252,5 +263,7 @@ layout {
   @export_name("C_in", [*]f32, true);
   @export_name("D",    [*]f32, true);
   @export_name("Y",    [*]f32, true);
+  // Slice 2d: pe_consumer_rmsnorm.csl exports gamma.
+  @export_name("gamma", [*]f32, true);
   @export_name("main", fn()void);
 }

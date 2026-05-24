@@ -1,0 +1,101 @@
+// CerebrasHLO sub-rect consumer @rmsnorm (DESIGN.md §17.5 slice 2d).
+//
+// Receives the gathered gemm output `C_in` (snake-ordered slabs from the
+// sub-rect) on `route_color`, plus a host-supplied 1-D `gamma` of length
+// N, and computes `Y[r, j] = C_in[r, j] * gamma[j] / sqrt(mean(C_in[r,:]^2)
+// + eps)` in place. `Y` is exported as an alias of `C_in` so the host
+// runner is unchanged from the other consumers.
+//
+// Index math: snake position k maps to (block_col, block_row) where
+//   block_row = k / P
+//   block_col = (block_row even) ? (k % P) : (P - 1 - (k % P))
+// Each slab is stored column-major inside its (Mt, Nt) block, so element
+// (local_row, local_col) of block (block_row, block_col) lives at
+//   C_in[k * SLAB + local_col * Mt + local_row]   where SLAB = Mt * Nt.
+//
+// Row r of the full M*N matrix sits at block_row = r/Mt, local_row = r%Mt,
+// spread across P slabs. The two passes (sum_sq then scale) walk those
+// P slabs by block_col 0..P-1 (forward order) and use the parity to pick
+// the snake index k.
+
+param memcpy_params;
+param route_color: color;
+param ext:         i32;  // element count of the routed tensor (= M*N)
+// SUMMA grid + tile dimensions, so the consumer can walk the snake layout
+// without redoing the discovery from `ext` alone.
+param P:  u16;
+param Mt: u16;
+param Nt: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+const route_iq      = @get_input_queue(7);
+const route_done_id: local_task_id = @get_local_task_id(10);
+
+const N_VAL: u16 = P * Nt;            // total columns
+const M_VAL: u16 = P * Mt;            // total rows
+const SLAB:  u16 = Mt * Nt;           // per-PE block size
+
+// Buffers: C_in is the route receive target and (after the kernel) holds
+// the snake-ordered Y. gamma is host-supplied (length N).
+var C_in  = @zeros([ext]f32);
+var gamma = @zeros([N_VAL]f32);
+
+var C_in_ptr:  [*]f32 = &C_in;
+var gamma_ptr: [*]f32 = &gamma;
+
+const eps: f32 = 1.0e-5;
+
+fn main() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = ext, .input_queue = route_iq });
+  @fmovs(m, f, .{ .async = true, .activate = route_done_id });
+}
+
+// Once C_in has arrived: rmsnorm in place. Two passes per row — one to
+// accumulate sum_sq, one to write the scaled result. We walk the snake
+// position k = block_row*P + (even_row ? block_col : P-1-block_col), so
+// every row's data is touched in column order without an extra reorder.
+task route_done() void {
+  const N_f: f32 = @as(f32, N_VAL);
+  for (@range(u16, M_VAL)) |r| {
+    const block_row: u16 = r / Mt;
+    const local_row: u16 = r % Mt;
+    const even_row:  bool = (block_row & 1) == 0;
+
+    var sum_sq: f32 = 0.0;
+    for (@range(u16, P)) |bc| {
+      const k: u16 = if (even_row) block_row * P + bc
+                     else block_row * P + (P - 1 - bc);
+      const slab_off: u16 = k * SLAB;
+      for (@range(u16, Nt)) |j| {
+        const x: f32 = C_in[slab_off + j * Mt + local_row];
+        sum_sq += x * x;
+      }
+    }
+    const inv_rms: f32 = 1.0 / math.sqrt(sum_sq / N_f + eps);
+
+    for (@range(u16, P)) |bc| {
+      const k: u16 = if (even_row) block_row * P + bc
+                     else block_row * P + (P - 1 - bc);
+      const slab_off: u16 = k * SLAB;
+      const gamma_col_off: u16 = bc * Nt;
+      for (@range(u16, Nt)) |j| {
+        const idx: u16 = slab_off + j * Mt + local_row;
+        C_in[idx] = C_in[idx] * inv_rms * gamma[gamma_col_off + j];
+      }
+    }
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(route_done, route_done_id);
+  @initialize_queue(route_iq, .{ .color = route_color });
+  @export_symbol(C_in_ptr,  "C_in");
+  // Alias: C_in holds the post-rmsnorm result; the host reads it as "Y".
+  @export_symbol(C_in_ptr,  "Y");
+  @export_symbol(gamma_ptr, "gamma");
+  @export_symbol(main);
+}
