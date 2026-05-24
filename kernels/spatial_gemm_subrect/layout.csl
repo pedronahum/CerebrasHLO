@@ -81,6 +81,13 @@ layout {
                                 else @get_color(0);
       const send_color: color = if (snake_pos > 0) @get_color(6 + snake_pos - 1)
                                 else @get_color(0);
+      // Per-PE gather_buf size: PE k only ever holds (P*P - k) slabs (its
+      // own + the recv_ext / P*P-1-k slabs forwarded along the chain).
+      // When gather == 0 this whole buffer is unused; allocate a 1-element
+      // stub to keep the comptime const positive.
+      const slab_pe: u16 = @as(u16, Mt) * @as(u16, Nt);
+      const buf_pe:  u16 = if (gather > 0) (P * P - snake_pos) * slab_pe
+                           else @as(u16, 1);
       // Slice 2c.2: only snake-0 binds the outgoing route queue. The other
       // PEs get a harmless placeholder; their `route_out` is also forced to
       // 0 so the queue isn't initialised on them either.
@@ -102,6 +109,7 @@ layout {
         .route_out = route_out_pe,
         .route_color = route_color_pe,
         .route_ext = route_ext_pe,
+        .gather_buf_size = buf_pe,
       });
     }
   }

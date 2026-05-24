@@ -88,13 +88,20 @@ var ptr_C : [*]f32 = &C_tile;
 var A_buffer = @zeros([Mt*Kt]f32);
 var B_buffer = @zeros([Kt*Nt]f32);
 
-// Slice 2c: gather workspace. PE k holds its own C_tile (Mt*Nt) at offset
+// Slice 2c: gather workspace. PE k stages its own C_tile (Mt*Nt) at offset
 // 0..Mt*Nt and appends each forwarded tail at offset Mt*Nt+. PE 0 ends
-// with the whole M*N tensor (= P*P*Mt*Nt). Every PE sizes it to the full
-// length so a single comptime constant suffices — PE memory ~46 KB, so
-// P*P*Mt*Nt*4 must stay under that (P=4 with Mt=Nt=16 gives 16 KB).
-const TOTAL: u16 = P * P * @as(u16, Mt) * @as(u16, Nt);
-var gather_buf = @zeros([TOTAL]f32);
+// with the whole M*N tensor (= P*P*Mt*Nt); PE k generally only ever holds
+// (P*P - k)*Mt*Nt — its own slab plus the tail it received from snake-k+1.
+//
+// `gather_buf_size` is supplied per-PE by layout.csl: it equals
+// (P*P - snake_pos)*Mt*Nt for sub-block PEs when gather > 0, and a small
+// placeholder (1 here, set by layout) when gather == 0 or for PEs outside
+// the sub-block. Right-sizing matters because every PE in the sub-block
+// gets its own ELF — sharing one big size would push intermediate PEs
+// past the PE memory budget for larger M (the M=K=N=64 / P=4 ceiling
+// flagged in cerebrashlo-perf-next.md).
+param gather_buf_size: u16 = 1;
+var gather_buf = @zeros([gather_buf_size]f32);
 var gather_buf_ptr: [*]f32 = &gather_buf;
 
 const SLAB: i32 = @as(i32, Mt) * @as(i32, Nt);
