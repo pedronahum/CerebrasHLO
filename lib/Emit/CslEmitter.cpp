@@ -7154,7 +7154,13 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
 
   UnarySpec spec;
   spec.op = kernel.getCallee().str();
-  if (spec.op != "gelu") return failure();
+  if (spec.op != "gelu" && spec.op != "softmax") return failure();
+  // @softmax operates row-wise so it needs a 2-D operand; @gelu is
+  // shape-agnostic (the kernel flattens to a 1-D buffer).
+  if (spec.op == "softmax") {
+    auto t = dyn_cast<DTensorType>(kernel.getInputs()[0].getType());
+    if (!t || t.getShape().size() != 2) return failure();
+  }
   if (kernel.getInputs().size() != 1 || kernel.getOutputs().size() != 1)
     return failure();
   auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
@@ -7193,11 +7199,18 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
   for (int64_t d : spec.shape) N *= d;
   const std::string &X = spec.x.name, &Y = spec.y.name;
 
-  os << "// CerebrasHLO single-rect @" << spec.op << " — generated.\n"
-     << "// y[i] = gelu_tanh(x[i]),  N = " << N << "\n"
-     << "// gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * "
-        "(x + 0.044715 * x^3)))\n\n"
-     << "param memcpy_params;\n\n"
+  os << "// CerebrasHLO single-rect @" << spec.op << " — generated.\n";
+  if (spec.op == "gelu") {
+    os << "// y[i] = gelu_tanh(x[i]),  N = " << N << "\n"
+       << "// gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * "
+          "(x + 0.044715 * x^3)))\n\n";
+  } else {
+    int64_t rows = spec.shape[0], cols = spec.shape[1];
+    os << "// y[r, c] = exp(x[r, c] - max(x[r])) / sum(exp(x[r] - max(x[r])))\n"
+       << "// shape = [" << rows << ", " << cols
+       << "] — softmax along the last axis\n\n";
+  }
+  os << "param memcpy_params;\n\n"
      << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
         "memcpy_params);\n\n"
      << "const math_lib = @import_module(\"<math>\");\n\n"
@@ -7211,20 +7224,48 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
      << "var " << Y << "_ptr: [*]f32 = &" << Y << ";\n\n";
 
   mark("fabric.kernel", spec.kernelLoc, spec.op);
-  os << "const SQRT_2_OVER_PI: f32 = 0.79788456;\n"
-     << "const GELU_C: f32 = 0.044715;\n\n"
-     << "fn main() void {\n"
-     << "  for (@range(i16, N)) |i| {\n"
-     << "    const xv: f32 = " << X << "[i];\n"
-     << "    const x2: f32 = xv * xv;\n"
-     << "    const x3: f32 = x2 * xv;\n"
-     << "    const inner: f32 = SQRT_2_OVER_PI * (xv + GELU_C * x3);\n"
-     << "    const t: f32 = math_lib.tanh_f32(inner);\n"
-     << "    " << Y << "[i] = 0.5 * xv * (1.0 + t);\n"
-     << "  }\n"
-     << "  sys_mod.unblock_cmd_stream();\n"
-     << "}\n\n"
-     << "comptime {\n"
+  if (spec.op == "gelu") {
+    os << "const SQRT_2_OVER_PI: f32 = 0.79788456;\n"
+       << "const GELU_C: f32 = 0.044715;\n\n"
+       << "fn main() void {\n"
+       << "  for (@range(i16, N)) |i| {\n"
+       << "    const xv: f32 = " << X << "[i];\n"
+       << "    const x2: f32 = xv * xv;\n"
+       << "    const x3: f32 = x2 * xv;\n"
+       << "    const inner: f32 = SQRT_2_OVER_PI * (xv + GELU_C * x3);\n"
+       << "    const t: f32 = math_lib.tanh_f32(inner);\n"
+       << "    " << Y << "[i] = 0.5 * xv * (1.0 + t);\n"
+       << "  }\n"
+       << "  sys_mod.unblock_cmd_stream();\n"
+       << "}\n\n";
+  } else {
+    // @softmax — per-row, numerically-stable softmax over a 2-D tensor.
+    int64_t rows = spec.shape[0], cols = spec.shape[1];
+    os << "const ROWS: i16 = " << rows << ";\n"
+       << "const COLS: i16 = " << cols << ";\n\n"
+       << "fn main() void {\n"
+       << "  for (@range(i16, ROWS)) |r| {\n"
+       << "    var m: f32 = " << X << "[r * COLS];\n"
+       << "    for (@range(i16, 1, COLS, 1)) |c| {\n"
+       << "      const v: f32 = " << X << "[r * COLS + c];\n"
+       << "      if (v > m) { m = v; }\n"
+       << "    }\n"
+       << "    var s: f32 = 0.0;\n"
+       << "    for (@range(i16, COLS)) |c| {\n"
+       << "      const e: f32 = math_lib.exp_f32(" << X
+       << "[r * COLS + c] - m);\n"
+       << "      " << Y << "[r * COLS + c] = e;\n"
+       << "      s += e;\n"
+       << "    }\n"
+       << "    const inv: f32 = 1.0 / s;\n"
+       << "    for (@range(i16, COLS)) |c| {\n"
+       << "      " << Y << "[r * COLS + c] *= inv;\n"
+       << "    }\n"
+       << "  }\n"
+       << "  sys_mod.unblock_cmd_stream();\n"
+       << "}\n\n";
+  }
+  os << "comptime {\n"
      << "  @export_symbol(" << X << "_ptr, \"" << X << "\");\n"
      << "  @export_symbol(" << Y << "_ptr, \"" << Y << "\");\n"
      << "  @export_symbol(main);\n"
