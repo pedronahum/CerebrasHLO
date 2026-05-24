@@ -16,7 +16,10 @@ param P: u16;
 param Mt: u16;
 param Kt: u16;
 param Nt: u16;
-param post_op: u16 = 1;  // 1 = add (only kind wired in MVP)
+param post_op: u16 = 1;  // 1 = add, 3 = mul (others queued)
+// Number of SUMMA + post-op stages run sequentially in place. Default 1
+// preserves the single-stage MVP behaviour.
+param num_stages: u16 = 1;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -43,6 +46,7 @@ layout {
         .c2d_params = c2d_params,
         .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,
         .post_op = post_op,
+        .num_stages = num_stages,
       });
     }
   }

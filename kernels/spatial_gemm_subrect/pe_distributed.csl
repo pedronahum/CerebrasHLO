@@ -1,32 +1,39 @@
 // CerebrasHLO slice 3 stays-distributed pe.csl (DESIGN.md §17.5 slice 3).
 //
-// SUMMA on a PxP sub-block followed by an in-place per-PE elementwise op.
-// No gather, no scatter — the result stays block-sharded (cliff layout)
-// across the sub-block. Host reads `C` back as P*P cliff slabs.
+// N sequential SUMMA + per-PE elementwise stages on a PxP sub-block. The
+// result of stage k stays cliff-sharded across the block and is fed
+// directly into stage k+1 as its A operand — no gather, no scatter, no
+// consumer cell. For a square chain (M=K=N), C[i]'s cliff layout matches
+// A[i+1]'s exactly: PE(px, py) has C[i][py*Mt:(py+1)*Mt, px*Nt:(px+1)*Nt],
+// which is precisely the slab gemm[i+1] expects at A[py*Mt:(py+1)*Mt,
+// px*Kt:(px+1)*Kt] since Kt = Nt for square.
 //
-// This is the slice-3 perf win: the per-stage gather/scatter overhead the
-// slice-2c.3 / 2d / 2b.3 path pays at every consumer cell goes away —
-// elementwise ops run trivially per-PE on each block's local slab. For
-// a chained `gemm₁ → gelu → gemm₂` chain (the transformer FFN), each
-// intermediate stays in cliff layout and feeds the next SUMMA directly
-// (since C[i]'s cliff layout matches A[i+1]'s when M=K=N).
+// Memory per PE: A_tile + C_tile (each Mt*Nt) plus per-stage B and D
+// (Kt*Nt and Mt*Nt, N copies each). At M=K=N=64 P=4 Mt=Nt=Kt=16, each
+// stage adds 2 KiB; an FFN-style N=2 chain costs 4 KiB extra over a
+// single SUMMA — well under the per-PE budget.
 //
-// MVP: one SUMMA + one in-place add (post_op=1). N-stage extension is
-// the next increment.
+// post_op kinds are the same set as the slice-2d consumers:
+//   1 = add (C += D), 2 = gelu (no D), 3 = mul (C *= D),
+//   4 = sub (C = C - D), 5 = div (C /= D).
+// rmsnorm needs a per-row reduction across PEs (mpi_y), queued.
 
 param c2d_params;
 param memcpy_params;
 
-// Matrix size params (per-PE block of A/B/C/D)
+// Matrix size params (square chain — Mt = Kt = Nt enforced by emitter).
 param Mt: i16;
 param Kt: i16;
 param Nt: i16;
 
-// Sub-block edge (SUMMA P).
+// Sub-block edge.
 param P: u16;
 
-// post_op: 0 = none (just SUMMA, export C), 1 = add (C = A@B + D).
-// Other ops (gelu/mul/sub/div/rmsnorm) will be added alongside.
+// Number of sequential SUMMA + post-op stages (>= 1).
+param num_stages: u16 = 1;
+
+// post_op kind applied at the end of EVERY stage. Per-stage distinct
+// kinds is a follow-up; the emitter ensures all stages share one kind.
 param post_op: u16 = 1;
 
 const EXIT:            local_task_id = @get_local_task_id(12);
@@ -51,38 +58,55 @@ const mpi_y = @import_module("./my_broadcast.csl", .{
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 
-// Local A, B, C, D — cliff-distributed across the sub-block.
+// Local A_tile holds the current stage's A. Stage 0: host-loaded.
+// Stage k>0: copied from previous stage's C_tile in advance_stage().
 var A_tile = @zeros([Mt*Kt]f32);
-var B_tile = @zeros([Kt*Nt]f32);
 var C_tile = @zeros([Mt*Nt]f32);
-var D_tile = @zeros([Mt*Nt]f32);
 
-var ptr_A : [*]f32 = &A_tile;
-var ptr_B : [*]f32 = &B_tile;
-var ptr_C : [*]f32 = &C_tile;
-var ptr_D : [*]f32 = &D_tile;
+// Per-stage host operands. Stage k's B lives at B_all[k*(Kt*Nt) :
+// (k+1)*(Kt*Nt)]; stage k's D at D_all[k*(Mt*Nt) : (k+1)*(Mt*Nt)].
+// Both are host-loaded in cliff layout per PE.
+const B_LEN: u16 = @as(u16, Kt) * @as(u16, Nt);
+const D_LEN: u16 = @as(u16, Mt) * @as(u16, Nt);
+var B_all = @zeros([num_stages * B_LEN]f32);
+var D_all = @zeros([num_stages * D_LEN]f32);
 
-// In-flight broadcast staging buffers.
+// In-flight broadcast staging buffers (reused across stages).
 var A_buffer = @zeros([Mt*Kt]f32);
 var B_buffer = @zeros([Kt*Nt]f32);
+
+var ptr_A   : [*]f32 = &A_tile;
+var ptr_C   : [*]f32 = &C_tile;
+var ptr_B   : [*]f32 = &B_all;
+var ptr_D   : [*]f32 = &D_all;
 
 var px: u16;
 var py: u16;
 var step: u16 = 0;
+var current_stage: u16 = 0;
 
 task x_done() void { @activate(compute_task_id); }
 task y_done() void { @unblock(compute_task_id); }
 
+// Pointer to the start of the current stage's B / D within the flat
+// per-stage buffers.
+fn cur_B_ptr() [*]f32 {
+  return @ptrcast([*]f32, &B_all[current_stage * B_LEN]);
+}
+fn cur_D_ptr() [*]f32 {
+  return @ptrcast([*]f32, &D_all[current_stage * D_LEN]);
+}
+
 fn summa_main() void {
   @assert(step < P);
-  if (step == 0) {
+  if (step == 0 and current_stage == 0) {
     mpi_x.init();
     mpi_y.init();
     px = mpi_x.pe_id;
     py = mpi_y.pe_id;
   }
   const Ap = if (px == step) &A_tile else &A_buffer;
-  const Bp = if (py == step) &B_tile else &B_buffer;
+  const Bp = if (py == step) cur_B_ptr() else @ptrcast([*]f32, &B_buffer);
   mpi_x.broadcast(step, @ptrcast([*]u32, Ap), Mt * Kt, x_task_id);
   mpi_y.broadcast(step, @ptrcast([*]u32, Bp), Kt * Nt, y_task_id);
 }
@@ -93,15 +117,15 @@ fn main() void {
 
 task compute() void {
   const Ap = if (px == step) &A_tile else &A_buffer;
-  const Bp = if (py == step) &B_tile else &B_buffer;
+  const Bp = if (py == step) cur_B_ptr() else @ptrcast([*]f32, &B_buffer);
 
-  var A_dsd  = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
+  var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
   A_dsd = @set_dsd_base_addr(A_dsd, Ap);
 
   for (@range(i16, Kt)) |k| {
     var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
     for (@range(i16, Nt)) |j| {
-      const b = Bp.*[j*Kt + k];
+      const b = Bp[j*Kt + k];
       @fmacs(C_dsd, C_dsd, A_dsd, b);
       C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
     }
@@ -117,18 +141,42 @@ task compute() void {
   }
 }
 
-// Slice-3 post-op: apply the requested per-PE elementwise op on the local
-// slab (C += D for post_op=1), then release the host. The result stays
-// in C_tile (cliff layout); the host reads it via the "C" symbol on each
-// block PE.
-task f_exit() void {
+// Apply this stage's post-op on C_tile (in place).
+fn apply_post_op() void {
+  const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+  const d_ptr = cur_D_ptr();
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = d_ptr, .extent = Mt * Nt });
   if (post_op == 1) {
-    // C = C + D in place, element-wise on the local slab.
-    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
-    const d = @get_dsd(mem1d_dsd, .{ .base_address = &D_tile, .extent = Mt * Nt });
     @fadds(c, c, d);
+  } else if (post_op == 3) {
+    @fmuls(c, c, d);
   }
-  sys_mod.unblock_cmd_stream();
+  // post_op == 0: no-op. post_op == 2/4/5: TODO.
+}
+
+// After this stage finishes: promote C_tile -> A_tile for the next stage,
+// zero C_tile, advance current_stage, and fire SUMMA for stage+1.
+fn advance_stage() void {
+  // Copy C_tile -> A_tile (square chain: Mt*Nt == Mt*Kt).
+  const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = Mt * Kt });
+  const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+  @fmovs(a, c);
+  // Reset C_tile to zero.
+  const z = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+  @fmovs(z, 0.0);
+
+  current_stage += 1;
+  step = 0;
+  summa_main();
+}
+
+task f_exit() void {
+  apply_post_op();
+  if (current_stage < num_stages - @as(u16, 1)) {
+    advance_stage();
+  } else {
+    sys_mod.unblock_cmd_stream();
+  }
 }
 
 comptime {
