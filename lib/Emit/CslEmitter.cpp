@@ -6373,6 +6373,230 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
   return emitGraphPipeline(rects, ks, program);
 }
 
+//===----------------------------------------------------------------------===//
+// Passthrough emitter — a single 1x1 rect made of only `fabric.dist` +
+// `fabric.collect` pairs (no `fabric.kernel`). It is the literal "host buffer
+// in, host buffer out" program: each collect's value comes directly from a
+// dist of the same shape and dtype. The emitted CSL allocates one buffer
+// per (in, out) pair and copies in -> out on `main()`. The launch path
+// (h2d -> launch -> d2h) round-trips host data through the device.
+//
+// CerebrasStableHLO uses this for its S0 runtime gate (DESIGN.md §6 in
+// CerebrasStableHLO): a `jax.jit(lambda x: x)` lowers to a fabric.program
+// with no kernel, and this is the smallest CSL artifact that still
+// exercises the full cslc + SdkRuntime path on the simulator.
+//===----------------------------------------------------------------------===//
+
+struct PassthroughPair {
+  std::string inName;
+  std::string outName;
+  std::string hostDtype;   // "f32" or "bf16"
+  std::vector<int64_t> shape;
+  std::string distLoc;
+  std::string collectLoc;
+};
+
+struct PassthroughSpec {
+  std::vector<PassthroughPair> pairs;
+  std::vector<int64_t> fabricDims;     // wafer geometry
+  std::vector<int64_t> fabricOffsets;  // rect origin
+};
+
+FailureOr<PassthroughSpec> matchPassthrough(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1)
+    return failure();
+  RectOp rect = rects.front();
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != 1 || rshape[1] != 1)
+    return failure();
+
+  // The body must consist only of dist + collect + yield. Any other op
+  // (kernel, route, relayout, …) means this isn't a passthrough.
+  SmallVector<DistOp> dists;
+  SmallVector<CollectOp> collects;
+  for (Operation &op : rect.getBody().front()) {
+    if (isa<DistOp>(op)) { dists.push_back(cast<DistOp>(op)); continue; }
+    if (isa<CollectOp>(op)) {
+      collects.push_back(cast<CollectOp>(op));
+      continue;
+    }
+    if (isa<YieldOp>(op)) continue;
+    return failure();
+  }
+  if (dists.empty() || dists.size() != collects.size())
+    return failure();
+
+  PassthroughSpec spec;
+  for (CollectOp c : collects) {
+    auto dist = c.getValue().getDefiningOp<DistOp>();
+    if (!dist) return failure();
+    auto dt = dyn_cast<DTensorType>(c.getValue().getType());
+    if (!dt) return failure();
+    std::string hd = hostDtypeOf(dt.getElementType());
+    if (hd.empty()) return failure();
+    PassthroughPair p;
+    p.inName = dist.getName().str();
+    p.outName = c.getName().str();
+    p.hostDtype = hd;
+    p.shape.assign(dt.getShape().begin(), dt.getShape().end());
+    p.distLoc = locStr(dist);
+    p.collectLoc = locStr(c);
+    spec.pairs.push_back(std::move(p));
+  }
+
+  // Geometry comes off the program + placed rect. The placement pass sets
+  // `origin`; if it didn't run, fall back to [0, 0] so a hand-rolled lit
+  // test (no placement) still emits a well-formed manifest.
+  ArrayRef<int64_t> pd = program.getFabricDims();
+  spec.fabricDims.assign(pd.begin(), pd.end());
+  if (auto origin = rect.getOrigin())
+    spec.fabricOffsets.assign(origin->begin(), origin->end());
+  else
+    spec.fabricOffsets = {0, 0};
+  return spec;
+}
+
+// Total elements per PE for one tensor. The rect is [1, 1] in v1 so a
+// tensor of shape [d0, d1, ...] lives on one PE entirely.
+int64_t flatElems(ArrayRef<int64_t> shape) {
+  int64_t n = 1;
+  for (int64_t d : shape) n *= d;
+  return n;
+}
+
+std::string buildPePassthroughCsl(const PassthroughSpec &spec,
+                                  std::vector<SrcEntry> &smap) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto mark = [&](StringRef op, StringRef loc, StringRef detail) {
+    os.flush();
+    smap.push_back({"pe.csl", lineOf(out), op.str(), loc.str(), detail.str()});
+  };
+
+  os << "// CerebrasHLO passthrough emit — generated, do not edit.\n"
+     << "// Source: a fabric.rect with only fabric.dist + fabric.collect\n"
+     << "// (no kernel). main() copies each in -> out so h2d -> launch ->\n"
+     << "// d2h reads back the same bytes the host wrote.\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+        "memcpy_params);\n\n";
+
+  for (const auto &p : spec.pairs) {
+    int64_t n = flatElems(p.shape);
+    mark("fabric.dist", p.distLoc, p.inName);
+    os << "// fabric.dist \"" << p.inName << "\"  (host dtype " << p.hostDtype
+       << ")\n"
+       << "var " << p.inName << ": [" << n << "]f32;\n";
+    mark("fabric.collect", p.collectLoc, p.outName);
+    os << "// fabric.collect \"" << p.outName << "\"  (host dtype "
+       << p.hostDtype << ")\n"
+       << "var " << p.outName << ": [" << n << "]f32;\n";
+    os << "var " << p.inName << "_ptr: [*]f32 = &" << p.inName << ";\n"
+       << "var " << p.outName << "_ptr: [*]f32 = &" << p.outName << ";\n";
+  }
+  os << "\nfn main() void {\n";
+  for (const auto &p : spec.pairs) {
+    int64_t n = flatElems(p.shape);
+    os << "  for (@range(i16, " << n << ")) |i| {\n"
+       << "    " << p.outName << "[i] = " << p.inName << "[i];\n"
+       << "  }\n";
+  }
+  os << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n";
+  for (const auto &p : spec.pairs) {
+    os << "  @export_symbol(" << p.inName << "_ptr, \"" << p.inName << "\");\n"
+       << "  @export_symbol(" << p.outName << "_ptr, \"" << p.outName
+       << "\");\n";
+  }
+  os << "  @export_symbol(main);\n"
+     << "}\n";
+  os.flush();
+  return out;
+}
+
+std::string buildLayoutPassthroughCsl(const PassthroughSpec &spec) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO passthrough layout — generated, do not edit.\n"
+     << "// Single PE, host-visible buffer per dist/collect pair.\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", .{\n"
+     << "  .width = 1,\n"
+     << "  .height = 1,\n"
+     << "});\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n"
+     << "  });\n\n";
+  for (const auto &p : spec.pairs) {
+    os << "  @export_name(\"" << p.inName << "\", [*]f32, true);\n";
+    os << "  @export_name(\"" << p.outName << "\", [*]f32, true);\n";
+  }
+  os << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildPassthroughManifest(const PassthroughSpec &spec) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto shapeJson = [&](ArrayRef<int64_t> shape) {
+    os << "[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (i) os << ", ";
+      os << shape[i];
+    }
+    os << "]";
+  };
+  auto io = [&](const PassthroughPair &p, const std::string &name) {
+    os << "    { \"name\": \"" << name << "\", \"shape\": ";
+    shapeJson(p.shape);
+    os << ", \"dtype\": \"" << p.hostDtype << "\" }";
+  };
+  // fabric_dims / fabric_offsets are what the runtime hands to cslc on
+  // the command line — they describe the FULL simulator including reserved
+  // I/O columns, not the IR's "effective fabric region" attribute. For a
+  // 1x1 rect the WSE3 minimum is [8, 3] with the kernel offset at [4, 1]
+  // (the four left-edge columns are reserved). Matches the GEMM P1
+  // emitter's hardcoded values so consumers can drive both kernels
+  // through one cslc invocation pattern.
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"passthrough\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [4, 1] },\n"
+     << "  \"fabric_dims\": [8, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n";
+  for (size_t i = 0; i < spec.pairs.size(); ++i) {
+    io(spec.pairs[i], spec.pairs[i].inName);
+    os << (i + 1 < spec.pairs.size() ? ",\n" : "\n");
+  }
+  os << "  ],\n"
+     << "  \"outputs\": [\n";
+  for (size_t i = 0; i < spec.pairs.size(); ++i) {
+    io(spec.pairs[i], spec.pairs[i].outName);
+    os << (i + 1 < spec.pairs.size() ? ",\n" : "\n");
+  }
+  os << "  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitPassthrough(ProgramOp program,
+                                     const PassthroughSpec &spec) {
+  EmitResult r;
+  std::vector<SrcEntry> smap;
+  r.peCsl = buildPePassthroughCsl(spec, smap);
+  r.layoutCsl = buildLayoutPassthroughCsl(spec);
+  r.manifestJson = buildPassthroughManifest(spec);
+  r.sourcemapJson = buildSourcemap(smap);
+  return r;
+}
+
 } // namespace
 
 FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
@@ -6460,6 +6684,13 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
   KernelOp kernel;
   program.walk([&](KernelOp k) { kernel = k; });
   if (!kernel) {
+    // Special case: a 1x1 rect made entirely of fabric.dist + fabric.collect
+    // (the CerebrasStableHLO S0 identity shape, DESIGN.md §6) is the literal
+    // "host buffer in, host buffer out" program — no compute at all. The
+    // passthrough emitter copies each in -> out so the chain still produces
+    // a valid CSL artifact and exercises cslc + SdkRuntime end-to-end.
+    if (auto ps = matchPassthrough(program); succeeded(ps))
+      return emitPassthrough(program, *ps);
     program.emitOpError("no fabric.kernel in the program");
     return failure();
   }
