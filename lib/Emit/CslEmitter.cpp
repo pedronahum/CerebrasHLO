@@ -7120,6 +7120,181 @@ FailureOr<EmitResult> emitEwiseSingle(ProgramOp program,
   return r;
 }
 
+//===----------------------------------------------------------------------===//
+// Single-rect unary kernels — `fabric.kernel @gelu(X) -> Y` on a 1x1 PE
+// rectangle. Mirrors the elementwise emitter; differs in operand arity
+// (1 in, 1 out) and in carrying the kernel body as inline CSL (the @gelu
+// formula is the tanh approximation Google's BERT uses, exactly the same
+// shape JAX emits for jax.nn.gelu(_, approximate=True)).
+//
+// CerebrasStableHLO's S2 pattern matcher recognizes that 17-op StableHLO
+// chain and lowers it here. Extending to other unary kernels (tanh, exp,
+// log, etc.) is a one-line addition to the dispatch.
+//===----------------------------------------------------------------------===//
+
+struct UnarySpec {
+  std::string op;        // "gelu"
+  Tensor x, y;
+  std::vector<int64_t> shape;
+  std::string kernelLoc;
+};
+
+FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) return failure();
+  RectOp rect = rects.front();
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != 1 || rshape[1] != 1) return failure();
+
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op)) kernel = k;
+  if (!kernel) return failure();
+
+  UnarySpec spec;
+  spec.op = kernel.getCallee().str();
+  if (spec.op != "gelu") return failure();
+  if (kernel.getInputs().size() != 1 || kernel.getOutputs().size() != 1)
+    return failure();
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType tx = dt(kernel.getInputs()[0]);
+  DTensorType ty = dt(kernel.getOutputs()[0]);
+  for (DTensorType t : {tx, ty}) {
+    if (!t || !t.getElementType().isF32()) return failure();
+  }
+  if (tx.getShape() != ty.getShape()) return failure();
+
+  auto distX = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  if (!distX) return failure();
+  CollectOp collect;
+  for (Operation *user : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(user)) collect = c;
+  if (!collect) return failure();
+
+  spec.x = {distX.getName().str(), hostDtypeOf(tx.getElementType()),
+            locStr(distX)};
+  spec.y = {collect.getName().str(), hostDtypeOf(ty.getElementType()),
+            locStr(collect)};
+  spec.shape.assign(tx.getShape().begin(), tx.getShape().end());
+  spec.kernelLoc = locStr(kernel);
+  return spec;
+}
+
+std::string buildPeUnaryCsl(const UnarySpec &spec,
+                            std::vector<SrcEntry> &smap) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto mark = [&](StringRef op, StringRef loc, StringRef detail) {
+    os.flush();
+    smap.push_back({"pe.csl", lineOf(out), op.str(), loc.str(), detail.str()});
+  };
+  int64_t N = 1;
+  for (int64_t d : spec.shape) N *= d;
+  const std::string &X = spec.x.name, &Y = spec.y.name;
+
+  os << "// CerebrasHLO single-rect @" << spec.op << " — generated.\n"
+     << "// y[i] = gelu_tanh(x[i]),  N = " << N << "\n"
+     << "// gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * "
+        "(x + 0.044715 * x^3)))\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+        "memcpy_params);\n\n"
+     << "const math_lib = @import_module(\"<math>\");\n\n"
+     << "const N: i16 = " << N << ";\n\n";
+
+  mark("fabric.dist", spec.x.loc, X);
+  os << "var " << X << ": [N]f32;\n";
+  mark("fabric.collect", spec.y.loc, Y);
+  os << "var " << Y << ": [N]f32;\n\n"
+     << "var " << X << "_ptr: [*]f32 = &" << X << ";\n"
+     << "var " << Y << "_ptr: [*]f32 = &" << Y << ";\n\n";
+
+  mark("fabric.kernel", spec.kernelLoc, spec.op);
+  os << "const SQRT_2_OVER_PI: f32 = 0.79788456;\n"
+     << "const GELU_C: f32 = 0.044715;\n\n"
+     << "fn main() void {\n"
+     << "  for (@range(i16, N)) |i| {\n"
+     << "    const xv: f32 = " << X << "[i];\n"
+     << "    const x2: f32 = xv * xv;\n"
+     << "    const x3: f32 = x2 * xv;\n"
+     << "    const inner: f32 = SQRT_2_OVER_PI * (xv + GELU_C * x3);\n"
+     << "    const t: f32 = math_lib.tanh_f32(inner);\n"
+     << "    " << Y << "[i] = 0.5 * xv * (1.0 + t);\n"
+     << "  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << X << "_ptr, \"" << X << "\");\n"
+     << "  @export_symbol(" << Y << "_ptr, \"" << Y << "\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  os.flush();
+  return out;
+}
+
+std::string buildLayoutUnaryCsl(const UnarySpec &spec) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO single-rect @" << spec.op << " layout — generated.\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = 1, .height = 1 });\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n"
+     << "  });\n\n"
+     << "  @export_name(\"" << spec.x.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << spec.y.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildUnaryManifest(const UnarySpec &spec) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto shapeJson = [&](ArrayRef<int64_t> shape) {
+    os << "[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (i) os << ", ";
+      os << shape[i];
+    }
+    os << "]";
+  };
+  auto io = [&](const Tensor &t) {
+    os << "    { \"name\": \"" << t.name << "\", \"shape\": ";
+    shapeJson(spec.shape);
+    os << ", \"dtype\": \"" << t.hostDtype << "\" }";
+  };
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"" << spec.op << "\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [4, 1] },\n"
+     << "  \"fabric_dims\": [8, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n";
+  io(spec.x);
+  os << "\n  ],\n"
+     << "  \"outputs\": [\n";
+  io(spec.y);
+  os << "\n  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitUnarySingle(ProgramOp program,
+                                      const UnarySpec &spec) {
+  EmitResult r;
+  std::vector<SrcEntry> smap;
+  r.peCsl = buildPeUnaryCsl(spec, smap);
+  r.layoutCsl = buildLayoutUnaryCsl(spec);
+  r.manifestJson = buildUnaryManifest(spec);
+  r.sourcemapJson = buildSourcemap(smap);
+  return r;
+}
+
 FailureOr<EmitResult> emitPassthrough(ProgramOp program,
                                      const PassthroughSpec &spec) {
   EmitResult r;
@@ -7332,6 +7507,11 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
   // shape-aware. CerebrasStableHLO's S1 importer lands here.
   if (auto es = matchEwiseSingle(program); succeeded(es))
     return emitEwiseSingle(program, *es);
+  // Single-PE unary kernels: @gelu (tanh-approx). The S2 pattern matcher
+  // on the CerebrasStableHLO side collapses JAX's 17-op GELU
+  // decomposition to a fabric.kernel @gelu call that lands here.
+  if (auto us = matchUnarySingle(program); succeeded(us))
+    return emitUnarySingle(program, *us);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }
