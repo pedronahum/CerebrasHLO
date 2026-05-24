@@ -1981,19 +1981,54 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
                         "@gemm");
     return failure();
   }
-  // MVP: both consumers must be @add. inter_out streaming is only wired in
-  // pe_consumer_add.csl right now; task #26 generalises it.
-  if (cK1.getCallee() != "add" || cK2.getCallee() != "add") {
-    cK1.emitOpError("composed spatial chain MVP: both consumers must be "
-                    "@add (inter_out streaming for other consumer kinds is "
-                    "queued — task #26)");
+  // Per-consumer kind dispatch — same six callees as emitComposedSpatial2Op.
+  // inter_out streaming is wired in every pe_consumer_*.csl as of task #26,
+  // so consumer 1 can be any of these; consumer 2 is the terminal stage
+  // (no inter_out) and accepts the same kinds.
+  auto consumerKindOf = [](StringRef callee, unsigned ndists,
+                           unsigned &outKind) -> bool {
+    if (callee == "add" && ndists == 1) {
+      outKind = 1;
+      return true;
+    }
+    if (callee == "gelu" && ndists == 0) {
+      outKind = 2;
+      return true;
+    }
+    if (callee == "mul" && ndists == 1) {
+      outKind = 3;
+      return true;
+    }
+    if (callee == "sub" && ndists == 1) {
+      outKind = 4;
+      return true;
+    }
+    if (callee == "div" && ndists == 1) {
+      outKind = 5;
+      return true;
+    }
+    if (callee == "rmsnorm" && ndists == 1) {
+      outKind = 6;
+      return true;
+    }
+    return false;
+  };
+  unsigned kind1 = 0, kind2 = 0;
+  if (!consumerKindOf(cK1.getCallee(), cDists1.size(), kind1)) {
+    cK1.emitOpError("composed spatial chain: consumer₁ callee not supported "
+                    "(got ")
+        << cK1.getCallee() << " with " << cDists1.size() << " dist(s))";
     return failure();
   }
-  if (gDists1.size() != 2 || cDists1.size() != 1 || gDists2.size() != 1 ||
-      cDists2.size() != 1) {
+  if (!consumerKindOf(cK2.getCallee(), cDists2.size(), kind2)) {
+    cK2.emitOpError("composed spatial chain: consumer₂ callee not supported "
+                    "(got ")
+        << cK2.getCallee() << " with " << cDists2.size() << " dist(s))";
+    return failure();
+  }
+  if (gDists1.size() != 2 || gDists2.size() != 1) {
     program.emitOpError("composed spatial chain: dist counts must be "
-                        "gemm₁=2, cons₁=1, gemm₂=1 (A2 from inter route), "
-                        "cons₂=1");
+                        "gemm₁=2, gemm₂=1 (A2 from inter route)");
     return failure();
   }
 
@@ -2029,12 +2064,16 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
   }
   int64_t Mt = M / P, Kt = K_dim / P, Nt = N / P;
 
-  // Name mapping: g0=A1, g1=B1, g2=D1, g3=B2, g4=D2, output Y from cons₂.
+  // Name mapping. D1 / D2 are absent when the respective consumer is @gelu
+  // (no host operand); rmsnorm's host operand is `gamma`, a 1-D length-N
+  // vector laid out row-major (not the M*N snake the elementwise consumers
+  // take). The host runner reads device_name + tiling to figure each one
+  // out.
   std::string A1name = gDists1[0].getName().str();
   std::string B1name = gDists1[1].getName().str();
-  std::string D1name = cDists1[0].getName().str();
+  std::string D1name = cDists1.empty() ? std::string{} : cDists1[0].getName().str();
   std::string B2name = gDists2[0].getName().str();
-  std::string D2name = cDists2[0].getName().str();
+  std::string D2name = cDists2.empty() ? std::string{} : cDists2[0].getName().str();
   std::string Yname = collectY.getName().str();
 
   // Placement mirrors examples/p2_two_gemms_chained/run.sh — block 1 at
@@ -2057,12 +2096,31 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
       {"pe_consumer.csl", kSpatialGemmSubrectConsumerCsl},
       {"pe_consumer_add.csl", kSpatialGemmSubrectConsumerAddCsl},
       {"pe_consumer_gelu.csl", kSpatialGemmSubrectConsumerGeluCsl},
+      {"pe_consumer_mul.csl", kSpatialGemmSubrectConsumerMulCsl},
+      {"pe_consumer_sub.csl", kSpatialGemmSubrectConsumerSubCsl},
+      {"pe_consumer_div.csl", kSpatialGemmSubrectConsumerDivCsl},
+      {"pe_consumer_rmsnorm.csl", kSpatialGemmSubrectConsumerRmsCsl},
       {"my_broadcast.csl", kSpatialGemmSubrectMyBroadcastCsl},
       {"collectives_2d_subrect/params.csl",
        kSpatialGemmSubrectC2dParamsCsl},
       {"collectives_2d_subrect/pe.csl", kSpatialGemmSubrectC2dPeCsl},
       {"collectives_2d_subrect/ctrl_wavelet.csl",
        kSpatialGemmSubrectC2dCtrlCsl},
+  };
+  // Helper: emit one input record. rmsnorm's host operand is a length-N
+  // 1-D `gamma`; everything else is an M*N `D` in snake order.
+  auto emitDistInput = [&](llvm::raw_string_ostream &os, StringRef name,
+                           unsigned kind, int peCol, int peRow) {
+    bool isRms = kind == 6;
+    const char *dev = isRms ? "gamma" : "D";
+    const char *tile = isRms ? "row_major" : "snake";
+    os << "    { \"name\": \"" << name << "\", \"shape\": [";
+    if (isRms)
+      os << N;
+    else
+      os << M << ", " << N;
+    os << "], \"dtype\": \"f32\", \"device_name\": \"" << dev << "\", \"pe\": ["
+       << peCol << ", " << peRow << "], \"tiling\": \"" << tile << "\" }";
   };
   {
     llvm::raw_string_ostream os(result.manifestJson);
@@ -2079,7 +2137,8 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
        << "  \"consumer2\": [" << cons2Col << ", " << cons2Row << "],\n"
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb1:" << Cb1
        << ",Rb1:" << Rb1 << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
-       << ",Nt:" << Nt << ",consumer1_kind:1,consumer2_kind:1\",\n"
+       << ",Nt:" << Nt << ",consumer1_kind:" << kind1
+       << ",consumer2_kind:" << kind2 << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
@@ -2090,17 +2149,20 @@ FailureOr<EmitResult> emitComposedSpatialChain(ProgramOp program) {
        << ", " << Rb1 << "], \"tiling\": \"cliff\" },\n"
        << "    { \"name\": \"" << B1name << "\", \"shape\": [" << K_dim << ", "
        << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
-       << Cb1 << ", " << Rb1 << "], \"tiling\": \"cliff\" },\n"
-       << "    { \"name\": \"" << D1name << "\", \"shape\": [" << M << ", "
-       << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
-       << cons1Col << ", " << cons1Row << "], \"tiling\": \"snake\" },\n"
+       << Cb1 << ", " << Rb1 << "], \"tiling\": \"cliff\" }";
+    if (kind1 != 2) {
+      os << ",\n";
+      emitDistInput(os, D1name, kind1, cons1Col, cons1Row);
+    }
+    os << ",\n"
        << "    { \"name\": \"" << B2name << "\", \"shape\": [" << N << ", "
        << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
-       << Cb2 << ", " << Rb2 << "], \"tiling\": \"cliff\" },\n"
-       << "    { \"name\": \"" << D2name << "\", \"shape\": [" << M << ", "
-       << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
-       << cons2Col << ", " << cons2Row << "], \"tiling\": \"snake\" }\n"
-       << "  ],\n"
+       << Cb2 << ", " << Rb2 << "], \"tiling\": \"cliff\" }";
+    if (kind2 != 2) {
+      os << ",\n";
+      emitDistInput(os, D2name, kind2, cons2Col, cons2Row);
+    }
+    os << "\n  ],\n"
        << "  \"outputs\": [\n"
        << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", " << N
        << "], \"dtype\": \"f32\", \"device_name\": \"Y\", \"pe\": ["
@@ -7078,9 +7140,9 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     // 4 rects + 3 relayouts where the chain is gemm₁→consumer₁→gemm₂→
     // consumer₂; rect[2]'s gemm has only one host dist because its A
     // operand arrives on-fabric from rect[1]'s consumer via the middle
-    // relayout (unsharded → shard[P,P]). The two-relayout-direction
-    // signature distinguishes the chained from the K-parallel pattern
-    // (parallel has only shard→unsharded relayouts).
+    // relayout (unsharded → shard[P,P]). Both consumers can be any of
+    // the six wired kinds (add/gelu/mul/sub/div/rmsnorm); inter_out
+    // streaming on consumer 1 is wired in every pe_consumer_*.csl.
     if (rects.size() == 4 && relayouts.size() == 3) {
       auto isSquarePxP = [](RectOp r) {
         auto s = r.getShape();
@@ -7090,6 +7152,10 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         auto s = r.getShape();
         return s.size() == 2 && s[0] == 1 && s[1] == 1;
       };
+      auto isSupportedConsumer = [](StringRef c) {
+        return c == "add" || c == "gelu" || c == "mul" || c == "sub" ||
+               c == "div" || c == "rmsnorm";
+      };
       if (isSquarePxP(rects[0]) && is11ch(rects[1]) &&
           isSquarePxP(rects[2]) && is11ch(rects[3])) {
         KernelOp g1, c1, g2, c2;
@@ -7098,8 +7164,9 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         rects[2].walk([&](KernelOp k) { g2 = k; });
         rects[3].walk([&](KernelOp k) { c2 = k; });
         if (g1 && c1 && g2 && c2 && g1.getCallee() == "gemm" &&
-            g2.getCallee() == "gemm" && c1.getCallee() == "add" &&
-            c2.getCallee() == "add")
+            g2.getCallee() == "gemm" &&
+            isSupportedConsumer(c1.getCallee()) &&
+            isSupportedConsumer(c2.getCallee()))
           return emitComposedSpatialChain(program);
       }
     }

@@ -6,10 +6,17 @@ param memcpy_params;
 param route_color: color;
 param ext:         i32;
 
+// Slice 2b.3 chained: optional inter-block streaming output. See
+// pe_consumer_add.csl for details.
+param inter_out:   u16   = 0;
+param inter_color: color = @get_color(0);
+
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 
 const route_iq      = @get_input_queue(7);
 const route_done_id: local_task_id = @get_local_task_id(10);
+const inter_oq      = @get_output_queue(7);
+const inter_done_id: local_task_id = @get_local_task_id(11);
 
 var C_in = @zeros([ext]f32);
 var D    = @zeros([ext]f32);
@@ -27,12 +34,32 @@ task route_done() void {
   for (@range(i16, @as(i16, ext))) |i| {
     D[i] = C_in[i] / D[i];
   }
+  if (inter_out > 0) {
+    const m = @get_dsd(mem1d_dsd, .{ .base_address = &D, .extent = ext });
+    const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+                .extent = ext, .output_queue = inter_oq
+              } else .{
+                .fabric_color = inter_color, .extent = ext,
+                .output_queue = inter_oq
+              });
+    @fmovs(f, m, .{ .async = true, .activate = inter_done_id });
+  } else {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+task inter_done() void {
   sys_mod.unblock_cmd_stream();
 }
 
 comptime {
   @bind_local_task(route_done, route_done_id);
+  @bind_local_task(inter_done, inter_done_id);
   @initialize_queue(route_iq, .{ .color = route_color });
+  if (inter_out > 0) {
+    @initialize_queue(inter_oq,
+      if (@is_arch("wse3")) .{ .color = inter_color } else .{});
+  }
   @export_symbol(C_in_ptr, "C_in");
   @export_symbol(D_ptr,    "D");
   @export_symbol(D_ptr,    "Y");

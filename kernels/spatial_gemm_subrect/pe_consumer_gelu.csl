@@ -12,11 +12,22 @@ param memcpy_params;
 param route_color: color;
 param ext:         i32;  // element count of the routed tensor (= M*N)
 
+// Slice 2b.3 chained (DESIGN.md §17.5): optional inter-block streaming
+// output. When `inter_out > 0`, after the gelu finishes the consumer
+// streams C_in onto `inter_color` toward a downstream SUMMA block's
+// snake-0. Defaults preserve the standalone slice-2d/2c.3 behaviour.
+param inter_out:   u16   = 0;
+param inter_color: color = @get_color(0);
+
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const math    = @import_module("<math>");
 
 const route_iq      = @get_input_queue(7);
 const route_done_id: local_task_id = @get_local_task_id(10);
+// Output side of queue 7 (independent of the input side). Bound to
+// inter_color only when inter_out > 0; idle otherwise.
+const inter_oq      = @get_output_queue(7);
+const inter_done_id: local_task_id = @get_local_task_id(11);
 
 // One buffer: the routed C lands in C_in, then C_in <- gelu(C_in) in place.
 // Exported under "C_in" (debug) and "Y" (host runner reads the result).
@@ -37,12 +48,33 @@ task route_done() void {
     const x: f32 = C_in[i];
     C_in[i] = x * math.sig(1.702 * x);
   }
+  if (inter_out > 0) {
+    const m = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+    const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+                .extent = ext, .output_queue = inter_oq
+              } else .{
+                .fabric_color = inter_color, .extent = ext,
+                .output_queue = inter_oq
+              });
+    @fmovs(f, m, .{ .async = true, .activate = inter_done_id });
+  } else {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+// Chained-mode tail: inter-block stream finished, release the host.
+task inter_done() void {
   sys_mod.unblock_cmd_stream();
 }
 
 comptime {
   @bind_local_task(route_done, route_done_id);
+  @bind_local_task(inter_done, inter_done_id);
   @initialize_queue(route_iq, .{ .color = route_color });
+  if (inter_out > 0) {
+    @initialize_queue(inter_oq,
+      if (@is_arch("wse3")) .{ .color = inter_color } else .{});
+  }
   @export_symbol(C_in_ptr, "C_in");
   // Alias: C_in holds the post-gelu result; the host reads it as "Y".
   @export_symbol(C_in_ptr, "Y");

@@ -251,11 +251,10 @@ layout {
         // Consumer 1: receives gather from block 1 on route1_color_id,
         // produces its output, then streams the M*N result on
         // inter_color to block 2 snake-0 (which scatter-redistributes
-        // it across block 2's PEs). inter_out=1 enables the outgoing
-        // stream; only pe_consumer_add.csl currently supports this —
-        // other kinds fall back to the standalone variant and won't
-        // feed block 2 correctly (TODO: thread inter_out through the
-        // other consumers).
+        // it across block 2's PEs). inter_out=1 + inter_color enables
+        // the outgoing stream — all six consumer kinds (add, gelu,
+        // mul, sub, div, rmsnorm) implement the same inter_out/
+        // inter_color/inter_done state machine.
         if (consumer1_kind == 1) {
           @set_tile_code(fx, fy, "pe_consumer_add.csl", .{
             .memcpy_params = memcpy_params_filler,
@@ -269,6 +268,41 @@ layout {
             .memcpy_params = memcpy_params_filler,
             .route_color = @get_color(route1_color_id),
             .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .inter_out = @as(u16, 1),
+            .inter_color = @get_color(inter_color_id),
+          });
+        } else if (consumer1_kind == 3) {
+          @set_tile_code(fx, fy, "pe_consumer_mul.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route1_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .inter_out = @as(u16, 1),
+            .inter_color = @get_color(inter_color_id),
+          });
+        } else if (consumer1_kind == 4) {
+          @set_tile_code(fx, fy, "pe_consumer_sub.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route1_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .inter_out = @as(u16, 1),
+            .inter_color = @get_color(inter_color_id),
+          });
+        } else if (consumer1_kind == 5) {
+          @set_tile_code(fx, fy, "pe_consumer_div.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route1_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .inter_out = @as(u16, 1),
+            .inter_color = @get_color(inter_color_id),
+          });
+        } else if (consumer1_kind == 6) {
+          @set_tile_code(fx, fy, "pe_consumer_rmsnorm.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route1_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .P = P, .Mt = Mt, .Nt = Nt,
+            .inter_out = @as(u16, 1),
+            .inter_color = @get_color(inter_color_id),
           });
         } else {
           @set_tile_code(fx, fy, "pe_consumer.csl", .{
@@ -278,6 +312,8 @@ layout {
           });
         }
       } else if (is_consumer_2) {
+        // Consumer 2: receives gather from block 2; exports Y to host.
+        // No inter_out — this is the chain's terminal stage.
         if (consumer2_kind == 1) {
           @set_tile_code(fx, fy, "pe_consumer_add.csl", .{
             .memcpy_params = memcpy_params_filler,
@@ -289,6 +325,31 @@ layout {
             .memcpy_params = memcpy_params_filler,
             .route_color = @get_color(route2_color_id),
             .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else if (consumer2_kind == 3) {
+          @set_tile_code(fx, fy, "pe_consumer_mul.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route2_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else if (consumer2_kind == 4) {
+          @set_tile_code(fx, fy, "pe_consumer_sub.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route2_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else if (consumer2_kind == 5) {
+          @set_tile_code(fx, fy, "pe_consumer_div.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route2_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else if (consumer2_kind == 6) {
+          @set_tile_code(fx, fy, "pe_consumer_rmsnorm.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route2_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .P = P, .Mt = Mt, .Nt = Nt,
           });
         } else {
           @set_tile_code(fx, fy, "pe_consumer.csl", .{
