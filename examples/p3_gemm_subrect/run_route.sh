@@ -36,7 +36,8 @@ echo "[p3-subrect-route] cslc params=${PARAMS}"
 
 rm -rf "${WORK}"
 mkdir -p "${WORK}/collectives_2d_subrect"
-cp "${SRC}/layout.csl" "${SRC}/pe.csl" "${SRC}/filler.csl" "${SRC}/pe_consumer.csl" "${WORK}/"
+cp "${SRC}/layout.csl" "${SRC}/pe.csl" "${SRC}/filler.csl" \
+   "${SRC}/pe_consumer.csl" "${SRC}/my_broadcast.csl" "${WORK}/"
 cp "${SRC}/collectives_2d_subrect/params.csl" \
    "${SRC}/collectives_2d_subrect/pe.csl" \
    "${SRC}/collectives_2d_subrect/ctrl_wavelet.csl" \

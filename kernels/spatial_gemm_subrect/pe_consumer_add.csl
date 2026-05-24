@@ -22,14 +22,17 @@ const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const route_iq      = @get_input_queue(7);
 const route_done_id: local_task_id = @get_local_task_id(10);
 
-// The routed tensor lands in C_in; D is host-supplied; the sum lives in Y.
+// Two buffers, not three — at M*N = 16 KiB (M=64) each, the original
+// C_in + D + Y triple alone exceeded the PE memory budget. The add is
+// element-wise so the output can alias one input; we reuse D as the
+// result buffer (D = C_in + D in place), and export D under the name
+// "Y" so the host runner is unchanged. C_in stays separate because the
+// fabric DSD needs a fixed receive buffer.
 var C_in = @zeros([ext]f32);
 var D    = @zeros([ext]f32);
-var Y    = @zeros([ext]f32);
 
 var C_in_ptr: [*]f32 = &C_in;
 var D_ptr:    [*]f32 = &D;
-var Y_ptr:    [*]f32 = &Y;
 
 fn main() void {
   // First wait for the on-fabric route to deliver C_in.
@@ -38,24 +41,24 @@ fn main() void {
   @fmovs(m, f, .{ .async = true, .activate = route_done_id });
 }
 
-// Once C_in has arrived, run the element-wise add Y = C_in + D and unblock
-// the host so it can read Y. fadds works on a single DSD for the whole
-// extent — no per-element loop in CSL — so the add is a single op.
+// Once C_in has arrived, compute D = C_in + D in place, then unblock the
+// host so it can read D (exported as both "D" and "Y").
 task route_done() void {
   const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
   const d = @get_dsd(mem1d_dsd, .{ .base_address = &D,    .extent = ext });
-  const y = @get_dsd(mem1d_dsd, .{ .base_address = &Y,    .extent = ext });
-  @fadds(y, c, d);
+  @fadds(d, c, d);
   sys_mod.unblock_cmd_stream();
 }
 
 comptime {
   @bind_local_task(route_done, route_done_id);
   @initialize_queue(route_iq, .{ .color = route_color });
-  // The host h2ds D before launching; reads Y after the launch returns.
-  // C_in stays internal — exposed (read-only-ish) for debugging only.
+  // The host h2ds D before launching; reads Y (= aliased D) after. C_in
+  // stays internal — exposed read-only for debugging.
   @export_symbol(C_in_ptr, "C_in");
   @export_symbol(D_ptr,    "D");
-  @export_symbol(Y_ptr,    "Y");
+  // Alias: D holds the post-add result; the host reads it under the
+  // standard "Y" name.
+  @export_symbol(D_ptr,    "Y");
   @export_symbol(main);
 }

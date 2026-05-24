@@ -62,19 +62,23 @@ const gather_done_id:  local_task_id = @get_local_task_id(16);
 const gather_exit_id:  local_task_id = @get_local_task_id(17);
 const route_done_id:   local_task_id = @get_local_task_id(18);
 
-const mpi_x = @import_module("./collectives_2d_subrect/pe.csl", .{
-    .dim_params = c2d_params.x,
-    .queues = [2]u16{2,4},
-    .dest_dsr_ids = [1]u16{1},
-    .src0_dsr_ids = [1]u16{1},
-    .src1_dsr_ids = [1]u16{1}
+// Hand-rolled minimal broadcast (replaces the vendored c2d module — its
+// 674 trimmed lines, imported twice, were the bulk of the .data.hi
+// overflow at P=4). x and y run on disjoint queue ids + DSR sets so
+// SUMMA can fire them concurrently in main(). DESIGN.md §17.5 slice 2c.
+const mpi_x = @import_module("./my_broadcast.csl", .{
+    .dim_params  = c2d_params.x,
+    .queue_id    = 2,
+    .dest_dsr_id = 1,
+    .src0_dsr_id = 1,
+    .src1_dsr_id = 1,
     });
-const mpi_y = @import_module("./collectives_2d_subrect/pe.csl", .{
-    .dim_params = c2d_params.y,
-    .queues = [2]u16{3,5},
-    .dest_dsr_ids = [1]u16{2},
-    .src0_dsr_ids = [1]u16{2},
-    .src1_dsr_ids = [1]u16{2}
+const mpi_y = @import_module("./my_broadcast.csl", .{
+    .dim_params  = c2d_params.y,
+    .queue_id    = 3,
+    .dest_dsr_id = 2,
+    .src0_dsr_id = 2,
+    .src1_dsr_id = 2,
     });
 
 // On WSE-2, memcpy uses input/output queue 0

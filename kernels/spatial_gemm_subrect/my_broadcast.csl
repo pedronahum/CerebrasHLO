@@ -1,0 +1,128 @@
+// CerebrasHLO minimal one-dim broadcast — replaces the vendored
+// collectives_2d_subrect module for SUMMA (DESIGN.md §17.5 slice 2c).
+//
+// SUMMA only needs the `broadcast` primitive from c2d; everything else
+// (scatter, gather, reduce_fadds, the filter-based FSM, the teardown
+// wavelets, the multi-state dispatch) is overhead that doubles per PE
+// because c2d is imported twice (mpi_x + mpi_y). This minimal module
+// drops the FSM and the teardowns: each PE's fmovs `.activate = callback`
+// fires its local callback when the transfer completes, so there's no
+// need for a separate teardown signal. Routes are reconfigured per call
+// (mirroring c2d's per-step `reset_routes`).
+//
+// Same shape as <collectives_2d_subrect/pe.csl> — caller passes
+// `dim_params` (a struct describing this dim's directions, NUM_PES,
+// origin, colour) plus the queue id and three DSR ids to keep x and y
+// instances DSR-disjoint when SUMMA fires them concurrently.
+
+param dim_params;
+
+// Output/input queue id (same number — they live on the same colour and
+// the queue family separates send vs receive).
+param queue_id: u16 = 2;
+// DSRs are loaded by @load_to_dsr and consumed by @mov32. SUMMA fires
+// mpi_x.broadcast and mpi_y.broadcast in the same task — they must use
+// disjoint DSR sets or one will clobber the other.
+param dest_dsr_id: u16 = 1;
+param src0_dsr_id: u16 = 1;
+param src1_dsr_id: u16 = 1;
+
+const dest_dsr = @get_dsr(dsr_dest, dest_dsr_id);
+const src0_dsr = @get_dsr(dsr_src0, src0_dsr_id);
+const src1_dsr = @get_dsr(dsr_src1, src1_dsr_id);
+
+const layout_module = @import_module("<layout>");
+const tile_config   = @import_module("<tile_config>");
+const color_config  = tile_config.color_config;
+
+const POS_DIR    = dim_params.POS_DIR;
+const NEG_DIR    = dim_params.NEG_DIR;
+const DATA_COLOR = dim_params.ids.DATA_COLOR_0;
+const NUM_PES    = dim_params.NUM_PES;
+const ORIGIN     = dim_params.origin;
+const DIM_ID     = dim_params.DIM_ID;
+
+const data_oq = @get_output_queue(queue_id);
+const data_iq = @get_input_queue(queue_id);
+
+// DSDs used for the broadcast (lengths overwritten per call).
+var fabout = @get_dsd(fabout_dsd,
+                      if (@is_arch("wse3")) .{ .extent = 1, .output_queue = data_oq }
+                      else .{ .extent = 1, .fabric_color = DATA_COLOR, .output_queue = data_oq });
+var fabin  = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = data_iq });
+var mem    = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> placeholder[i] });
+
+// Placeholder backing for the mem DSD initializer; @set_dsd_base_addr
+// retargets it before each transfer.
+var placeholder = @zeros([1]u32);
+
+// Local-dim coordinate within the sub-rect (0..NUM_PES-1).
+var pe_id: u16;
+var lib_initialized: bool = false;
+
+fn init() void {
+  var coords = [2]u16 { layout_module.get_x_coord(), layout_module.get_y_coord() };
+  pe_id = coords[DIM_ID] - ORIGIN;
+  lib_initialized = true;
+}
+
+// Reconfigure routes for a broadcast rooted at `root`. The root PE sends
+// (tx = POS_DIR + NEG_DIR + RAMP); every other PE forwards along its side
+// of the chain and pulls into RAMP locally.
+fn configure_for_root(root: u16) void {
+  const addr = color_config.get_color_config_addr(DATA_COLOR);
+  if (pe_id == root) {
+    if (pe_id == 0) {
+      color_config.reset_routes(addr, .{ .tx = POS_DIR, .rx = RAMP });
+    } else if (pe_id == NUM_PES - 1) {
+      color_config.reset_routes(addr, .{ .tx = NEG_DIR, .rx = RAMP });
+    } else {
+      color_config.reset_routes(addr, .{ .tx = [2]direction{POS_DIR, NEG_DIR}, .rx = RAMP });
+    }
+  } else {
+    if (pe_id == 0) {
+      color_config.reset_routes(addr, .{ .tx = RAMP, .rx = POS_DIR });
+    } else if (pe_id == NUM_PES - 1) {
+      color_config.reset_routes(addr, .{ .tx = RAMP, .rx = NEG_DIR });
+    } else if (pe_id < root) {
+      color_config.reset_routes(addr, .{ .tx = [2]direction{RAMP, NEG_DIR}, .rx = POS_DIR });
+    } else {
+      color_config.reset_routes(addr, .{ .tx = [2]direction{RAMP, POS_DIR}, .rx = NEG_DIR });
+    }
+  }
+  // Clear any latent teardown-in-progress bit so the queue accepts traffic.
+  tile_config.teardown.exit(DATA_COLOR);
+}
+
+// User-facing broadcast: reconfigure routes for this root, then fire one
+// async fmovs (the root sends from buf, everyone else receives into buf).
+// `callback` is the local_task_id that fires when this PE's transfer
+// completes — independent at each PE, so no global teardown is needed.
+fn broadcast(root: u16, buf: [*]u32, count: u16, callback: local_task_id) void {
+  @assert(lib_initialized);
+  configure_for_root(root);
+
+  if (pe_id == root) {
+    // mem -> fabout: async + activate go on the fabric DSD.
+    fabout = @set_dsd_length(fabout, count);
+    mem    = @set_dsd_length(mem, count);
+    mem    = @set_dsd_base_addr(mem, buf);
+    @load_to_dsr(dest_dsr, fabout, .{ .async = true, .activate = callback });
+    @load_to_dsr(src1_dsr, mem);
+    @mov32(dest_dsr, src1_dsr, .{ .async = true });
+  } else {
+    // fabin -> mem: dest is mem (sync load), src is fabin (async + activate).
+    fabin = @set_dsd_length(fabin, count);
+    mem   = @set_dsd_length(mem, count);
+    mem   = @set_dsd_base_addr(mem, buf);
+    @load_to_dsr(dest_dsr, mem);
+    @load_to_dsr(src1_dsr, fabin, .{ .async = true, .activate = callback });
+    @mov32(dest_dsr, src1_dsr, .{ .async = true });
+  }
+}
+
+comptime {
+  @initialize_queue(data_iq, .{ .color = DATA_COLOR });
+  @initialize_queue(data_oq,
+    if (@is_arch("wse3")) .{ .color = DATA_COLOR } else .{});
+}

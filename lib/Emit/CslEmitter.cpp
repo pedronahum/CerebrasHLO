@@ -1488,11 +1488,15 @@ FailureOr<EmitResult> emitComposedSpatialAdd(ProgramOp program) {
   result.layoutCsl = kSpatialGemmSubrectLayoutCsl;
   result.peCsl     = kSpatialGemmSubrectPeCsl;
   result.extraFiles = {
-      {"filler.csl",                            kSpatialGemmSubrectFillerCsl},
-      {"pe_consumer.csl",                       kSpatialGemmSubrectConsumerCsl},
-      {"pe_consumer_add.csl",                   kSpatialGemmSubrectConsumerAddCsl},
-      {"collectives_2d_subrect/params.csl",     kSpatialGemmSubrectC2dParamsCsl},
-      {"collectives_2d_subrect/pe.csl",         kSpatialGemmSubrectC2dPeCsl},
+      {"filler.csl",                              kSpatialGemmSubrectFillerCsl},
+      {"pe_consumer.csl",                         kSpatialGemmSubrectConsumerCsl},
+      {"pe_consumer_add.csl",                     kSpatialGemmSubrectConsumerAddCsl},
+      {"my_broadcast.csl",                        kSpatialGemmSubrectMyBroadcastCsl},
+      // c2d/params.csl is still used by layout.csl for the DimParams
+      // struct shape; the rest of the vendor fork is no longer imported
+      // anywhere but stays embedded for the buffered run_gather.sh path.
+      {"collectives_2d_subrect/params.csl",       kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl",           kSpatialGemmSubrectC2dPeCsl},
       {"collectives_2d_subrect/ctrl_wavelet.csl", kSpatialGemmSubrectC2dCtrlCsl},
   };
   {

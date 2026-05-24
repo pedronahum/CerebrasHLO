@@ -15,16 +15,16 @@
 // streaming gather (forward each slab on the route as it arrives, never
 // buffering the full M*N at PE-0).
 "xern.kernel"() <{sym_name = "spatial_then_add"}> ({
-^entry(%A: !xern.tensor<[<"M", 48>, <"K", 48>], f32>,
-       %B: !xern.tensor<[<"K", 48>, <"N", 48>], f32>,
-       %D: !xern.tensor<[<"M", 48>, <"N", 48>], f32>):
+^entry(%A: !xern.tensor<[<"M", 64>, <"K", 64>], f32>,
+       %B: !xern.tensor<[<"K", 64>, <"N", 64>], f32>,
+       %D: !xern.tensor<[<"M", 64>, <"N", 64>], f32>):
   %C = "xern.contract"(%A, %B) <{contracted_indices = ["K"]}>
-      : (!xern.tensor<[<"M", 48>, <"K", 48>], f32>,
-         !xern.tensor<[<"K", 48>, <"N", 48>], f32>)
-      -> !xern.tensor<[<"M", 48>, <"N", 48>], f32>
+      : (!xern.tensor<[<"M", 64>, <"K", 64>], f32>,
+         !xern.tensor<[<"K", 64>, <"N", 64>], f32>)
+      -> !xern.tensor<[<"M", 64>, <"N", 64>], f32>
   %Y = "xern.add"(%C, %D)
-      : (!xern.tensor<[<"M", 48>, <"N", 48>], f32>,
-         !xern.tensor<[<"M", 48>, <"N", 48>], f32>)
-      -> !xern.tensor<[<"M", 48>, <"N", 48>], f32>
-  "xern.return"(%Y) : (!xern.tensor<[<"M", 48>, <"N", 48>], f32>) -> ()
+      : (!xern.tensor<[<"M", 64>, <"N", 64>], f32>,
+         !xern.tensor<[<"M", 64>, <"N", 64>], f32>)
+      -> !xern.tensor<[<"M", 64>, <"N", 64>], f32>
+  "xern.return"(%Y) : (!xern.tensor<[<"M", 64>, <"N", 64>], f32>) -> ()
 }) : () -> ()
