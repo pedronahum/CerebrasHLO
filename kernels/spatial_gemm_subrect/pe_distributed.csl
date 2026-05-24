@@ -1,0 +1,145 @@
+// CerebrasHLO slice 3 stays-distributed pe.csl (DESIGN.md §17.5 slice 3).
+//
+// SUMMA on a PxP sub-block followed by an in-place per-PE elementwise op.
+// No gather, no scatter — the result stays block-sharded (cliff layout)
+// across the sub-block. Host reads `C` back as P*P cliff slabs.
+//
+// This is the slice-3 perf win: the per-stage gather/scatter overhead the
+// slice-2c.3 / 2d / 2b.3 path pays at every consumer cell goes away —
+// elementwise ops run trivially per-PE on each block's local slab. For
+// a chained `gemm₁ → gelu → gemm₂` chain (the transformer FFN), each
+// intermediate stays in cliff layout and feeds the next SUMMA directly
+// (since C[i]'s cliff layout matches A[i+1]'s when M=K=N).
+//
+// MVP: one SUMMA + one in-place add (post_op=1). N-stage extension is
+// the next increment.
+
+param c2d_params;
+param memcpy_params;
+
+// Matrix size params (per-PE block of A/B/C/D)
+param Mt: i16;
+param Kt: i16;
+param Nt: i16;
+
+// Sub-block edge (SUMMA P).
+param P: u16;
+
+// post_op: 0 = none (just SUMMA, export C), 1 = add (C = A@B + D).
+// Other ops (gelu/mul/sub/div/rmsnorm) will be added alongside.
+param post_op: u16 = 1;
+
+const EXIT:            local_task_id = @get_local_task_id(12);
+const compute_task_id: local_task_id = @get_local_task_id(13);
+const x_task_id:       local_task_id = @get_local_task_id(14);
+const y_task_id:       local_task_id = @get_local_task_id(15);
+
+const mpi_x = @import_module("./my_broadcast.csl", .{
+    .dim_params  = c2d_params.x,
+    .queue_id    = 2,
+    .dest_dsr_id = 1,
+    .src0_dsr_id = 1,
+    .src1_dsr_id = 1,
+    });
+const mpi_y = @import_module("./my_broadcast.csl", .{
+    .dim_params  = c2d_params.y,
+    .queue_id    = 3,
+    .dest_dsr_id = 2,
+    .src0_dsr_id = 2,
+    .src1_dsr_id = 2,
+    });
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+// Local A, B, C, D — cliff-distributed across the sub-block.
+var A_tile = @zeros([Mt*Kt]f32);
+var B_tile = @zeros([Kt*Nt]f32);
+var C_tile = @zeros([Mt*Nt]f32);
+var D_tile = @zeros([Mt*Nt]f32);
+
+var ptr_A : [*]f32 = &A_tile;
+var ptr_B : [*]f32 = &B_tile;
+var ptr_C : [*]f32 = &C_tile;
+var ptr_D : [*]f32 = &D_tile;
+
+// In-flight broadcast staging buffers.
+var A_buffer = @zeros([Mt*Kt]f32);
+var B_buffer = @zeros([Kt*Nt]f32);
+
+var px: u16;
+var py: u16;
+var step: u16 = 0;
+
+task x_done() void { @activate(compute_task_id); }
+task y_done() void { @unblock(compute_task_id); }
+
+fn summa_main() void {
+  @assert(step < P);
+  if (step == 0) {
+    mpi_x.init();
+    mpi_y.init();
+    px = mpi_x.pe_id;
+    py = mpi_y.pe_id;
+  }
+  const Ap = if (px == step) &A_tile else &A_buffer;
+  const Bp = if (py == step) &B_tile else &B_buffer;
+  mpi_x.broadcast(step, @ptrcast([*]u32, Ap), Mt * Kt, x_task_id);
+  mpi_y.broadcast(step, @ptrcast([*]u32, Bp), Kt * Nt, y_task_id);
+}
+
+fn main() void {
+  summa_main();
+}
+
+task compute() void {
+  const Ap = if (px == step) &A_tile else &A_buffer;
+  const Bp = if (py == step) &B_tile else &B_buffer;
+
+  var A_dsd  = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
+  A_dsd = @set_dsd_base_addr(A_dsd, Ap);
+
+  for (@range(i16, Kt)) |k| {
+    var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
+    for (@range(i16, Nt)) |j| {
+      const b = Bp.*[j*Kt + k];
+      @fmacs(C_dsd, C_dsd, A_dsd, b);
+      C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
+    }
+    A_dsd = @increment_dsd_offset(A_dsd, Mt, f32);
+  }
+
+  step += 1;
+  @block(compute_task_id);
+  if (step != P) {
+    summa_main();
+  } else {
+    @activate(EXIT);
+  }
+}
+
+// Slice-3 post-op: apply the requested per-PE elementwise op on the local
+// slab (C += D for post_op=1), then release the host. The result stays
+// in C_tile (cliff layout); the host reads it via the "C" symbol on each
+// block PE.
+task f_exit() void {
+  if (post_op == 1) {
+    // C = C + D in place, element-wise on the local slab.
+    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+    const d = @get_dsd(mem1d_dsd, .{ .base_address = &D_tile, .extent = Mt * Nt });
+    @fadds(c, c, d);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(f_exit, EXIT);
+  @bind_local_task(compute, compute_task_id);
+  @bind_local_task(x_done, x_task_id);
+  @bind_local_task(y_done, y_task_id);
+  @block(compute_task_id);
+  @export_symbol(ptr_A, "A");
+  @export_symbol(ptr_B, "B");
+  @export_symbol(ptr_C, "C");
+  @export_symbol(ptr_D, "D");
+  @export_symbol(main);
+}

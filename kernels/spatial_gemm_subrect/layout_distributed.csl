@@ -1,0 +1,71 @@
+// CerebrasHLO slice 3 stays-distributed layout (DESIGN.md §17.5 slice 3).
+//
+// Single PxP SUMMA sub-block at (Cb, Rb) running pe_distributed.csl,
+// which is SUMMA + in-place per-PE elementwise add on the local slab.
+// No gather, no scatter, no consumer cell — the output stays cliff-
+// sharded across the block and the host reads it back as P*P slabs.
+//
+// This is the minimum slice-3 demonstration. Multi-stage chains and
+// other post-ops (gelu/mul/sub/div/rmsnorm in place) are follow-ups.
+
+param W: u16;
+param H: u16;
+param Cb: u16;
+param Rb: u16;
+param P: u16;
+param Mt: u16;
+param Kt: u16;
+param Nt: u16;
+param post_op: u16 = 1;  // 1 = add (only kind wired in MVP)
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = W,
+  .height = H,
+});
+const c2d = @import_module("./collectives_2d_subrect/params.csl");
+
+layout {
+  @set_rectangle(W, H);
+
+  var Px: u16 = 0;
+  while (Px < P) : (Px += 1) {
+    const memcpy_params_summa = memcpy.get_params(Cb + Px);
+    var Py: u16 = 0;
+    while (Py < P) : (Py += 1) {
+      const c2d_params = c2d.get_params(Px, Py, P, P, Cb, Rb, .{
+        .x_colors      = .{ @get_color(0),         @get_color(1) },
+        .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+        .y_colors      = .{ @get_color(4),         @get_color(5) },
+        .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+      });
+      @set_tile_code(Cb + Px, Rb + Py, "pe_distributed.csl", .{
+        .memcpy_params = memcpy_params_summa,
+        .c2d_params = c2d_params,
+        .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,
+        .post_op = post_op,
+      });
+    }
+  }
+
+  // Filler everywhere else.
+  var fx: u16 = 0;
+  while (fx < W) : (fx += 1) {
+    const memcpy_params_filler = memcpy.get_params(fx);
+    var fy: u16 = 0;
+    while (fy < H) : (fy += 1) {
+      const in_block = (fx >= Cb) and (fx < Cb + P) and
+                       (fy >= Rb) and (fy < Rb + P);
+      if (!in_block) {
+        @set_tile_code(fx, fy, "filler.csl", .{
+          .memcpy_params = memcpy_params_filler,
+        });
+      }
+    }
+  }
+
+  @export_name("A", [*]f32, true);
+  @export_name("B", [*]f32, true);
+  @export_name("C", [*]f32, true);
+  @export_name("D", [*]f32, true);
+  @export_name("main", fn()void);
+}
