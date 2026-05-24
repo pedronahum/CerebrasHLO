@@ -5936,10 +5936,19 @@ FailureOr<EmitResult> emitPipeline(ProgramOp program) {
     return emitGraphPipeline(rects, ks, program, tiles);
   }
   // @gelu (a unary kernel) is handled only by the generic composer — the
-  // specialised composers' stage models assume binary kernels.
+  // specialised composers' stage models assume binary kernels. Any
+  // non-root kernel that's not @gemm or @rmsnorm also can't ride the
+  // linear chain — emitLinearPipeline gates pipeline stages 1..N-1 to
+  // those two callees only, so e.g. a `gemm -> add` chain has to go to
+  // the graph composer here.
   for (KernelOp k : ks)
     if (k.getCallee() == "gelu")
       return emitGraphPipeline(rects, ks, program);
+  for (int i = 1; i < n; ++i) {
+    StringRef c = ks[i].getCallee();
+    if (c != "gemm" && c != "rmsnorm")
+      return emitGraphPipeline(rects, ks, program);
+  }
   // A bf16 tensor anywhere routes the program to the generic composer — the
   // specialised composers validate f32-only operands. (The device computes
   // f32 regardless; bf16 is a host-boundary dtype, DESIGN §5.4.)

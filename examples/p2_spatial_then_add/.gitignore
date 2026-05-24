@@ -1,2 +1,4 @@
 csl/
+csl_baseline/
 *.fabric.mlir
+*.baseline.fabric.mlir

@@ -1,0 +1,5 @@
+case,kernel,m,cycles,fabric,tiles
+standalone_gemm,single_pe,56,5166472,8x3,10
+standalone_gemm,spatial_16pe,56,89642,16x8,88
+composed_gemm_add,single_pe_per_op,32,171370,11x3,13
+composed_gemm_add,slice2d_spatial,32,111643,13x4,26

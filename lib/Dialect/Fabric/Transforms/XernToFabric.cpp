@@ -2255,6 +2255,9 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
         rowT = rowTiles;
+      } else if (rowTiles == 1) {
+        // Explicit single-band override — disables auto-row-tile. Pair
+        // with `--gemm-grid=1` for a true single-PE-per-op baseline.
       } else if (!blockerOp) {
         int64_t M = dtensor(cast<xern::TensorType>(
                                 ops[0]->getResult(0).getType()))
@@ -2360,6 +2363,10 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           return signalPassFailure();
         }
         spatialP[i] = gemmGrid;
+      } else if (gemmGrid == 1) {
+        // Explicit single-PE override — disables auto-spatial. Useful for
+        // a head-to-head baseline against the spatial path on the same
+        // graph (the "what does slice 2 buy" benchmark).
       } else if (rowTiles <= 1) { // auto — defer to an explicit --row-tiles
         int64_t P = autoGemmGrid(M, K, N);
         if (P > 1)
