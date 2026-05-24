@@ -1,0 +1,50 @@
+// CerebrasHLO sub-rect downstream consumer with a @gelu kernel
+// (DESIGN.md §17.5 slice 2d coverage — the FFN's gemm→gelu pattern).
+//
+// Receives the gathered gemm output on `route_color` (snake-ordered slabs),
+// then applies gelu in place. Single buffer: C_in is reused as the output
+// to fit larger M in PE memory (same trick as pe_consumer_add.csl). gelu
+// is `y = x * sig(1.702*x)` (the SiLU-approx GELU used elsewhere in the
+// project; CSL's <math> has sig but no exp, so the sigmoid form is the
+// idiomatic choice — DESIGN §6).
+
+param memcpy_params;
+param route_color: color;
+param ext:         i32;  // element count of the routed tensor (= M*N)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
+
+const route_iq      = @get_input_queue(7);
+const route_done_id: local_task_id = @get_local_task_id(10);
+
+// One buffer: the routed C lands in C_in, then C_in <- gelu(C_in) in place.
+// Exported under "C_in" (debug) and "Y" (host runner reads the result).
+var C_in = @zeros([ext]f32);
+var C_in_ptr: [*]f32 = &C_in;
+
+fn main() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = ext, .input_queue = route_iq });
+  @fmovs(m, f, .{ .async = true, .activate = route_done_id });
+}
+
+// gelu in place — y = x * sig(1.702*x). CSL <math>'s sig is per-scalar,
+// so we walk the buffer element-wise (no vector sig). At M=64, ext=4096,
+// so ~4k scalar ops; the gemm side dominates the wall time.
+task route_done() void {
+  for (@range(i16, @as(i16, ext))) |i| {
+    const x: f32 = C_in[i];
+    C_in[i] = x * math.sig(1.702 * x);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(route_done, route_done_id);
+  @initialize_queue(route_iq, .{ .color = route_color });
+  @export_symbol(C_in_ptr, "C_in");
+  // Alias: C_in holds the post-gelu result; the host reads it as "Y".
+  @export_symbol(C_in_ptr, "Y");
+  @export_symbol(main);
+}
