@@ -57,6 +57,7 @@ const mpi_y = @import_module("./my_broadcast.csl", .{
     });
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math    = @import_module("<math>");
 
 // Local A_tile holds the current stage's A. Stage 0: host-loaded.
 // Stage k>0: copied from previous stage's C_tile in advance_stage().
@@ -142,16 +143,40 @@ task compute() void {
 }
 
 // Apply this stage's post-op on C_tile (in place).
+// Kinds (match the slice-2d consumer set):
+//   0 = passthrough, 1 = add (C += D), 2 = gelu (no D),
+//   3 = mul (C *= D), 4 = sub (C = C - D), 5 = div (C /= D).
+// 6 = rmsnorm is queued (needs an in-block per-row reduction).
 fn apply_post_op() void {
-  const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
-  const d_ptr = cur_D_ptr();
-  const d = @get_dsd(mem1d_dsd, .{ .base_address = d_ptr, .extent = Mt * Nt });
   if (post_op == 1) {
+    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+    const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = Mt * Nt });
     @fadds(c, c, d);
   } else if (post_op == 3) {
+    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+    const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = Mt * Nt });
     @fmuls(c, c, d);
+  } else if (post_op == 2) {
+    // gelu (SiLU-approx): C[i] = C[i] * sig(1.702 * C[i]). CSL <math>
+    // has scalar sig; loop per element on the local slab.
+    for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
+      const x: f32 = C_tile[i];
+      C_tile[i] = x * math.sig(1.702 * x);
+    }
+  } else if (post_op == 4) {
+    // sub: C[i] = C[i] - D[i]. CSL lacks @fsubs DSD; scalar loop.
+    const d_ptr = cur_D_ptr();
+    for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
+      C_tile[i] = C_tile[i] - d_ptr[i];
+    }
+  } else if (post_op == 5) {
+    // div: C[i] = C[i] / D[i]. No DSD; scalar loop.
+    const d_ptr = cur_D_ptr();
+    for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
+      C_tile[i] = C_tile[i] / d_ptr[i];
+    }
   }
-  // post_op == 0: no-op. post_op == 2/4/5: TODO.
+  // post_op == 0: no-op. post_op == 6 (rmsnorm): queued.
 }
 
 // After this stage finishes: promote C_tile -> A_tile for the next stage,

@@ -2277,16 +2277,19 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
     gemmRect.emitOpError("composed spatial distributed: malformed pattern");
     return failure();
   }
-  // Slice-3 MVP supports the same six consumer kinds as the slice-2d
-  // path, but only add (1) and mul (3) are wired in pe_distributed.csl
-  // today. Others fall through to slice 2d via the dispatch.
+  // Five of the six slice-2d consumer kinds are wired in
+  // pe_distributed.csl: add (1), gelu (2), mul (3), sub (4), div (5).
+  // rmsnorm (6) needs an in-block per-row reduction and is queued.
   StringRef opCallee = opK.getCallee();
   unsigned postOp;
   if (opCallee == "add" && opDists.size() == 1) postOp = 1;
+  else if (opCallee == "gelu" && opDists.size() == 0) postOp = 2;
   else if (opCallee == "mul" && opDists.size() == 1) postOp = 3;
+  else if (opCallee == "sub" && opDists.size() == 1) postOp = 4;
+  else if (opCallee == "div" && opDists.size() == 1) postOp = 5;
   else {
-    opK.emitOpError("composed spatial distributed: only @add and @mul are "
-                    "wired in pe_distributed.csl today (got ")
+    opK.emitOpError("composed spatial distributed: rmsnorm not yet wired "
+                    "in pe_distributed.csl (got ")
         << opCallee << " with " << opDists.size() << " dist(s) — falls "
         << "through to slice 2d)";
     return failure();
@@ -2319,7 +2322,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
 
   std::string gemmA = gemmDists[0].getName().str();
   std::string gemmB = gemmDists[1].getName().str();
-  std::string opD = opDists[0].getName().str();
+  std::string opD = opDists.empty() ? std::string{} : opDists[0].getName().str();
   std::string outY = collectY.getName().str();
 
   int Cb = 1, Rb = 0;
@@ -2360,11 +2363,13 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
        << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
        << "    { \"name\": \"" << gemmB << "\", \"shape\": [" << K_dim << ", "
        << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
-       << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
-       << "    { \"name\": \"" << opD << "\", \"shape\": [" << M << ", " << N
-       << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": [" << Cb
-       << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
-       << "  ],\n"
+       << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
+    if (postOp != 2) {  // every kind except gelu takes a host D operand
+      os << ",\n    { \"name\": \"" << opD << "\", \"shape\": [" << M << ", "
+         << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
+         << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
+    }
+    os << "\n  ],\n"
        << "  \"outputs\": [\n"
        << "    { \"name\": \"" << outY << "\", \"shape\": [" << M << ", " << N
        << "], \"dtype\": \"f32\", \"device_name\": \"C\", \"pe\": [" << Cb
@@ -7564,7 +7569,9 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       rects[1].walk([&](KernelOp k) { aK = k; });
       if (gK && aK && gK.getCallee() == "gemm") {
         if (PreferDistributed &&
-            (aK.getCallee() == "add" || aK.getCallee() == "mul")) {
+            (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
+             aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
+             aK.getCallee() == "div")) {
           auto r = emitComposedSpatialDistributed(program);
           if (succeeded(r)) return r;
           // Distributed emission failed (e.g., shape not square) — fall
