@@ -1,16 +1,16 @@
 // CerebrasHLO sub-rect SUMMA layout — multi-block (DESIGN.md §17.5 slice
-// 2b.3 MVP). Places K=2 independent PxP SUMMA tiles at disjoint origins
-// (Cb_i, Rb_i) inside a wider (W, H) composer grid, each followed by its
-// own [1,1] consumer cell at (cc_i, cr_i). The two blocks are
-// computationally independent — no inter-block routes, just two
-// gemm→consumer chains running in parallel on the same wafer.
+// 2b.3). Places `num_blocks` (2..4) independent PxP SUMMA tiles at
+// disjoint origins (Cb_i, Rb_i) inside a wider (W, H) composer grid,
+// each followed by its own [1,1] consumer cell at (cc_i, cr_i). All
+// blocks are computationally independent — no inter-block routes, just
+// N gemm→consumer chains running in parallel on the same wafer.
 //
 // Colours: each block reuses the same set (c2d 0/1/4/5, gather hops
 // 6..6+P*P-2, route hop) but on its own disjoint PEs, so there's no
 // cross-talk. Setting @set_color_config(col, row, c, ...) is per-PE,
 // not global.
 
-// Composer-wide grid + uniform SUMMA dims (same across both blocks).
+// Composer-wide grid + uniform SUMMA dims (same across all blocks).
 param W: u16;
 param H: u16;
 param P: u16;
@@ -21,9 +21,11 @@ param gather: u16 = 0;
 param route_out: u16 = 0;
 param streaming: u16 = 0;
 param route_color_id: u16 = 2;
-// Per-block params: block 0 + block 1. consumer_col / consumer_row /
-// consumer_kind are 1-byte per block; the route_color_id stays shared
-// (color id 2 reused on disjoint PE pairs).
+// Number of active sub-blocks. Blocks 0..num_blocks-1 are placed; the
+// per-block params for indices ≥ num_blocks are ignored. 2 ≤ K ≤ 4.
+param num_blocks: u16 = 2;
+// Per-block params. Defaults of 0 for the unused blocks (we only call
+// place_block when num_blocks >= i+1).
 param Cb0: u16;
 param Rb0: u16;
 param consumer_col0: u16;
@@ -34,6 +36,16 @@ param Rb1: u16;
 param consumer_col1: u16;
 param consumer_row1: u16;
 param consumer_kind1: u16 = 0;
+param Cb2: u16 = 0;
+param Rb2: u16 = 0;
+param consumer_col2: u16 = 0;
+param consumer_row2: u16 = 0;
+param consumer_kind2: u16 = 0;
+param Cb3: u16 = 0;
+param Rb3: u16 = 0;
+param consumer_col3: u16 = 0;
+param consumer_row3: u16 = 0;
+param consumer_kind3: u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -186,25 +198,42 @@ fn place_block(Cb: u16, Rb: u16,
 layout {
   @set_rectangle(W, H);
 
-  // Two independent SUMMA sub-blocks + their consumers.
+  // Place active sub-blocks + their consumers. We always call
+  // place_block for indices 0 and 1 (num_blocks ≥ 2 guaranteed); blocks
+  // 2 and 3 are conditional.
   place_block(Cb0, Rb0, consumer_col0, consumer_row0, consumer_kind0);
   place_block(Cb1, Rb1, consumer_col1, consumer_row1, consumer_kind1);
+  if (num_blocks >= 3) {
+    place_block(Cb2, Rb2, consumer_col2, consumer_row2, consumer_kind2);
+  }
+  if (num_blocks >= 4) {
+    place_block(Cb3, Rb3, consumer_col3, consumer_row3, consumer_kind3);
+  }
 
-  // Filler everywhere not in either sub-block and not a consumer cell.
+  // Filler everywhere not in an active sub-block and not a consumer cell.
   var fx: u16 = 0;
   while (fx < W) : (fx += 1) {
     var fy: u16 = 0;
     const memcpy_params_filler = memcpy.get_params(fx);
     while (fy < H) : (fy += 1) {
-      const in_summa0 = (fx >= Cb0) and (fx < Cb0 + P) and
-                       (fy >= Rb0) and (fy < Rb0 + P);
-      const in_summa1 = (fx >= Cb1) and (fx < Cb1 + P) and
-                       (fy >= Rb1) and (fy < Rb1 + P);
-      const is_consumer0 = (route_out > 0) and (fx == consumer_col0) and
-                          (fy == consumer_row0);
-      const is_consumer1 = (route_out > 0) and (fx == consumer_col1) and
-                          (fy == consumer_row1);
-      if (!in_summa0 and !in_summa1 and !is_consumer0 and !is_consumer1) {
+      const in_b0 = (fx >= Cb0) and (fx < Cb0 + P) and
+                    (fy >= Rb0) and (fy < Rb0 + P);
+      const in_b1 = (fx >= Cb1) and (fx < Cb1 + P) and
+                    (fy >= Rb1) and (fy < Rb1 + P);
+      const in_b2 = (num_blocks >= 3) and (fx >= Cb2) and (fx < Cb2 + P) and
+                    (fy >= Rb2) and (fy < Rb2 + P);
+      const in_b3 = (num_blocks >= 4) and (fx >= Cb3) and (fx < Cb3 + P) and
+                    (fy >= Rb3) and (fy < Rb3 + P);
+      const is_c0 = (route_out > 0) and (fx == consumer_col0) and
+                    (fy == consumer_row0);
+      const is_c1 = (route_out > 0) and (fx == consumer_col1) and
+                    (fy == consumer_row1);
+      const is_c2 = (route_out > 0) and (num_blocks >= 3) and
+                    (fx == consumer_col2) and (fy == consumer_row2);
+      const is_c3 = (route_out > 0) and (num_blocks >= 4) and
+                    (fx == consumer_col3) and (fy == consumer_row3);
+      if (!in_b0 and !in_b1 and !in_b2 and !in_b3 and
+          !is_c0 and !is_c1 and !is_c2 and !is_c3) {
         @set_tile_code(fx, fy, "filler.csl", .{
           .memcpy_params = memcpy_params_filler,
         });
