@@ -53,6 +53,25 @@ param route_ext:   i32   = 0;
 // any standalone C_full read on PE(Cb, Rb).
 param streaming:   u16   = 0;
 
+// Slice 2b.3 CHAINED (DESIGN.md §17.5) — block_2's input scatter. When
+// `scatter_in > 0`, this PE participates in a pre-SUMMA scatter chain:
+// snake-0 receives the M*N tensor from an inter-block route on
+// `scatter_route_color` (= consumer_1's outgoing), keeps the first slab
+// as its own A_tile, and forwards remaining slabs along the snake. Each
+// successor takes its first received slab as its own A_tile and forwards
+// the rest. After scatter completes on every PE, the snake hop colours
+// (configured by the layout for the SCATTER direction) are run-time
+// flipped to GATHER direction via tile_config.color_config.reset_routes
+// so the post-SUMMA gather can use the SAME 15 colours in reverse
+// (P²-1 + P²-1 = 30 > 21 free fabric colours at P=4, so reuse is forced).
+//
+// snake-0 receives on scatter_route_color from the route; snake-k>0
+// receives on hop_color(k-1) (= scatter_recv_color). Outgoing hop is
+// hop_color(k) (= scatter_send_color); snake-(P²-1) has no outgoing.
+param scatter_in:         u16   = 0;
+param scatter_recv_color: color;
+param scatter_send_color: color;
+
 // Task IDs
 const EXIT:            local_task_id = @get_local_task_id(12);
 const compute_task_id: local_task_id = @get_local_task_id(13);
@@ -61,6 +80,9 @@ const y_task_id:       local_task_id = @get_local_task_id(15);
 const gather_done_id:  local_task_id = @get_local_task_id(16);
 const gather_exit_id:  local_task_id = @get_local_task_id(17);
 const route_done_id:   local_task_id = @get_local_task_id(18);
+// Slice 2b.3 chained: scatter-into-block FSM (DESIGN.md §17.5).
+const scatter_recv_done_id: local_task_id = @get_local_task_id(19);
+const scatter_send_done_id: local_task_id = @get_local_task_id(20);
 
 // Hand-rolled minimal broadcast (replaces the vendored c2d module — its
 // 674 trimmed lines, imported twice, were the bulk of the .data.hi
@@ -123,6 +145,17 @@ const gather_oq = @get_output_queue(6);
 // Disjoint queue for the post-gather route hand-off so it can't race
 // the in-block gather chain on the same color resources.
 const route_oq  = @get_output_queue(7);
+// Scatter chain queues — queue id 4 is free (my_broadcast uses 2 and 3,
+// gather uses 6, route uses 7). Same id for iq + oq sides; each side
+// gets its own colour binding via @initialize_queue (same pattern as
+// gather on queue 6). Scatter's incoming colour is `scatter_recv_color`
+// (snake-0 from the inter-block route; snake-k>0 from the previous
+// snake hop, which uses the SAME physical hop colour as gather's
+// send_color but in the FORWARD direction at scatter time — the layout
+// starts hops in scatter direction and the pe flips them to gather
+// direction in finish_scatter()).
+const scatter_iq = @get_input_queue(4);
+const scatter_oq = @get_output_queue(4);
 
 var px: u16;
 var py: u16;
@@ -136,7 +169,11 @@ task y_done() void {
 }
 
 var step: u16 = 0;
-fn main() void {
+
+// summa_main: one iteration of SUMMA's outer broadcast loop. Re-entered
+// from the compute task at the end of each step. Renamed from `main`
+// because slice 2b.3 chained needs to gate SUMMA on a scatter completion.
+fn summa_main() void {
   @assert(step < P);
 
   // The first time through we need to initialize our state
@@ -152,6 +189,18 @@ fn main() void {
   const Bp = if (py == step) &B_tile else &B_buffer;
   mpi_x.broadcast(step, @ptrcast([*]u32, Ap), Mt * Kt, x_task_id);
   mpi_y.broadcast(step, @ptrcast([*]u32, Bp), Kt * Nt, y_task_id);
+}
+
+// Host-launched entry. When scatter_in is set, run the pre-SUMMA scatter
+// chain first; A_tile only becomes valid after scatter completes on this
+// PE. Otherwise (the common slice-2c / slice-2d path), A_tile was host-
+// loaded in cliff layout and we start SUMMA directly.
+fn main() void {
+  if (scatter_in > 0) {
+    scatter_start();
+  } else {
+    summa_main();
+  }
 }
 
 task compute() void {
@@ -177,9 +226,104 @@ task compute() void {
   @block(compute_task_id);
 
   if (step != P) {
-    main();
+    summa_main();
   } else {
     @activate(EXIT);
+  }
+}
+
+// ---- Slice 2b.3 chained: pre-SUMMA scatter into the block ----
+//
+// When scatter_in > 0, each block_2 PE receives its A_tile via the
+// snake chain before SUMMA starts. The chain flows FORWARD: snake-0
+// (= PE(Cb, Rb)) takes its incoming wavelets from the inter-block
+// route on `scatter_recv_color`; snake-k>0 takes them from the
+// previous snake position on the same hop colour. Streaming layout —
+// each PE processes one SLAB at a time, keeping the first slab as its
+// own A_tile and forwarding the rest to snake-(k+1).
+//
+// Each PE k receives (P*P - k) slabs (its own + the (P*P - 1 - k) it
+// forwards). Snake-(P*P - 1) just receives one slab and is done; every
+// other PE chains the tail along.
+
+var scatter_recvd: i16 = 0;
+var scatter_sent:  i16 = 0;
+const SCATTER_TOTAL_RECV: i16 = @as(i16, P) * @as(i16, P) - @as(i16, snake_pos);
+const SCATTER_TOTAL_SEND: i16 = SCATTER_TOTAL_RECV - @as(i16, 1);
+
+// Receive one SLAB. The first received slab stays as this PE's A_tile;
+// subsequent ones land in gather_buf (reused as the in-flight stage —
+// the gather phase is post-SUMMA, so the buffer is free at scatter
+// time).
+fn scatter_recv_one() void {
+  const dst_addr = if (scatter_recvd == 0)
+                      @ptrcast([*]f32, &A_tile)
+                   else
+                      @ptrcast([*]f32, &gather_buf);
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = dst_addr,
+                                   .extent = SLAB });
+  const f = @get_dsd(fabin_dsd, .{ .extent = SLAB,
+                                   .input_queue = scatter_iq });
+  @fmovs(m, f, .{ .async = true, .activate = scatter_recv_done_id });
+}
+
+fn scatter_send_one() void {
+  // Forward the slab that just landed in gather_buf to snake-(k+1).
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &gather_buf,
+                                   .extent = SLAB });
+  const f = @get_dsd(fabout_dsd, if (@is_arch("wse3")) .{
+              .extent = SLAB, .output_queue = scatter_oq
+            } else .{
+              .fabric_color = scatter_send_color, .extent = SLAB,
+              .output_queue = scatter_oq
+            });
+  @fmovs(f, m, .{ .async = true, .activate = scatter_send_done_id });
+}
+
+fn scatter_start() void {
+  scatter_recv_one();
+}
+
+// Stub: after scatter completes on this PE, flip the snake hop colour
+// routes from SCATTER direction (forward) to GATHER direction (backward)
+// so the post-SUMMA gather can reuse them. Uses
+// tile_config.color_config.reset_routes — same API c2d uses for its
+// multi-step broadcasts. Not yet implemented; the e2e chained example
+// will fail at the gather phase until this lands.
+fn finish_scatter() void {
+  // TODO(slice 2b.3 chained, next session): runtime route reset of
+  //   recv_color (currently scatter incoming) -> backward (gather
+  //   incoming = scatter outgoing direction);
+  //   send_color (currently scatter outgoing) -> forward (gather
+  //   outgoing = scatter incoming direction).
+  // For now we just hand off to SUMMA; the gather hops are still in
+  // scatter direction and post-SUMMA gather won't deliver data.
+  summa_main();
+}
+
+task scatter_recv_done() void {
+  scatter_recvd += 1;
+  if (scatter_recvd == 1) {
+    // First slab is our own — already landed in A_tile (we chose the
+    // destination address conditionally in scatter_recv_one). Decide
+    // whether to receive more or to start forwarding+receiving.
+    if (scatter_recvd < SCATTER_TOTAL_RECV) {
+      scatter_recv_one();   // pull next slab into gather_buf
+    } else {
+      finish_scatter();
+    }
+  } else {
+    // A pass-through slab landed in gather_buf — forward to snake-(k+1).
+    scatter_send_one();
+  }
+}
+
+task scatter_send_done() void {
+  scatter_sent += 1;
+  if (scatter_recvd < SCATTER_TOTAL_RECV) {
+    scatter_recv_one();
+  } else {
+    finish_scatter();
   }
 }
 
@@ -364,6 +508,9 @@ comptime {
   @bind_local_task(gather_done, gather_done_id);
   @bind_local_task(gather_exit, gather_exit_id);
   @bind_local_task(route_done,  route_done_id);
+  // Slice 2b.3 chained.
+  @bind_local_task(scatter_recv_done, scatter_recv_done_id);
+  @bind_local_task(scatter_send_done, scatter_send_done_id);
   @block(compute_task_id);
 
   // Gather queues only live on PEs that actually use them (avoids the
@@ -382,6 +529,17 @@ comptime {
   if (route_out > 0 and snake_pos == 0) {
     @initialize_queue(route_oq,
       if (@is_arch("wse3")) .{ .color = route_color } else .{});
+  }
+  // Slice 2b.3 chained: queues for the pre-SUMMA scatter. Only PEs in
+  // the scatter chain (snake-0 receives from the inter-block route;
+  // every PE forwards except snake-last) bind these — the unused-queue-
+  // duplicate-color deadlock gotcha applies the same way.
+  if (scatter_in > 0) {
+    @initialize_queue(scatter_iq, .{ .color = scatter_recv_color });
+    if (snake_pos < P * P - 1) {
+      @initialize_queue(scatter_oq,
+        if (@is_arch("wse3")) .{ .color = scatter_send_color } else .{});
+    }
   }
 
   @export_symbol(ptr_A, "A");
