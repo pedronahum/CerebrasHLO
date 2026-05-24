@@ -1,0 +1,40 @@
+// CerebrasHLO sub-rect consumer @div (DESIGN.md §17.5 slice 2d coverage).
+// Computes D = C_in / D in place via a scalar loop (CSL has no @fdivs
+// DSD op). Exports D as both "D" and "Y".
+
+param memcpy_params;
+param route_color: color;
+param ext:         i32;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const route_iq      = @get_input_queue(7);
+const route_done_id: local_task_id = @get_local_task_id(10);
+
+var C_in = @zeros([ext]f32);
+var D    = @zeros([ext]f32);
+
+var C_in_ptr: [*]f32 = &C_in;
+var D_ptr:    [*]f32 = &D;
+
+fn main() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &C_in, .extent = ext });
+  const f = @get_dsd(fabin_dsd, .{ .extent = ext, .input_queue = route_iq });
+  @fmovs(m, f, .{ .async = true, .activate = route_done_id });
+}
+
+task route_done() void {
+  for (@range(i16, @as(i16, ext))) |i| {
+    D[i] = C_in[i] / D[i];
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(route_done, route_done_id);
+  @initialize_queue(route_iq, .{ .color = route_color });
+  @export_symbol(C_in_ptr, "C_in");
+  @export_symbol(D_ptr,    "D");
+  @export_symbol(D_ptr,    "Y");
+  @export_symbol(main);
+}

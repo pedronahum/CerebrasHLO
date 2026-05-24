@@ -1448,9 +1448,16 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
   } else if (consumerCallee == "mul" && addDists.size() == 1) {
     consumerKind = 3;
     wantDists = 1;
+  } else if (consumerCallee == "sub" && addDists.size() == 1) {
+    consumerKind = 4;
+    wantDists = 1;
+  } else if (consumerCallee == "div" && addDists.size() == 1) {
+    consumerKind = 5;
+    wantDists = 1;
   } else {
-    addK.emitOpError("composed spatial 2-op: only @add / @mul (with 1 host "
-                     "dist) or @gelu (no host dist) is wired today; got ")
+    addK.emitOpError("composed spatial 2-op: only @add/@mul/@sub/@div "
+                     "(with 1 host dist) or @gelu (no host dist) is wired "
+                     "today; got ")
         << consumerCallee << " with " << addDists.size() << " dist(s)";
     return failure();
   }
@@ -1515,6 +1522,8 @@ FailureOr<EmitResult> emitComposedSpatial2Op(ProgramOp program) {
       {"pe_consumer_add.csl",                     kSpatialGemmSubrectConsumerAddCsl},
       {"pe_consumer_gelu.csl",                    kSpatialGemmSubrectConsumerGeluCsl},
       {"pe_consumer_mul.csl",                     kSpatialGemmSubrectConsumerMulCsl},
+      {"pe_consumer_sub.csl",                     kSpatialGemmSubrectConsumerSubCsl},
+      {"pe_consumer_div.csl",                     kSpatialGemmSubrectConsumerDivCsl},
       {"my_broadcast.csl",                        kSpatialGemmSubrectMyBroadcastCsl},
       // c2d/params.csl is still used by layout.csl for the DimParams
       // struct shape; the rest of the vendor fork is no longer imported
@@ -6097,7 +6106,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       rects[1].walk([&](KernelOp k) { aK = k; });
       if (gK && aK && gK.getCallee() == "gemm" &&
           (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
-           aK.getCallee() == "mul"))
+           aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
+           aK.getCallee() == "div"))
         return emitComposedSpatial2Op(program);
     }
     relayouts[0].emitOpError("CSL emitter: this fabric.relayout placement is "
