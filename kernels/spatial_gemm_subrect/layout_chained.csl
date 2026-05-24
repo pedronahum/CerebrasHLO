@@ -266,13 +266,12 @@ layout {
         const my_kind: u16 = if (is_last_consumer) consumer2_kind else consumer1_kind;
         const my_route_color_id: u16 =
           if (consumer_index == @as(i16, 0)) route1_color_id else route2_color_id;
-        // Intermediate consumers stream onto an inter colour; the last
-        // one terminates. inter_index = consumer_index (= k); colour
-        // alternates inter_color_id (k even) / route2_color_id (k odd).
+        // Intermediate consumers stream onto inter_color_id (= colour 3 by
+        // default). All inter routes share this colour; their physical
+        // paths are disjoint by alternating-column choice (see the inter
+        // route placement loop below).
         const my_inter_out: u16 = if (is_last_consumer) @as(u16, 0) else @as(u16, 1);
-        const my_inter_color_id: u16 =
-          if (consumer_index % @as(i16, 2) == @as(i16, 0)) inter_color_id
-          else route2_color_id;
+        const my_inter_color_id: u16 = inter_color_id;
 
         if (my_kind == 1) {
           @set_tile_code(fx, fy, "pe_consumer_add.csl", .{
