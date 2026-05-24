@@ -1,0 +1,365 @@
+// CerebrasHLO chained sub-rect SUMMA layout (DESIGN.md §17.5 slice 2b.3
+// chained — the transformer FFN unlock).
+//
+// Places TWO PxP SUMMA sub-blocks plus their two [1,1] consumers inside
+// the composer grid, plus the inter-block route that feeds block 2's
+// input from consumer 1's output. The topology is fixed: blocks stacked
+// vertically with consumer 1 to the west of block 1's snake-0 and
+// consumer 2 to the north of block 2's snake-0; the inter-block route
+// runs down the column immediately west of the blocks then turns east
+// into block 2's snake-0.
+//
+//      col -1   |  col  Cb1..Cb1+P-1
+//   row Rb1  : consumer1 |   BLOCK 1 (snake-0 at (Cb1, Rb1))
+//   row +1   :  inter    | block 1 row 1
+//   ...      :  inter    | block 1 row P-2
+//   row +P-1 :  inter    | block 1 last row
+//   row +P   :  inter    | consumer 2 at (Cb1, Rb1+P) (NORTH of block 2 snake-0)
+//   row +P+1 :  inter    |   BLOCK 2 (snake-0 at (Cb1, Rb1+P+1))
+//   row +P+2 :    .      | block 2 row 1
+//   ...
+//
+// "inter" cells in column (Cb1-1) are filler PEs that pass the inter-
+// block stream through. The route on color inter_color_id walks south
+// down (Cb1-1, Rb1..Rb1+P+1) then east one step into block 2's snake-0.
+//
+// Block 1: gather-only, hops 6..6+P²-2 in GATHER direction at startup.
+// Block 2: scatter-then-gather. Hops 6..6+P²-2 start in SCATTER direction;
+// each PE flips them in finish_scatter() via tile_config.color_config.reset_routes.
+//
+// Consumer placements use the same one-hop route logic as layout.csl
+// (consumer is a direct physical neighbour of its block's snake-0).
+// Consumer kinds and outputs match layout.csl's pe_consumer_*.csl set.
+
+// Composer-wide grid
+param W: u16;
+param H: u16;
+// Block 1 origin within the composer grid. Block 2 origin is derived:
+// (Cb1, Rb1 + P + 1).
+param Cb1: u16;
+param Rb1: u16;
+// SUMMA tile edge
+param P: u16;
+// Per-PE block sizes (assumes M=K=N, same shape for both blocks).
+param Mt: u16;
+param Kt: u16;
+param Nt: u16;
+// Streaming gather mode — chained requires streaming because the inter-
+// block transfer is slab-by-slab (consumer 1 streams its M*N output to
+// block 2's snake-0 one slab at a time, which scatter then redistributes).
+param streaming: u16 = 1;
+
+// Consumer kinds (1=add, 2=gelu, 3=mul, 4=sub, 5=div, 6=rmsnorm, 0=passthrough).
+param consumer1_kind: u16 = 1;
+param consumer2_kind: u16 = 1;
+
+// Colour ids.
+//   route1_color_id: block 1 snake-0 -> consumer 1 (post-gather route).
+//   inter_color_id:  consumer 1 -> block 2 snake-0 (inter-block stream).
+//   route2_color_id: block 2 snake-0 -> consumer 2 (post-gather route).
+// Disjoint sub-blocks let route1_color_id and route2_color_id share the
+// same colour id (they're physically distinct paths).
+param route1_color_id: u16 = 2;
+param inter_color_id:  u16 = 3;
+param route2_color_id: u16 = 2;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width  = W,
+  .height = H,
+});
+const c2d = @import_module("./collectives_2d_subrect/params.csl");
+
+layout {
+  @set_rectangle(W, H);
+
+  // --------------------------------------------------------------------
+  // Block 2 origin (vertically stacked below block 1 with 1-row gap).
+  // --------------------------------------------------------------------
+  const Cb2: u16 = Cb1;
+  const Rb2: u16 = Rb1 + P + @as(u16, 1);
+
+  const consumer1_col: u16 = Cb1 - @as(u16, 1);  // west of block 1 snake-0
+  const consumer1_row: u16 = Rb1;
+  const consumer2_col: u16 = Cb1;
+  const consumer2_row: u16 = Rb1 + P;            // north of block 2 snake-0
+
+  // --------------------------------------------------------------------
+  // Place a SUMMA block at (Cbx, Rbx). `is_chained_block` toggles the
+  // scatter-side configuration: when true the hops are configured in
+  // SCATTER direction (forward j->j+1) and the scatter_in param is set;
+  // when false the hops are configured in GATHER direction (the usual
+  // single-block path).
+  // --------------------------------------------------------------------
+  // place_block as a comptime helper.
+  var Bx: u16 = 0;
+  while (Bx < 2) : (Bx += 1) {
+    const Cbx: u16 = if (Bx == 0) Cb1 else Cb2;
+    const Rbx: u16 = if (Bx == 0) Rb1 else Rb2;
+    const consumer_col: u16 = if (Bx == 0) consumer1_col else consumer2_col;
+    const consumer_row: u16 = if (Bx == 0) consumer1_row else consumer2_row;
+    const route_color_id: u16 = if (Bx == 0) route1_color_id else route2_color_id;
+    const consumer_kind:  u16 = if (Bx == 0) consumer1_kind  else consumer2_kind;
+    const is_block_2: bool = (Bx == 1);
+
+    var Px: u16 = 0;
+    while (Px < P) : (Px += 1) {
+      const memcpy_params_summa = memcpy.get_params(Cbx + Px);
+      var Py: u16 = 0;
+      while (Py < P) : (Py += 1) {
+        const c2d_params = c2d.get_params(Px, Py, P, P, Cbx, Rbx, .{
+          .x_colors      = .{ @get_color(0),         @get_color(1) },
+          .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+          .y_colors      = .{ @get_color(4),         @get_color(5) },
+          .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
+        });
+        const snake_pos: u16 = if (Py % 2 == 0) Py * P + Px
+                               else Py * P + (P - 1 - Px);
+
+        // Streaming gather: every PE stages one slab.
+        const slab_pe: u16 = @as(u16, Mt) * @as(u16, Nt);
+        const recv_ext: i32 = @as(i32, P * P - 1 - snake_pos) * @as(i32, slab_pe);
+        const send_ext: i32 = if (snake_pos == 0) 0
+                              else @as(i32, P * P - snake_pos) * @as(i32, slab_pe);
+        const recv_color: color = if (snake_pos < P * P - 1) @get_color(6 + snake_pos)
+                                  else @get_color(0);
+        const send_color: color = if (snake_pos > 0) @get_color(6 + snake_pos - 1)
+                                  else @get_color(0);
+        const route_color_pe: color = @get_color(route_color_id);
+        // Only snake-0 emits the post-gather route.
+        const route_out_pe:   u16   = if (snake_pos == 0) @as(u16, 1) else @as(u16, 0);
+        const route_ext_pe:   i32   = if (route_out_pe > 0)
+                                        @as(i32, P) * @as(i32, P) * @as(i32, slab_pe)
+                                      else @as(i32, 0);
+
+        // Scatter side: only block 2. snake-0 receives on inter_color
+        // (one big stream from consumer 1); every other PE receives on
+        // its predecessor's hop colour. Sender colour is the next hop
+        // for snake-(k) where k < P²-1.
+        const scatter_in_pe: u16 = if (is_block_2) @as(u16, 1) else @as(u16, 0);
+        const scatter_recv_color_pe: color =
+          if (is_block_2 and snake_pos == 0) @get_color(inter_color_id)
+          else if (is_block_2 and snake_pos > 0) @get_color(6 + snake_pos - 1)
+          else @get_color(0);
+        const scatter_send_color_pe: color =
+          if (is_block_2 and snake_pos < P * P - 1) @get_color(6 + snake_pos)
+          else @get_color(0);
+
+        // Direction toward snake-(k-1) and snake-(k+1) for the run-time
+        // route flip after scatter. Even rows go east; transition rows
+        // flip via NORTH/SOUTH.
+        const rk_prev: u16 = if (snake_pos > 0) (snake_pos - 1) / P else @as(u16, 0);
+        const rk:      u16 = snake_pos / P;
+        const rk_next: u16 = (snake_pos + 1) / P;
+        const ck_prev: u16 = if (snake_pos > 0)
+                                (if (rk_prev % 2 == 0) (snake_pos - 1) % P
+                                 else P - 1 - ((snake_pos - 1) % P))
+                              else @as(u16, 0);
+        const ck:      u16 = if (rk % 2 == 0) snake_pos % P
+                              else P - 1 - (snake_pos % P);
+        const ck_next: u16 = if (rk_next % 2 == 0) (snake_pos + 1) % P
+                              else P - 1 - ((snake_pos + 1) % P);
+        const dir_prev: direction = if (snake_pos == 0) RAMP
+                                    else if (rk == rk_prev)
+                                      (if (ck_prev < ck) WEST else EAST)
+                                    else NORTH;
+        const dir_next: direction = if (snake_pos == P * P - 1) RAMP
+                                    else if (rk == rk_next)
+                                      (if (ck_next > ck) EAST else WEST)
+                                    else SOUTH;
+
+        @set_tile_code(Cbx + Px, Rbx + Py, "pe.csl", .{
+          .memcpy_params = memcpy_params_summa,
+          .c2d_params = c2d_params,
+          .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,
+          .gather = @as(u16, 1),
+          .snake_pos = snake_pos,
+          .recv_ext = recv_ext,
+          .send_ext = send_ext,
+          .recv_color = recv_color,
+          .send_color = send_color,
+          .route_out = route_out_pe,
+          .route_color = route_color_pe,
+          .route_ext = route_ext_pe,
+          .gather_buf_size = slab_pe,
+          .streaming = streaming,
+          .scatter_in = scatter_in_pe,
+          .scatter_recv_color = scatter_recv_color_pe,
+          .scatter_send_color = scatter_send_color_pe,
+          .scatter_dir_prev = dir_prev,
+          .scatter_dir_next = dir_next,
+        });
+      }
+    }
+
+    // ----------------------------------------------------------------
+    // Snake hop routes for this block. Block 1: GATHER direction
+    // (data flows from snake-(j+1) to snake-j). Block 2: SCATTER
+    // direction (data flows from snake-j to snake-(j+1)). The per-PE
+    // route flip after scatter completion turns block 2's hops into
+    // GATHER direction at runtime so the post-SUMMA gather can use them.
+    // ----------------------------------------------------------------
+    var j: u16 = 0;
+    while (j < P * P - 1) : (j += 1) {
+      const rj:  u16 = j / P;
+      const rj1: u16 = (j + 1) / P;
+      const cj:  u16 = if (rj  % 2 == 0) j  % P else P - 1 - (j  % P);
+      const cj1: u16 = if (rj1 % 2 == 0) (j + 1) % P else P - 1 - ((j + 1) % P);
+      const same_row: bool = (rj == rj1);
+      const east_of:  bool = same_row and (cj1 > cj);  // snake-(j+1) east of snake-j
+      const hop: color = @get_color(6 + j);
+
+      if (is_block_2) {
+        // SCATTER direction: sender at snake-j tx toward snake-(j+1);
+        // receiver at snake-(j+1) rx from snake-j direction.
+        const txDirS: direction = if (same_row) (if (east_of) EAST else WEST) else SOUTH;
+        const rxDirS: direction = if (same_row) (if (east_of) WEST else EAST) else NORTH;
+        @set_color_config(Cbx + cj, Rbx + rj, hop, .{
+          .routes = .{ .rx = .{ RAMP }, .tx = .{ txDirS } } });
+        @set_color_config(Cbx + cj1, Rbx + rj1, hop, .{
+          .routes = .{ .rx = .{ rxDirS }, .tx = .{ RAMP } } });
+      } else {
+        // GATHER direction: sender at snake-(j+1) tx toward snake-j;
+        // receiver at snake-j rx from snake-(j+1) direction.
+        const txDirG: direction = if (same_row) (if (east_of) WEST else EAST) else NORTH;
+        const rxDirG: direction = if (same_row) (if (east_of) EAST else WEST) else SOUTH;
+        @set_color_config(Cbx + cj1, Rbx + rj1, hop, .{
+          .routes = .{ .rx = .{ RAMP }, .tx = .{ txDirG } } });
+        @set_color_config(Cbx + cj, Rbx + rj, hop, .{
+          .routes = .{ .rx = .{ rxDirG }, .tx = .{ RAMP } } });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Filler everywhere else, with two consumer cells (1 and 2) carved out.
+  // ------------------------------------------------------------------
+  var fx: u16 = 0;
+  while (fx < W) : (fx += 1) {
+    var fy: u16 = 0;
+    const memcpy_params_filler = memcpy.get_params(fx);
+    while (fy < H) : (fy += 1) {
+      const in_block_1 = (fx >= Cb1) and (fx < Cb1 + P) and
+                         (fy >= Rb1) and (fy < Rb1 + P);
+      const in_block_2 = (fx >= Cb2) and (fx < Cb2 + P) and
+                         (fy >= Rb2) and (fy < Rb2 + P);
+      const is_consumer_1 = (fx == consumer1_col) and (fy == consumer1_row);
+      const is_consumer_2 = (fx == consumer2_col) and (fy == consumer2_row);
+
+      if (in_block_1 or in_block_2) {
+        // PEs already placed in the per-block loop above.
+      } else if (is_consumer_1) {
+        // Consumer 1: receives gather from block 1 on route1_color_id,
+        // produces its output, then streams the M*N result on
+        // inter_color to block 2 snake-0 (which scatter-redistributes
+        // it across block 2's PEs). inter_out=1 enables the outgoing
+        // stream; only pe_consumer_add.csl currently supports this —
+        // other kinds fall back to the standalone variant and won't
+        // feed block 2 correctly (TODO: thread inter_out through the
+        // other consumers).
+        if (consumer1_kind == 1) {
+          @set_tile_code(fx, fy, "pe_consumer_add.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route1_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+            .inter_out = @as(u16, 1),
+            .inter_color = @get_color(inter_color_id),
+          });
+        } else if (consumer1_kind == 2) {
+          @set_tile_code(fx, fy, "pe_consumer_gelu.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route1_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else {
+          @set_tile_code(fx, fy, "pe_consumer.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route1_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        }
+      } else if (is_consumer_2) {
+        if (consumer2_kind == 1) {
+          @set_tile_code(fx, fy, "pe_consumer_add.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route2_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else if (consumer2_kind == 2) {
+          @set_tile_code(fx, fy, "pe_consumer_gelu.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route2_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        } else {
+          @set_tile_code(fx, fy, "pe_consumer.csl", .{
+            .memcpy_params = memcpy_params_filler,
+            .route_color = @get_color(route2_color_id),
+            .ext = @as(i32, P) * @as(i32, P) * @as(i32, Mt) * @as(i32, Nt),
+          });
+        }
+      } else {
+        @set_tile_code(fx, fy, "filler.csl", .{
+          .memcpy_params = memcpy_params_filler,
+        });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Route 1: block 1 snake-0 (Cb1, Rb1) -> consumer 1 (Cb1-1, Rb1).
+  // One-hop WEST.
+  // ------------------------------------------------------------------
+  const r1_hop: color = @get_color(route1_color_id);
+  @set_color_config(Cb1, Rb1, r1_hop, .{
+    .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+  @set_color_config(consumer1_col, consumer1_row, r1_hop, .{
+    .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+
+  // ------------------------------------------------------------------
+  // Route 2: block 2 snake-0 (Cb2, Rb2) -> consumer 2 (Cb1, Rb1+P).
+  // One-hop NORTH.
+  // ------------------------------------------------------------------
+  const r2_hop: color = @get_color(route2_color_id);
+  @set_color_config(Cb2, Rb2, r2_hop, .{
+    .routes = .{ .rx = .{ RAMP }, .tx = .{ NORTH } } });
+  @set_color_config(consumer2_col, consumer2_row, r2_hop, .{
+    .routes = .{ .rx = .{ SOUTH }, .tx = .{ RAMP } } });
+
+  // ------------------------------------------------------------------
+  // Inter-block route: consumer 1 (Cb1-1, Rb1) -> block 2 snake-0
+  // (Cb1, Rb1+P+1). Walk SOUTH down column (Cb1-1), rows Rb1..Rb1+P+1,
+  // then turn EAST one step into snake-0.
+  // ------------------------------------------------------------------
+  const inter_hop: color = @get_color(inter_color_id);
+  // Source: consumer 1 — ramp into south.
+  @set_color_config(consumer1_col, consumer1_row, inter_hop, .{
+    .routes = .{ .rx = .{ RAMP }, .tx = .{ SOUTH } } });
+  // Pass-through: column Cb1-1, rows Rb1+1..Rb1+P.
+  var iy: u16 = Rb1 + @as(u16, 1);
+  while (iy <= Rb1 + P) : (iy += 1) {
+    @set_color_config(consumer1_col, iy, inter_hop, .{
+      .routes = .{ .rx = .{ NORTH }, .tx = .{ SOUTH } } });
+  }
+  // Turn east at (Cb1-1, Rb1+P+1).
+  @set_color_config(consumer1_col, Rb1 + P + @as(u16, 1), inter_hop, .{
+    .routes = .{ .rx = .{ NORTH }, .tx = .{ EAST } } });
+  // Receiver: block 2 snake-0 — rx west into ramp.
+  @set_color_config(Cb2, Rb2, inter_hop, .{
+    .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+
+  // ------------------------------------------------------------------
+  // Exports. Each consumer cell exports the I/O its kernel needs.
+  // Block 1's gather output is not host-readable in chained mode (it
+  // flows into block 2); only block 2's consumer's Y is read back.
+  // ------------------------------------------------------------------
+  @export_name("A", [*]f32, true);
+  @export_name("B", [*]f32, true);
+  @export_name("C", [*]f32, true);
+  @export_name("C_full", [*]f32, true);
+  @export_name("D_full", [*]f32, true);
+  @export_name("C_in", [*]f32, true);
+  @export_name("D",    [*]f32, true);
+  @export_name("Y",    [*]f32, true);
+  @export_name("gamma", [*]f32, true);
+  @export_name("main", fn()void);
+}

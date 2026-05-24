@@ -68,9 +68,27 @@ param streaming:   u16   = 0;
 // snake-0 receives on scatter_route_color from the route; snake-k>0
 // receives on hop_color(k-1) (= scatter_recv_color). Outgoing hop is
 // hop_color(k) (= scatter_send_color); snake-(P²-1) has no outgoing.
+//
+// `scatter_dir_prev` is the physical direction toward snake-(k-1) and
+// `scatter_dir_next` toward snake-(k+1) — both at layout time. After
+// scatter finishes on this PE, finish_scatter() flips its own routes
+// on the two hop colours via tile_config.color_config.reset_routes:
+//   recv_color (hop 6+k-1): scatter rx<-prev_dir, tx<-RAMP
+//                         -> gather  rx<-RAMP,    tx<-prev_dir
+//   send_color (hop 6+k):   scatter rx<-RAMP,    tx<-next_dir
+//                         -> gather  rx<-next_dir, tx<-RAMP
+// The dirs are unused when scatter_in == 0 (both gather-only paths and
+// PEs outside the chain endpoints leave the params unread).
 param scatter_in:         u16   = 0;
-param scatter_recv_color: color;
-param scatter_send_color: color;
+// Defaults are placeholders for non-chained programs; finish_scatter()
+// and the scatter FSM never fire when scatter_in == 0, so the layout
+// only has to pass real values on the chained block. The comptime-live
+// route-reset call below references these unconditionally on wse3, so
+// they MUST be bound — give them an unused but well-typed default.
+param scatter_recv_color: color     = @get_color(0);
+param scatter_send_color: color     = @get_color(0);
+param scatter_dir_prev:   direction = RAMP;
+param scatter_dir_next:   direction = RAMP;
 
 // Task IDs
 const EXIT:            local_task_id = @get_local_task_id(12);
@@ -106,6 +124,11 @@ const mpi_y = @import_module("./my_broadcast.csl", .{
 // On WSE-2, memcpy uses input/output queue 0
 // On WSE-3, memcpy uses input/output queues 0 and 1
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+// Slice 2b.3 chained: tile_config for the post-scatter route flip
+// (color_config.reset_routes is the same API my_broadcast and c2d use).
+const tile_config   = @import_module("<tile_config>");
+const color_config  = tile_config.color_config;
 
 // This PE's home tile of A, B, C
 // `A_tile` and `B_tile` will be populated with initial values by run.py
@@ -284,20 +307,33 @@ fn scatter_start() void {
   scatter_recv_one();
 }
 
-// Stub: after scatter completes on this PE, flip the snake hop colour
-// routes from SCATTER direction (forward) to GATHER direction (backward)
-// so the post-SUMMA gather can reuse them. Uses
-// tile_config.color_config.reset_routes — same API c2d uses for its
-// multi-step broadcasts. Not yet implemented; the e2e chained example
-// will fail at the gather phase until this lands.
+// After scatter completes on this PE, flip the snake hop colour routes
+// from SCATTER (forward j->j+1) to GATHER (backward j+1->j) so the
+// post-SUMMA gather can reuse the same 15 colours. SUMMA's
+// row/col broadcast acts as a barrier: any PE only reaches f_exit (and
+// thus the gather hops) after every PE in its row+col has entered
+// SUMMA, which in turn requires every PE in that row+col to have
+// completed scatter + reset. So both endpoints of every (6+j) hop are
+// guaranteed to have flipped before either side touches it for gather.
+//
+// recv_color is hop (6+snake_pos-1): scatter rx<-prev, tx<-RAMP ->
+//   gather rx<-RAMP, tx<-prev (this PE becomes a sender on it).
+// send_color is hop (6+snake_pos):   scatter rx<-RAMP, tx<-next ->
+//   gather rx<-next, tx<-RAMP (this PE becomes a receiver on it).
+// Endpoint PEs (snake-0 / snake-last) only own one hop.
 fn finish_scatter() void {
-  // TODO(slice 2b.3 chained, next session): runtime route reset of
-  //   recv_color (currently scatter incoming) -> backward (gather
-  //   incoming = scatter outgoing direction);
-  //   send_color (currently scatter outgoing) -> forward (gather
-  //   outgoing = scatter incoming direction).
-  // For now we just hand off to SUMMA; the gather hops are still in
-  // scatter direction and post-SUMMA gather won't deliver data.
+  if (snake_pos > 0) {
+    const addr_r = color_config.get_color_config_addr(scatter_recv_color);
+    color_config.reset_routes(addr_r,
+      .{ .tx = scatter_dir_prev, .rx = RAMP });
+    tile_config.teardown.exit(scatter_recv_color);
+  }
+  if (snake_pos < P * P - 1) {
+    const addr_s = color_config.get_color_config_addr(scatter_send_color);
+    color_config.reset_routes(addr_s,
+      .{ .tx = RAMP, .rx = scatter_dir_next });
+    tile_config.teardown.exit(scatter_send_color);
+  }
   summa_main();
 }
 
