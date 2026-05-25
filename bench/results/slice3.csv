@@ -18,3 +18,4 @@ gemm_softmax,1,64,slice3,162303,48,8.05e-07,two-phase mpi_x reduce (max + sum-of
 attention_fused,2,64,slice3,249089,48,4.77e-07,softmax(Q@Kᵀ)·V+R — full attention in one dispatch
 prenorm_ffn,2,64,slice3,244540,48,2.14e-04,rmsnorm(X)·W1 -> gelu -> ·W2 + R — pre-norm FFN block
 prenorm_attention,2,64,slice3,264012,48,4.77e-07,softmax(rmsnorm(X)·Kᵀ)·V+R — pre-norm attention block
+transformer_block,5,64,slice3,468603,48,2.44e-04,full pre-norm attn + pre-norm FFN in ONE dispatch (6 ops; mid-chain urmsnorm)

@@ -8570,6 +8570,168 @@ FailureOr<EmitResult> emitShapeOpSingle(ProgramOp program,
   return r;
 }
 
+//===-- Single-rect @concat (variadic) ----------------------------------===//
+struct ConcatSpec {
+  SmallVector<Tensor> xs;
+  SmallVector<SmallVector<int64_t>> inShapes;
+  Tensor y;
+  std::vector<int64_t> outShape;
+  int64_t axis = 0;
+  std::string kernelLoc;
+};
+
+FailureOr<ConcatSpec> matchConcatSingle(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) return failure();
+  RectOp rect = rects.front();
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != 1 || rshape[1] != 1) return failure();
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op)) kernel = k;
+  if (!kernel || kernel.getCallee() != "concat") return failure();
+  auto inputs = kernel.getInputs();
+  if (inputs.size() < 2 || inputs.size() > 3) return failure();
+  if (kernel.getOutputs().size() != 1) return failure();
+  auto axisAttr = kernel->getAttrOfType<IntegerAttr>("concat_axis");
+  if (!axisAttr) {
+    kernel.emitOpError("@concat needs a concat_axis attribute");
+    return failure();
+  }
+  ConcatSpec s;
+  s.axis = axisAttr.getInt();
+  s.kernelLoc = locStr(kernel);
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  for (Value in : inputs) {
+    auto distOp = in.getDefiningOp<DistOp>();
+    if (!distOp) return failure();
+    DTensorType t = dt(in);
+    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2)
+      return failure();
+    s.xs.push_back({distOp.getName().str(), hostDtypeOf(t.getElementType()),
+                    locStr(distOp)});
+    SmallVector<int64_t> sh(t.getShape().begin(), t.getShape().end());
+    s.inShapes.push_back(std::move(sh));
+  }
+  DTensorType ty = dt(kernel.getOutputs()[0]);
+  if (!ty || ty.getShape().size() != 2) return failure();
+  CollectOp collect;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u)) collect = c;
+  if (!collect) return failure();
+  s.y = {collect.getName().str(), hostDtypeOf(ty.getElementType()),
+         locStr(collect)};
+  s.outShape.assign(ty.getShape().begin(), ty.getShape().end());
+  return s;
+}
+
+FailureOr<EmitResult> emitConcatSingle(ProgramOp program,
+                                       const ConcatSpec &s) {
+  EmitResult r;
+  std::vector<SrcEntry> smap;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto mark = [&](StringRef op, StringRef loc, StringRef detail) {
+    os.flush();
+    smap.push_back({"pe.csl", lineOf(out), op.str(), loc.str(), detail.str()});
+  };
+
+  int64_t outN = 1;
+  for (int64_t d : s.outShape) outN *= d;
+  os << "// CerebrasHLO single-rect @concat axis=" << s.axis
+     << " — generated.\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+        "memcpy_params);\n\n";
+  SmallVector<std::string> inNames;
+  SmallVector<int64_t> inElems;
+  SmallVector<int64_t> inR, inC;
+  for (size_t k = 0; k < s.xs.size(); ++k) {
+    int64_t e = s.inShapes[k][0] * s.inShapes[k][1];
+    inElems.push_back(e);
+    inNames.push_back(s.xs[k].name);
+    inR.push_back(s.inShapes[k][0]);
+    inC.push_back(s.inShapes[k][1]);
+    mark("fabric.dist", s.xs[k].loc, s.xs[k].name);
+    os << "var " << s.xs[k].name << ": [" << e << "]f32;\n";
+  }
+  mark("fabric.collect", s.y.loc, s.y.name);
+  os << "var " << s.y.name << ": [" << outN << "]f32;\n\n";
+  for (const auto &n : inNames)
+    os << "var " << n << "_ptr: [*]f32 = &" << n << ";\n";
+  os << "var " << s.y.name << "_ptr: [*]f32 = &" << s.y.name << ";\n\n";
+
+  mark("fabric.kernel", s.kernelLoc, "concat");
+  emitConcatComputeFn(os, "compute", inNames, inR, inC, s.axis, s.y.name,
+                      s.outShape[0], s.outShape[1]);
+
+  os << "\nfn main() void {\n"
+     << "  compute();\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n";
+  for (const auto &n : inNames)
+    os << "  @export_symbol(" << n << "_ptr, \"" << n << "\");\n";
+  os << "  @export_symbol(" << s.y.name << "_ptr, \"" << s.y.name << "\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  os.flush();
+  r.peCsl = out;
+
+  // Layout.
+  std::string layoutOut;
+  llvm::raw_string_ostream lOs(layoutOut);
+  lOs << "// CerebrasHLO single-rect @concat layout — generated.\n\n"
+      << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+         ".{ .width = 1, .height = 1 });\n\n"
+      << "layout {\n"
+      << "  @set_rectangle(1, 1);\n"
+      << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+      << "    .memcpy_params = memcpy.get_params(0),\n"
+      << "  });\n\n";
+  for (const auto &n : inNames)
+    lOs << "  @export_name(\"" << n << "\", [*]f32, true);\n";
+  lOs << "  @export_name(\"" << s.y.name << "\", [*]f32, true);\n"
+      << "  @export_name(\"main\", fn()void);\n"
+      << "}\n";
+  r.layoutCsl = layoutOut;
+
+  // Manifest.
+  std::string mOut;
+  llvm::raw_string_ostream mOs(mOut);
+  auto shapeJson = [&](ArrayRef<int64_t> sh) {
+    mOs << "[";
+    for (size_t i = 0; i < sh.size(); ++i) {
+      if (i) mOs << ", ";
+      mOs << sh[i];
+    }
+    mOs << "]";
+  };
+  mOs << "{\n"
+      << "  \"arch\": \"wse3\",\n"
+      << "  \"kernel\": \"concat\",\n"
+      << "  \"launch\": \"main\",\n"
+      << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [4, 1] },\n"
+      << "  \"fabric_dims\": [8, 3],\n"
+      << "  \"fabric_offsets\": [4, 1],\n"
+      << "  \"device_dtype\": \"f32\",\n"
+      << "  \"inputs\": [\n";
+  for (size_t k = 0; k < s.xs.size(); ++k) {
+    mOs << "    { \"name\": \"" << s.xs[k].name << "\", \"shape\": ";
+    shapeJson(s.inShapes[k]);
+    mOs << ", \"dtype\": \"" << s.xs[k].hostDtype << "\" }"
+        << (k + 1 < s.xs.size() ? "," : "") << "\n";
+  }
+  mOs << "  ],\n  \"outputs\": [\n    { \"name\": \"" << s.y.name
+      << "\", \"shape\": ";
+  shapeJson(s.outShape);
+  mOs << ", \"dtype\": \"" << s.y.hostDtype << "\" }\n  ]\n}\n";
+  r.manifestJson = mOut;
+  r.sourcemapJson = buildSourcemap(smap);
+  return r;
+}
+
 FailureOr<EmitResult> emitPassthrough(ProgramOp program,
                                      const PassthroughSpec &spec) {
   EmitResult r;
@@ -8962,6 +9124,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
   // `x.sum(axis=-1)`, etc.) lands here.
   if (auto ss = matchShapeOpSingle(program); succeeded(ss))
     return emitShapeOpSingle(program, *ss);
+  if (auto cs = matchConcatSingle(program); succeeded(cs))
+    return emitConcatSingle(program, *cs);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }

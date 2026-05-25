@@ -213,3 +213,12 @@ examples/p2_prenorm_ffn/*.fabric.mlir
 # pre-norm attention (slice-3) example: generated CSL and lowered IR
 examples/p2_prenorm_attention/csl/
 examples/p2_prenorm_attention/*.fabric.mlir
+
+# mid-chain unary minimal tests: generated CSL and lowered IR
+examples/p2_midchain_minimal/csl*/
+examples/p2_midchain_minimal/*.fabric.mlir
+examples/p2_midchain_minimal/debug_*.py
+
+# full transformer block (slice-3) example: generated CSL and lowered IR
+examples/p2_transformer_block/csl/
+examples/p2_transformer_block/*.fabric.mlir

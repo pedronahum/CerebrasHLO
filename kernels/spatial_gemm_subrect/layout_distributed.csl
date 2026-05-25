@@ -28,15 +28,27 @@ param post_op_4: u16 = 1;
 param post_op_5: u16 = 1;
 param post_op_6: u16 = 1;
 param post_op_7: u16 = 1;
+// Per-stage kind selector: 0 = gemm + post_op, 1 = unary mid-chain.
+param stage_kind_0: u16 = 0;
+param stage_kind_1: u16 = 0;
+param stage_kind_2: u16 = 0;
+param stage_kind_3: u16 = 0;
+param stage_kind_4: u16 = 0;
+param stage_kind_5: u16 = 0;
+param stage_kind_6: u16 = 0;
+param stage_kind_7: u16 = 0;
 // Number of SUMMA + post-op stages run sequentially in place. Default 1
 // preserves the single-stage MVP behaviour.
 param num_stages: u16 = 1;
 // chain_mode: 0 = chained (C->A between stages); 1 = shared-input
 // (A_tile stays loaded, C accumulates Σ A @ B_k). See pe_distributed.csl.
 param chain_mode: u16 = 0;
-// Optional pre-scale folded into the softmax post-op (= 1 / sqrt(d) for
-// scaled-dot-product attention; default 1.0 for plain softmax).
-param softmax_scale: f32 = 1.0;
+// Optional pre-scale folded into the softmax post-op, encoded as
+// fixed-point u10 (1024 == 1.0). cslc --params only accepts integers,
+// so the f32 scale travels as round(scale * 1024). At head dim 64,
+// 1/sqrt(64) = 0.125 → softmax_scale_q10 = 128. Default 1024 = plain
+// softmax.
+param softmax_scale_q10: u32 = 1024;
 // Optional pre-op kind run once on A_tile before stage 0's SUMMA.
 // 0 = none (default), 6 = rmsnorm (transformer pre-norm).
 param pre_op_kind: u16 = 0;
@@ -76,9 +88,17 @@ layout {
         .post_op_5 = post_op_5,
         .post_op_6 = post_op_6,
         .post_op_7 = post_op_7,
+        .stage_kind_0 = stage_kind_0,
+        .stage_kind_1 = stage_kind_1,
+        .stage_kind_2 = stage_kind_2,
+        .stage_kind_3 = stage_kind_3,
+        .stage_kind_4 = stage_kind_4,
+        .stage_kind_5 = stage_kind_5,
+        .stage_kind_6 = stage_kind_6,
+        .stage_kind_7 = stage_kind_7,
         .num_stages = num_stages,
         .chain_mode = chain_mode,
-        .softmax_scale = softmax_scale,
+        .softmax_scale_q10 = softmax_scale_q10,
         .pre_op_kind = pre_op_kind,
       });
     }

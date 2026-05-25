@@ -58,11 +58,20 @@ sub-blocks fused into a single dispatch:
 | `attention_fused` | 249,089 | 2 | softmax(Q@Kᵀ)·V + R |
 | `prenorm_ffn` | 244,540 | 2 | rmsnorm(X)·W1 → gelu → ·W2 + R |
 | `prenorm_attention` | 264,012 | 2 | softmax(rmsnorm(X)·Kᵀ)·V + R |
+| `transformer_block` | 468,603 | 5* | full pre-norm attn + pre-norm FFN, ONE dispatch |
+
+(*) `transformer_block` runs five chain stages including a mid-chain
+unary rmsnorm between the attention output and the FFN's pre-norm:
+`prermsnorm → softmax → add → urmsnorm → gelu → add` (six fused ops).
 
 `attention_fused` at 249k cycles is **~1.7× faster** than running its
 constituents standalone (2× gemm @ 130k + softmax @ 162k = 422k, before
 counting the inter-stage gather/scatter slice-2 would need). Pre-norm
 costs only ~6% (264k − 249k = 15k) on top of plain attention fusion.
+The fused `transformer_block` at 468k cycles is ~8% faster than running
+pre-norm-attention + pre-norm-FFN as two dispatches (264k + 244k = 508k)
+— the mid-chain unary keeps the residual cliff-sharded across the
+attention→FFN boundary.
 
 ## Honest caveats
 

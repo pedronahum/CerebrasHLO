@@ -63,6 +63,24 @@ param post_op_5: u16 = 1;
 param post_op_6: u16 = 1;
 param post_op_7: u16 = 1;
 
+// Per-stage kind selector:
+//   0 (gemm, default) — stage runs a SUMMA + the matching post_op.
+//   1 (unary)         — stage skips SUMMA and runs post_op_<i> directly
+//                       on C_tile in place (mid-chain rmsnorm etc.).
+// Unary stages reuse the same broadcast plumbing as post-op stages —
+// the only difference is that compute() / promotion is skipped, so a
+// chain like (gemm + softmax) -> (gemm + add) -> (unary rmsnorm) ->
+// (gemm + gelu) -> (gemm + add) collapses the whole transformer block
+// into one slice-3 dispatch.
+param stage_kind_0: u16 = 0;
+param stage_kind_1: u16 = 0;
+param stage_kind_2: u16 = 0;
+param stage_kind_3: u16 = 0;
+param stage_kind_4: u16 = 0;
+param stage_kind_5: u16 = 0;
+param stage_kind_6: u16 = 0;
+param stage_kind_7: u16 = 0;
+
 // Optional pre-op that runs ONCE before stage 0's SUMMA, applied
 // in place to A_tile. 0 = none (default), 6 = rmsnorm (transformer
 // pre-norm). The pre-op reuses the same in-block reduction plumbing
@@ -155,7 +173,12 @@ var rms_target: u16 = 0;
 var full_max      = @zeros([Mt]f32);
 var smx_phase: u16 = 0;
 var smx_step:  u16 = 0;
-param softmax_scale: f32 = 1.0;
+// Softmax pre-scale carried as a u10-style fixed-point integer because
+// cslc --params only accepts integers. Default 1024 == scale 1.0
+// (plain softmax). Attention's 1/sqrt(d) is encoded as round(1024/sqrt(d))
+// — at head dim 64 that's softmax_scale_q10 = 128 (= 0.125 = 1/sqrt(64)).
+param softmax_scale_q10: u32 = 1024;
+const softmax_scale: f32 = @as(f32, softmax_scale_q10) * (1.0 / 1024.0);
 
 var ptr_A         : [*]f32 = &A_tile;
 var ptr_C         : [*]f32 = &C_tile;
@@ -186,6 +209,18 @@ fn cur_D_ptr() [*]f32 {
 fn cur_gamma_ptr() [*]f32 {
   return @ptrcast([*]f32, &gamma_all[current_stage * GAMMA_LEN]);
 }
+// Stage kind selector — 0 = gemm + post_op, 1 = unary (skip SUMMA).
+fn stage_kind_for(s: u16) u16 {
+  if (s == @as(u16, 0)) return stage_kind_0;
+  if (s == @as(u16, 1)) return stage_kind_1;
+  if (s == @as(u16, 2)) return stage_kind_2;
+  if (s == @as(u16, 3)) return stage_kind_3;
+  if (s == @as(u16, 4)) return stage_kind_4;
+  if (s == @as(u16, 5)) return stage_kind_5;
+  if (s == @as(u16, 6)) return stage_kind_6;
+  return stage_kind_7;
+}
+
 // Current stage's post-op kind. CSL doesn't take array params here, so
 // we keep 8 scalar slots and switch by stage. Caps the chain at <=8.
 fn current_post_op() u16 {
@@ -296,26 +331,64 @@ fn apply_post_op() void {
   // kind == 0: no-op. kind == 6 (rmsnorm): branched in f_exit, runs async.
 }
 
-// After this stage finishes: advance to the next SUMMA.
-//   chain_mode == 0 (chained): promote C_tile -> A_tile, zero C_tile,
-//     then fire SUMMA for stage+1 with the new A and a fresh C.
-//   chain_mode == 1 (shared-input): A_tile is unchanged (the shared
-//     host A stays loaded), C_tile is NOT reset (SUMMA's fmacs will
-//     accumulate stage k+1's gemm into the running sum). Effectively
-//     C += A @ B_<stage+1>.
-fn advance_stage() void {
-  if (chain_mode == 0) {
+// Forward decls — the run_post_op / start_stage / finish_current_stage
+// trio is a 3-way recursive cycle (post-op for stage k → finish stage k
+// → start stage k+1 → its post-op for unary stages). CSL doesn't need
+// these declarations syntactically, but the comment captures the loop.
+
+// Run stage `current_stage`'s post-op on C_tile in place. The op runs
+// either synchronously (apply_post_op for add/mul/gelu/sub/div) and
+// then immediately advances, or asynchronously (rmsnorm/softmax) and
+// chains into the next stage from its finish handler.
+fn run_post_op() void {
+  const kind: u16 = current_post_op();
+  if (kind == @as(u16, 6)) {
+    rms_target = 0;
+    rmsnorm_start();
+    return;
+  }
+  if (kind == @as(u16, 7)) {
+    softmax_start();
+    return;
+  }
+  apply_post_op();
+  finish_current_stage();
+}
+
+// Begin stage `current_stage`. Gemm stages (kind 0): chain-mode-
+// dependent promote then SUMMA. Unary stages (kind 1): just run
+// post_op_<current_stage> on C_tile (no SUMMA, no promote) — the
+// mid-chain rmsnorm/softmax/etc. path.
+fn start_stage() void {
+  const sk: u16 = stage_kind_for(current_stage);
+  if (sk == @as(u16, 1)) {
+    run_post_op();
+    return;
+  }
+  // Gemm stage. For stages past 0 in chained mode, promote the prior
+  // C_tile (= prior stage's output) into A_tile and zero C_tile so
+  // SUMMA can accumulate into a fresh slab. Stage 0 keeps the host-
+  // loaded A; chain_mode == 1 (shared-input) keeps A_tile across all
+  // stages and lets SUMMA's fmacs accumulate into C_tile.
+  if (current_stage > @as(u16, 0) and chain_mode == @as(u16, 0)) {
     const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = Mt * Kt });
     const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
     @fmovs(a, c);
     const z = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
     @fmovs(z, 0.0);
   }
-  // chain_mode == 1: A_tile + C_tile both preserved across stages.
-
-  current_stage += 1;
   step = 0;
   summa_main();
+}
+
+// Stage k is done — either advance to k+1 or unblock the host.
+fn finish_current_stage() void {
+  if (current_stage < num_stages - @as(u16, 1)) {
+    current_stage += 1;
+    start_stage();
+  } else {
+    sys_mod.unblock_cmd_stream();
+  }
 }
 
 // Slice-3 rmsnorm async chain. The per-row sum_sq spans P slabs across
@@ -329,8 +402,8 @@ fn finish_rmsnorm() void {
   const N_VAL: u16 = @as(u16, P) * @as(u16, Nt);
   const N_f:   f32 = @as(f32, N_VAL);
   if (rms_target == @as(u16, 1)) {
-    // Pre-norm: scale A_tile with pre_gamma, then resume the chain by
-    // firing stage 0's SUMMA. rms_target stays 1 only until here.
+    // Pre-norm: scale A_tile with pre_gamma, then begin stage 0.
+    // rms_target stays 1 only until here.
     const g_ptr = @ptrcast([*]f32, &pre_gamma);
     for (@range(u16, @as(u16, Mt))) |r| {
       const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
@@ -340,7 +413,7 @@ fn finish_rmsnorm() void {
       }
     }
     rms_target = 0;
-    summa_main();
+    start_stage();
     return;
   }
   const gamma_ptr = cur_gamma_ptr();
@@ -351,13 +424,7 @@ fn finish_rmsnorm() void {
       C_tile[idx] = C_tile[idx] * inv_rms * gamma_ptr[j];
     }
   }
-  // Multi-stage: if more stages follow, promote and fire the next SUMMA.
-  // Single-stage / terminal: unblock the host.
-  if (current_stage < num_stages - @as(u16, 1)) {
-    advance_stage();
-  } else {
-    sys_mod.unblock_cmd_stream();
-  }
+  finish_current_stage();
 }
 
 fn rms_advance() void {
@@ -434,11 +501,7 @@ fn finish_softmax() void {
       C_tile[idx] = C_tile[idx] * inv_sum;
     }
   }
-  if (current_stage < num_stages - @as(u16, 1)) {
-    advance_stage();
-  } else {
-    sys_mod.unblock_cmd_stream();
-  }
+  finish_current_stage();
 }
 
 fn smx_advance() void {
@@ -520,26 +583,10 @@ fn softmax_start() void {
 }
 
 task f_exit() void {
-  const kind: u16 = current_post_op();
-  if (kind == @as(u16, 6)) {
-    // Async rmsnorm chain — finish_rmsnorm() either advances to the
-    // next stage or unblocks the host once the per-row reduction +
-    // scale lands.
-    rmsnorm_start();
-    return;
-  }
-  if (kind == @as(u16, 7)) {
-    // Async softmax — two-phase in-row reduction; finish_softmax()
-    // handles the stage advance / unblock when both phases complete.
-    softmax_start();
-    return;
-  }
-  apply_post_op();
-  if (current_stage < num_stages - @as(u16, 1)) {
-    advance_stage();
-  } else {
-    sys_mod.unblock_cmd_stream();
-  }
+  // SUMMA done — dispatch this stage's post-op. The post-op (sync or
+  // async) eventually calls finish_current_stage(), which advances to
+  // the next stage or unblocks the host.
+  run_post_op();
 }
 
 comptime {

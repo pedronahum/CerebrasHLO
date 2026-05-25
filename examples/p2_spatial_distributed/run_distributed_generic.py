@@ -166,16 +166,27 @@ def main() -> int:
         post_ops = m["post_ops"]
         assert len(post_ops) == num_stages, (post_ops, num_stages)
         pre_op = m.get("pre_op", 0)  # 6 = pre-norm rmsnorm; 0 = none
+        # stage_kinds: 0 = gemm + post_op (consumes a B slab), 1 = unary
+        # mid-chain (just runs post_op_<i> on C_tile, no B used). Older
+        # manifests without stage_kinds default to all-gemm.
+        stage_kinds = m.get("stage_kinds", [0] * num_stages)
+        assert len(stage_kinds) == num_stages
         KIND_NAMES = {1: "add", 2: "gelu", 3: "mul", 4: "sub", 5: "div",
                       6: "rmsnorm", 7: "softmax"}
         op_names = [KIND_NAMES[k] for k in post_ops]
         prefix = f"prermsnorm -> " if pre_op == 6 else ""
-        print(f"[dist-gen] stages: {prefix}{' -> '.join(op_names)}")
+        labels = [("u" if sk == 1 else "") + n
+                  for sk, n in zip(stage_kinds, op_names)]
+        print(f"[dist-gen] stages: {prefix}{' -> '.join(labels)}")
         any_D = any(k in (1, 3, 4, 5) for k in post_ops)
         any_gamma = any(k == 6 for k in post_ops)
 
         A = rng.random((M, K), dtype=np.float32)
-        Bs = [rng.random((M, M), dtype=np.float32) for _ in range(num_stages)]
+        # Unary stages don't consume a B slab — fill their slot with
+        # zeros to keep the host stacking shape uniform.
+        Bs = [(np.zeros((M, M), dtype=np.float32) if stage_kinds[k] == 1
+               else rng.random((M, M), dtype=np.float32))
+              for k in range(num_stages)]
         # Pre-norm gamma (length N), used only if pre_op == 6.
         pre_gamma = rng.random((M,), dtype=np.float32) if pre_op == 6 else None
         # D per stage if the kind takes one, else a zero slab (the
@@ -231,7 +242,9 @@ def main() -> int:
             Y_ref = A
         for k in range(num_stages):
             kind = op_names[k]
-            C_stage = Y_ref @ Bs[k]
+            # Unary stages skip the gemm — just run the op in place on
+            # the prior result. Gemm stages do `prev @ B[k]` first.
+            C_stage = Y_ref if stage_kinds[k] == 1 else Y_ref @ Bs[k]
             if kind == "rmsnorm":
                 Y_ref = rmsnorm_ref(C_stage, gammas[k])
             elif kind == "softmax":
