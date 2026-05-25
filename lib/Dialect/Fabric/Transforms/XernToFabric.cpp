@@ -2396,8 +2396,13 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
 
     int64_t fabW = numOps + 12, fabH = 3;
     if (maxSpatial > 0) {
-      // A PxP rectangle plus placement margin (mirrors examples/p3_gemm).
+      // Placement tiles rects left-to-right; each PxP gemm rect occupies
+      // P cols. Worst case (every op a spatial gemm) is numOps * P + 7
+      // — the slice-3 chained emitter collapses everything into one PxP
+      // block anyway, but the placement-pass verifier still needs the
+      // program's fabric_dims to fit the auto-tiled layout.
       fabW = std::max<int64_t>(fabW, maxSpatial + 7);
+      fabW = std::max<int64_t>(fabW, numOps * maxSpatial + 7);
       fabH = std::max<int64_t>(fabH, maxSpatial + 2);
     }
     auto program =

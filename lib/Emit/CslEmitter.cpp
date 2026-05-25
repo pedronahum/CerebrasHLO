@@ -2552,7 +2552,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   // today by the post_op_<i> params (8 scalar slots) in
   // pe_distributed.csl + layout; bump those + the N <= 8 check below
   // to grow further.
-  static constexpr int kMaxChainStages = 8;
+  static constexpr int kMaxChainStages = 16;
   auto postOpKindOf = [](StringRef c, unsigned ndists, unsigned &outKind) {
     if (c == "add" && ndists == 1) { outKind = 1; return true; }
     if (c == "gelu" && ndists == 0) { outKind = 2; return true; }
@@ -2847,7 +2847,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedSharedInput(ProgramOp progra
   }
   int N = static_cast<int>(rects.size() - 1);
 
-  static constexpr int kMaxChainStages = 8;
+  static constexpr int kMaxChainStages = 16;
   if (N > kMaxChainStages) {
     program.emitOpError("composed spatial shared-input: chain length ")
         << N << " exceeds the " << kMaxChainStages << "-stage cap";

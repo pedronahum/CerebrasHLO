@@ -20,23 +20,39 @@ param Nt: u16;
 // The emitter passes one per stage; only the first `num_stages` of them
 // are read on the device side. Defaults preserve the single-stage MVP.
 // Cap = 8 stages today.
-param post_op_0: u16 = 1;
-param post_op_1: u16 = 1;
-param post_op_2: u16 = 1;
-param post_op_3: u16 = 1;
-param post_op_4: u16 = 1;
-param post_op_5: u16 = 1;
-param post_op_6: u16 = 1;
-param post_op_7: u16 = 1;
+param post_op_0:  u16 = 1;
+param post_op_1:  u16 = 1;
+param post_op_2:  u16 = 1;
+param post_op_3:  u16 = 1;
+param post_op_4:  u16 = 1;
+param post_op_5:  u16 = 1;
+param post_op_6:  u16 = 1;
+param post_op_7:  u16 = 1;
+param post_op_8:  u16 = 1;
+param post_op_9:  u16 = 1;
+param post_op_10: u16 = 1;
+param post_op_11: u16 = 1;
+param post_op_12: u16 = 1;
+param post_op_13: u16 = 1;
+param post_op_14: u16 = 1;
+param post_op_15: u16 = 1;
 // Per-stage kind selector: 0 = gemm + post_op, 1 = unary mid-chain.
-param stage_kind_0: u16 = 0;
-param stage_kind_1: u16 = 0;
-param stage_kind_2: u16 = 0;
-param stage_kind_3: u16 = 0;
-param stage_kind_4: u16 = 0;
-param stage_kind_5: u16 = 0;
-param stage_kind_6: u16 = 0;
-param stage_kind_7: u16 = 0;
+param stage_kind_0:  u16 = 0;
+param stage_kind_1:  u16 = 0;
+param stage_kind_2:  u16 = 0;
+param stage_kind_3:  u16 = 0;
+param stage_kind_4:  u16 = 0;
+param stage_kind_5:  u16 = 0;
+param stage_kind_6:  u16 = 0;
+param stage_kind_7:  u16 = 0;
+param stage_kind_8:  u16 = 0;
+param stage_kind_9:  u16 = 0;
+param stage_kind_10: u16 = 0;
+param stage_kind_11: u16 = 0;
+param stage_kind_12: u16 = 0;
+param stage_kind_13: u16 = 0;
+param stage_kind_14: u16 = 0;
+param stage_kind_15: u16 = 0;
 // Number of SUMMA + post-op stages run sequentially in place. Default 1
 // preserves the single-stage MVP behaviour.
 param num_stages: u16 = 1;
@@ -88,6 +104,14 @@ layout {
         .post_op_5 = post_op_5,
         .post_op_6 = post_op_6,
         .post_op_7 = post_op_7,
+        .post_op_8 = post_op_8,
+        .post_op_9 = post_op_9,
+        .post_op_10 = post_op_10,
+        .post_op_11 = post_op_11,
+        .post_op_12 = post_op_12,
+        .post_op_13 = post_op_13,
+        .post_op_14 = post_op_14,
+        .post_op_15 = post_op_15,
         .stage_kind_0 = stage_kind_0,
         .stage_kind_1 = stage_kind_1,
         .stage_kind_2 = stage_kind_2,
@@ -96,6 +120,14 @@ layout {
         .stage_kind_5 = stage_kind_5,
         .stage_kind_6 = stage_kind_6,
         .stage_kind_7 = stage_kind_7,
+        .stage_kind_8 = stage_kind_8,
+        .stage_kind_9 = stage_kind_9,
+        .stage_kind_10 = stage_kind_10,
+        .stage_kind_11 = stage_kind_11,
+        .stage_kind_12 = stage_kind_12,
+        .stage_kind_13 = stage_kind_13,
+        .stage_kind_14 = stage_kind_14,
+        .stage_kind_15 = stage_kind_15,
         .num_stages = num_stages,
         .chain_mode = chain_mode,
         .softmax_scale_q10 = softmax_scale_q10,

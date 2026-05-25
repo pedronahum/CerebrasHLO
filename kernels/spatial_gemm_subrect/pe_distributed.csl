@@ -46,22 +46,33 @@ param chain_mode: u16 = 0;
 
 // Per-stage post-op kind. For single-stage programs, only `post_op_0`
 // is read. For chained multi-stage, each stage picks its own kind from
-// `post_op_<stage>`. Cap is 8 stages today; bump N + add more slots
-// (or move to a packed u32 encoding) to grow.
+// `post_op_<stage>`. Cap is 16 stages today — enough for a 2-layer
+// pre-norm transformer block (~12 stages each layer = 24, but with
+// shared QKV gemms in shared-input mode that's well under 16/layer).
+// Bump more slots (or move to a packed u32 encoding) to grow further.
 //   1 = add (C += D)
 //   2 = gelu (no D, in-place)
 //   3 = mul (C *= D)
 //   4 = sub (C  = C - D)
 //   5 = div (C /= D)
 //   6 = rmsnorm (per-row, with host gamma)
-param post_op_0: u16 = 1;
-param post_op_1: u16 = 1;
-param post_op_2: u16 = 1;
-param post_op_3: u16 = 1;
-param post_op_4: u16 = 1;
-param post_op_5: u16 = 1;
-param post_op_6: u16 = 1;
-param post_op_7: u16 = 1;
+//   7 = softmax (per-row, two-phase max + sum-of-exp)
+param post_op_0:  u16 = 1;
+param post_op_1:  u16 = 1;
+param post_op_2:  u16 = 1;
+param post_op_3:  u16 = 1;
+param post_op_4:  u16 = 1;
+param post_op_5:  u16 = 1;
+param post_op_6:  u16 = 1;
+param post_op_7:  u16 = 1;
+param post_op_8:  u16 = 1;
+param post_op_9:  u16 = 1;
+param post_op_10: u16 = 1;
+param post_op_11: u16 = 1;
+param post_op_12: u16 = 1;
+param post_op_13: u16 = 1;
+param post_op_14: u16 = 1;
+param post_op_15: u16 = 1;
 
 // Per-stage kind selector:
 //   0 (gemm, default) — stage runs a SUMMA + the matching post_op.
@@ -72,14 +83,22 @@ param post_op_7: u16 = 1;
 // chain like (gemm + softmax) -> (gemm + add) -> (unary rmsnorm) ->
 // (gemm + gelu) -> (gemm + add) collapses the whole transformer block
 // into one slice-3 dispatch.
-param stage_kind_0: u16 = 0;
-param stage_kind_1: u16 = 0;
-param stage_kind_2: u16 = 0;
-param stage_kind_3: u16 = 0;
-param stage_kind_4: u16 = 0;
-param stage_kind_5: u16 = 0;
-param stage_kind_6: u16 = 0;
-param stage_kind_7: u16 = 0;
+param stage_kind_0:  u16 = 0;
+param stage_kind_1:  u16 = 0;
+param stage_kind_2:  u16 = 0;
+param stage_kind_3:  u16 = 0;
+param stage_kind_4:  u16 = 0;
+param stage_kind_5:  u16 = 0;
+param stage_kind_6:  u16 = 0;
+param stage_kind_7:  u16 = 0;
+param stage_kind_8:  u16 = 0;
+param stage_kind_9:  u16 = 0;
+param stage_kind_10: u16 = 0;
+param stage_kind_11: u16 = 0;
+param stage_kind_12: u16 = 0;
+param stage_kind_13: u16 = 0;
+param stage_kind_14: u16 = 0;
+param stage_kind_15: u16 = 0;
 
 // Optional pre-op that runs ONCE before stage 0's SUMMA, applied
 // in place to A_tile. 0 = none (default), 6 = rmsnorm (transformer
@@ -211,27 +230,43 @@ fn cur_gamma_ptr() [*]f32 {
 }
 // Stage kind selector — 0 = gemm + post_op, 1 = unary (skip SUMMA).
 fn stage_kind_for(s: u16) u16 {
-  if (s == @as(u16, 0)) return stage_kind_0;
-  if (s == @as(u16, 1)) return stage_kind_1;
-  if (s == @as(u16, 2)) return stage_kind_2;
-  if (s == @as(u16, 3)) return stage_kind_3;
-  if (s == @as(u16, 4)) return stage_kind_4;
-  if (s == @as(u16, 5)) return stage_kind_5;
-  if (s == @as(u16, 6)) return stage_kind_6;
-  return stage_kind_7;
+  if (s == @as(u16, 0))  return stage_kind_0;
+  if (s == @as(u16, 1))  return stage_kind_1;
+  if (s == @as(u16, 2))  return stage_kind_2;
+  if (s == @as(u16, 3))  return stage_kind_3;
+  if (s == @as(u16, 4))  return stage_kind_4;
+  if (s == @as(u16, 5))  return stage_kind_5;
+  if (s == @as(u16, 6))  return stage_kind_6;
+  if (s == @as(u16, 7))  return stage_kind_7;
+  if (s == @as(u16, 8))  return stage_kind_8;
+  if (s == @as(u16, 9))  return stage_kind_9;
+  if (s == @as(u16, 10)) return stage_kind_10;
+  if (s == @as(u16, 11)) return stage_kind_11;
+  if (s == @as(u16, 12)) return stage_kind_12;
+  if (s == @as(u16, 13)) return stage_kind_13;
+  if (s == @as(u16, 14)) return stage_kind_14;
+  return stage_kind_15;
 }
 
 // Current stage's post-op kind. CSL doesn't take array params here, so
-// we keep 8 scalar slots and switch by stage. Caps the chain at <=8.
+// we keep 16 scalar slots and switch by stage. Caps the chain at <=16.
 fn current_post_op() u16 {
-  if (current_stage == @as(u16, 0)) return post_op_0;
-  if (current_stage == @as(u16, 1)) return post_op_1;
-  if (current_stage == @as(u16, 2)) return post_op_2;
-  if (current_stage == @as(u16, 3)) return post_op_3;
-  if (current_stage == @as(u16, 4)) return post_op_4;
-  if (current_stage == @as(u16, 5)) return post_op_5;
-  if (current_stage == @as(u16, 6)) return post_op_6;
-  return post_op_7;
+  if (current_stage == @as(u16, 0))  return post_op_0;
+  if (current_stage == @as(u16, 1))  return post_op_1;
+  if (current_stage == @as(u16, 2))  return post_op_2;
+  if (current_stage == @as(u16, 3))  return post_op_3;
+  if (current_stage == @as(u16, 4))  return post_op_4;
+  if (current_stage == @as(u16, 5))  return post_op_5;
+  if (current_stage == @as(u16, 6))  return post_op_6;
+  if (current_stage == @as(u16, 7))  return post_op_7;
+  if (current_stage == @as(u16, 8))  return post_op_8;
+  if (current_stage == @as(u16, 9))  return post_op_9;
+  if (current_stage == @as(u16, 10)) return post_op_10;
+  if (current_stage == @as(u16, 11)) return post_op_11;
+  if (current_stage == @as(u16, 12)) return post_op_12;
+  if (current_stage == @as(u16, 13)) return post_op_13;
+  if (current_stage == @as(u16, 14)) return post_op_14;
+  return post_op_15;
 }
 
 fn summa_main() void {
