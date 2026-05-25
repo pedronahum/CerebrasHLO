@@ -447,6 +447,8 @@ void emitElementwiseComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                               StringRef rows, StringRef cols);
 void emitSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                           StringRef O, StringRef rows, StringRef cols);
+void emitLogSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                             StringRef O, StringRef rows, StringRef cols);
 void emitReshapeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                           StringRef O, StringRef count);
 void emitTransposeComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
@@ -2574,11 +2576,15 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   size_t i = 0;
   while (i < rects.size()) {
     Stage s;
+    s.isUnary = false;
     int Pi = 0;
     if (isPxP(rects[i], &Pi)) {
-      if (i + 1 >= rects.size() || !is11(rects[i + 1])) {
+      bool hasConsRect = (i + 1 < rects.size()) && is11(rects[i + 1]);
+      if (!hasConsRect && i + 1 < rects.size()) {
         rects[i].emitOpError("composed spatial distributed-chain: [P,P] gemm "
-                             "must be followed by a [1,1] consumer rect");
+                             "must be followed by a [1,1] consumer rect "
+                             "(or be the final rect with an in-rect "
+                             "fabric.collect)");
         return failure();
       }
       if (P == 0) P = Pi;
@@ -2588,24 +2594,44 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
             << Pi << " vs " << P << ")";
         return failure();
       }
-      s.isUnary  = false;
       s.gemmRect = rects[i];
-      s.consRect = rects[i + 1];
       s.gemmRect.walk([&](Operation *op) {
         if (auto k = dyn_cast<KernelOp>(op)) s.gemmK = k;
         if (auto d = dyn_cast<DistOp>(op)) s.gemmDists.push_back(d);
       });
-      s.consRect.walk([&](Operation *op) {
-        if (auto k = dyn_cast<KernelOp>(op)) s.consK = k;
-        if (auto d = dyn_cast<DistOp>(op)) s.consDists.push_back(d);
-      });
-      if (!s.gemmK || !s.consK || s.gemmK.getCallee() != "gemm") {
+      if (!s.gemmK || s.gemmK.getCallee() != "gemm") {
         rects[i].emitOpError("composed spatial distributed-chain: stage "
-                             "malformed (need @gemm + consumer kernel)");
+                             "malformed (need @gemm kernel in [P,P] rect)");
         return failure();
       }
-      s.consCallee = s.consK.getCallee();
-      i += 2;
+      if (hasConsRect) {
+        s.consRect = rects[i + 1];
+        s.consRect.walk([&](Operation *op) {
+          if (auto k = dyn_cast<KernelOp>(op)) s.consK = k;
+          if (auto d = dyn_cast<DistOp>(op)) s.consDists.push_back(d);
+        });
+        if (!s.consK) {
+          rects[i].emitOpError("composed spatial distributed-chain: stage "
+                               "malformed (need consumer kernel in [1,1] rect)");
+          return failure();
+        }
+        s.consCallee = s.consK.getCallee();
+        i += 2;
+      } else {
+        // Trailing gemm-only stage — the gemm rect must carry the
+        // program collect itself. post_op kind defaults to 0
+        // (passthrough); apply_post_op is a no-op for kind 0.
+        bool gemmHasCollect = false;
+        s.gemmRect.walk([&](CollectOp) { gemmHasCollect = true; });
+        if (!gemmHasCollect) {
+          rects[i].emitOpError("composed spatial distributed-chain: trailing "
+                               "[P,P] gemm without consumer must carry the "
+                               "program's fabric.collect");
+          return failure();
+        }
+        s.consCallee = "passthrough";
+        i += 1;
+      }
     } else if (is11(rects[i])) {
       // Mid-chain unary stage: [1,1] op in place on the prior C_tile.
       s.isUnary  = true;
@@ -2660,6 +2686,12 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   }
   SmallVector<unsigned, 4> postOps(N);
   for (int i = 0; i < N; ++i) {
+    if (!stages[i].consK) {
+      // Trailing gemm-only stage — no consumer kernel; post_op = 0
+      // (passthrough). The kernel's apply_post_op is a no-op for kind 0.
+      postOps[i] = 0;
+      continue;
+    }
     if (!postOpKindOf(stages[i].consCallee, stages[i].consDists.size(),
                       postOps[i])) {
       stages[i].consK.emitOpError("composed spatial distributed-chain: "
@@ -2816,10 +2848,16 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   }
 
   CollectOp collectY;
-  stages[N - 1].consRect.walk([&](CollectOp c) { collectY = c; });
+  // Terminal collect lives in the consRect for normal stages or in the
+  // gemmRect for a trailing gemm-only stage (no consumer rect).
+  if (stages[N - 1].consK) {
+    stages[N - 1].consRect.walk([&](CollectOp c) { collectY = c; });
+  } else {
+    stages[N - 1].gemmRect.walk([&](CollectOp c) { collectY = c; });
+  }
   if (!collectY) {
     program.emitOpError("composed spatial distributed-chain: terminal "
-                        "consumer must fabric.collect the output");
+                        "stage must fabric.collect the output");
     return failure();
   }
   // With a pre-norm prefix, the A name (the device load) is the X
@@ -2840,6 +2878,10 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     Dnames[i] = stages[i].consDists.empty()
                     ? std::string{}
                     : stages[i].consDists[0].getName().str();
+  // Build a chain-name suffix entry for a trailing gemm-only stage —
+  // emitted as "..._passthrough" so the manifest's kernel name and
+  // the sourcemap label stay descriptive ("gelu_passthrough" =
+  // gemm+gelu -> gemm only).
   std::string Yname = collectY.getName().str();
 
   int Cb = 1, Rb = 0;
@@ -4772,6 +4814,35 @@ void emitSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// log_softmax: per-row log_softmax — out[r, c] = x[r, c] - max[r]
+///   - log(sum_c exp(x[r, c] - max[r])). Same row-wise reductions as
+/// softmax; the final divide-by-sum becomes subtract-log-sum.
+void emitLogSoftmaxComputeFn(llvm::raw_ostream &os, StringRef fn,
+                             StringRef X, StringRef O, StringRef rows,
+                             StringRef cols) {
+  os << "// stage body: log_softmax — " << O << " = log_softmax(" << X
+     << ") row-wise over " << cols << "\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << ")) |r| {\n"
+     << "    const base: i16 = r * " << cols << ";\n"
+     << "    var maxv: f32 = " << X << "[base];\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      const v: f32 = " << X << "[base + c];\n"
+     << "      if (v > maxv) { maxv = v; }\n"
+     << "    }\n"
+     << "    var sumexp: f32 = 0.0;\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      sumexp += 1.0 / math.sig(maxv - " << X
+     << "[base + c]) - 1.0;\n"
+     << "    }\n"
+     << "    const lse: f32 = maxv + math.log_f32(sumexp);\n"
+     << "    for (@range(i16, " << cols << ")) |c| {\n"
+     << "      " << O << "[base + c] = " << X << "[base + c] - lse;\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// reshape: O = X — a `xern.reshape` is a pure relabel; row-major element
 /// order is unchanged, so the kernel is a flat buffer copy of `count`
 /// elements (input and result element counts are equal).
@@ -4910,6 +4981,20 @@ void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
   else if (kind == "leaky_relu")
     // x >= 0 ? x : slope * x.
     expr = "if (x >= 0.0) x else " + fmt(scalar) + " * x";
+  else if (kind == "log")
+    expr = "math.log_f32(x)";
+  else if (kind == "softplus")
+    // softplus(x) = max(x, 0) + log(1 + exp(-|x|)). The log argument
+    // is always in (1, 2]. exp(y) is computed via the math.sig
+    // identity since CSL's <math> doesn't expose exp_f32 to the
+    // composer alias (only log_f32 / sig / sqrt / invsqrt).
+    expr = "(if (x > 0.0) x else 0.0) + "
+           "math.log_f32(1.0 + (1.0 / math.sig(if (x < 0.0) -x else x) - 1.0))";
+  else if (kind == "log_sigmoid")
+    // log(sig(x)) = min(0, x) - log(1 + exp(-|x|)). Same shape as
+    // softplus with sign flipped.
+    expr = "(if (x < 0.0) x else 0.0) - "
+           "math.log_f32(1.0 + (1.0 / math.sig(if (x < 0.0) -x else x) - 1.0))";
   else if (kind == "silu" || kind == "swish")
     expr = "x * math.sig(x)";
   else if (kind == "sigmoid" || kind == "logistic")
@@ -7015,7 +7100,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     if (callee != "gemm" && callee != "rmsnorm" && callee != "layernorm" &&
         callee != "add" && callee != "gelu" && callee != "attention" &&
         callee != "sub" && callee != "mul" && callee != "div" &&
-        callee != "softmax" && callee != "swiglu" &&
+        callee != "softmax" && callee != "log_softmax" &&
+        callee != "swiglu" &&
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
         callee != "rope" && callee != "slice" && callee != "concat" &&
@@ -7063,6 +7149,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     // unary; attention and rope are ternary; concat is variadic (2 or 3);
     // the rest are binary.
     bool unary = callee == "gelu" || callee == "softmax" ||
+                 callee == "log_softmax" ||
                  callee == "reshape" || callee == "transpose" ||
                  callee == "broadcast" || callee == "activation" ||
                  callee == "slice" || callee == "reduce" ||
@@ -7526,6 +7613,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitSoftmaxComputeFn(os, fn, op0[i], "Cout",
                              std::to_string(outRows[i]),
                              std::to_string(outCols[i]));
+      else if (callee == "log_softmax")
+        emitLogSoftmaxComputeFn(os, fn, op0[i], "Cout",
+                                std::to_string(outRows[i]),
+                                std::to_string(outCols[i]));
       else if (callee == "reduce") {
         // @reduce produces (outRows*outCols) scalars (one per leading
         // input row); the trailing extent is the input's last dim
@@ -8525,7 +8616,8 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
 
   UnarySpec spec;
   spec.op = kernel.getCallee().str();
-  if (spec.op != "gelu" && spec.op != "softmax" && spec.op != "activation")
+  if (spec.op != "gelu" && spec.op != "softmax" &&
+      spec.op != "log_softmax" && spec.op != "activation")
     return failure();
   if (spec.op == "activation") {
     auto k = kernel->getAttrOfType<StringAttr>("op_kind");
@@ -8537,6 +8629,7 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
     spec.actKind = k.getValue().str();
     static constexpr StringRef kSupported[] = {
         "relu", "sigmoid", "tanh", "silu", "elu", "leaky_relu",
+        "log", "softplus", "log_sigmoid",
         "exp", "neg", "sqrt", "rsqrt",
         "scalar_add", "scalar_mul", "scalar_max", "scalar_min",
         "scalar_sub_rhs", "scalar_sub_lhs",
@@ -8565,7 +8658,7 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
   }
   // @softmax operates row-wise so it needs a 2-D operand; @gelu and
   // @activation are shape-agnostic (flattened to a 1-D PE buffer).
-  if (spec.op == "softmax") {
+  if (spec.op == "softmax" || spec.op == "log_softmax") {
     auto t = dyn_cast<DTensorType>(kernel.getInputs()[0].getType());
     if (!t || t.getShape().size() != 2) return failure();
   }
@@ -8672,6 +8765,31 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
       os << "    " << Y << "[i] = math_lib.sqrt_f32(xv);\n";
     } else if (spec.actKind == "rsqrt") {
       os << "    " << Y << "[i] = math_lib.invsqrt_f32(xv);\n";
+    } else if (spec.actKind == "log") {
+      os << "    " << Y << "[i] = math_lib.log_f32(xv);\n";
+    } else if (spec.actKind == "softplus") {
+      // softplus(x) = max(x, 0) + log(1 + exp(-|x|))
+      os << "    const ax: f32 = if (xv < 0.0) -xv else xv;\n"
+         << "    const mx: f32 = if (xv > 0.0) xv else 0.0;\n"
+         << "    " << Y << "[i] = mx + math_lib.log_f32(1.0 + "
+            "math_lib.exp_f32(-ax));\n";
+    } else if (spec.actKind == "log_sigmoid") {
+      // log(sig(x)) = min(0, x) - log(1 + exp(-|x|))
+      os << "    const ax: f32 = if (xv < 0.0) -xv else xv;\n"
+         << "    const mn: f32 = if (xv < 0.0) xv else 0.0;\n"
+         << "    " << Y << "[i] = mn - math_lib.log_f32(1.0 + "
+            "math_lib.exp_f32(-ax));\n";
+    } else if (spec.actKind == "elu") {
+      os << "    " << Y << "[i] = if (xv > 0.0) xv else "
+            "math_lib.exp_f32(xv) - 1.0;\n";
+    } else if (spec.actKind == "leaky_relu") {
+      float sv = *spec.scalarVal;
+      std::string c;
+      llvm::raw_string_ostream csOs(c);
+      csOs << llvm::format("%.9e", sv);
+      csOs.flush();
+      os << "    " << Y << "[i] = if (xv >= 0.0) xv else " << c
+         << " * xv;\n";
     } else {
       // scalar_* kinds with a baked constant
       float sv = *spec.scalarVal;
@@ -8700,6 +8818,31 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
       }
     }
     os << "  }\n"
+       << "  sys_mod.unblock_cmd_stream();\n"
+       << "}\n\n";
+  } else if (spec.op == "log_softmax") {
+    // log_softmax[r, c] = (x[r, c] - max) - log(sum(exp(x[r, :] - max))).
+    int64_t rows = spec.shape[0], cols = spec.shape[1];
+    os << "const ROWS: i16 = " << rows << ";\n"
+       << "const COLS: i16 = " << cols << ";\n\n"
+       << "fn main() void {\n"
+       << "  for (@range(i16, ROWS)) |r| {\n"
+       << "    var m: f32 = " << X << "[r * COLS];\n"
+       << "    for (@range(i16, 1, COLS, 1)) |c| {\n"
+       << "      const v: f32 = " << X << "[r * COLS + c];\n"
+       << "      if (v > m) { m = v; }\n"
+       << "    }\n"
+       << "    var s: f32 = 0.0;\n"
+       << "    for (@range(i16, COLS)) |c| {\n"
+       << "      s += math_lib.exp_f32(" << X
+       << "[r * COLS + c] - m);\n"
+       << "    }\n"
+       << "    const lse: f32 = m + math_lib.log_f32(s);\n"
+       << "    for (@range(i16, COLS)) |c| {\n"
+       << "      " << Y << "[r * COLS + c] = " << X
+       << "[r * COLS + c] - lse;\n"
+       << "    }\n"
+       << "  }\n"
        << "  sys_mod.unblock_cmd_stream();\n"
        << "}\n\n";
   } else {
