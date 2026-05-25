@@ -55,6 +55,7 @@ struct Tensor {
 
 struct GemmSpec {
   int64_t m = 0, k = 0, n = 0;
+  int64_t batch = 1;
   int64_t grid = 1; // PE-rectangle edge: 1 = single-PE, P>1 = spatial SUMMA
   Tensor a, b, c;
   // Option C: original input/output dtensor shapes (rank ≥ 2). The PE
@@ -174,14 +175,16 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   auto mAttr = kernel->getAttrOfType<IntegerAttr>("gemm_m");
   auto kAttr = kernel->getAttrOfType<IntegerAttr>("gemm_k");
   auto nAttr = kernel->getAttrOfType<IntegerAttr>("gemm_n");
+  auto bAttr = kernel->getAttrOfType<IntegerAttr>("gemm_b");
   int64_t gemmM, gemmK, gemmN;
   if (mAttr && kAttr && nAttr) {
     gemmM = mAttr.getInt();
     gemmK = kAttr.getInt();
     gemmN = nAttr.getInt();
-    if (flatElemCount(a) != gemmM * gemmK ||
-        flatElemCount(b) != gemmK * gemmN ||
-        flatElemCount(c) != gemmM * gemmN) {
+    int64_t gemmBatch = bAttr ? bAttr.getInt() : 1;
+    if (flatElemCount(a) != gemmBatch * gemmM * gemmK ||
+        flatElemCount(b) != gemmBatch * gemmK * gemmN ||
+        flatElemCount(c) != gemmBatch * gemmM * gemmN) {
       kernel.emitOpError(
           "@gemm flat element counts don't match gemm_m/gemm_k/gemm_n");
       return failure();
@@ -224,6 +227,7 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   spec.m = gemmM;
   spec.k = gemmK;
   spec.n = gemmN;
+  if (bAttr) spec.batch = bAttr.getInt();
   spec.aShape.assign(a.getShape().begin(), a.getShape().end());
   spec.bShape.assign(b.getShape().begin(), b.getShape().end());
   spec.cShape.assign(c.getShape().begin(), c.getShape().end());
@@ -266,33 +270,38 @@ std::string buildPeCsl(const GemmSpec &g, std::vector<SrcEntry> &smap) {
      << "const sys_mod = @import_module(\"<memcpy/memcpy>\", memcpy_params);\n\n"
      << "const M: i16 = " << g.m << ";\n"
      << "const K: i16 = " << g.k << ";\n"
-     << "const N: i16 = " << g.n << ";\n\n";
+     << "const N: i16 = " << g.n << ";\n"
+     << "const BCOUNT: i16 = " << g.batch << ";\n\n";
 
   mark("fabric.dist", g.a.loc, A);
   os << "// fabric.dist \"" << A << "\"  (host dtype " << g.a.hostDtype << ")\n"
-     << "var " << A << ": [M*K]f32;\n";
+     << "var " << A << ": [BCOUNT*M*K]f32;\n";
   mark("fabric.dist", g.b.loc, B);
   os << "// fabric.dist \"" << B << "\"  (host dtype " << g.b.hostDtype << ")\n"
-     << "var " << B << ": [K*N]f32;\n";
+     << "var " << B << ": [BCOUNT*K*N]f32;\n";
   mark("fabric.collect", g.c.loc, C);
   os << "// fabric.collect \"" << C << "\"  (host dtype " << g.c.hostDtype
      << ")\n"
-     << "var " << C << ": [M*N]f32;\n\n"
+     << "var " << C << ": [BCOUNT*M*N]f32;\n\n"
      << "// host-writable exports need a `var` pointer (CSL mutability rule)\n"
      << "var " << A << "_ptr: [*]f32 = &" << A << ";\n"
      << "var " << B << "_ptr: [*]f32 = &" << B << ";\n"
      << "var " << C << "_ptr: [*]f32 = &" << C << ";\n\n";
 
   mark("fabric.kernel", g.kernelLoc, "gemm");
-  os << "// fabric.kernel @gemm : " << C << " = " << A << " @ " << B << "\n"
+  os << "// fabric.kernel @gemm : " << C << " = " << A << " @ " << B
+     << (g.batch > 1 ? "  (batched)" : "") << "\n"
      << "fn main() void {\n"
-     << "  for (@range(i16, M)) |m| {\n"
-     << "    for (@range(i16, N)) |n| {\n"
-     << "      var acc: f32 = 0.0;\n"
-     << "      for (@range(i16, K)) |kk| {\n"
-     << "        acc += " << A << "[m*K + kk] * " << B << "[kk*N + n];\n"
+     << "  for (@range(i16, BCOUNT)) |bi| {\n"
+     << "    for (@range(i16, M)) |m| {\n"
+     << "      for (@range(i16, N)) |n| {\n"
+     << "        var acc: f32 = 0.0;\n"
+     << "        for (@range(i16, K)) |kk| {\n"
+     << "          acc += " << A << "[bi*M*K + m*K + kk] * "
+     << B << "[bi*K*N + kk*N + n];\n"
+     << "        }\n"
+     << "        " << C << "[bi*M*N + m*N + n] = acc;\n"
      << "      }\n"
-     << "      " << C << "[m*N + n] = acc;\n"
      << "    }\n"
      << "  }\n"
      << "  sys_mod.unblock_cmd_stream();\n"
@@ -419,7 +428,7 @@ std::string buildSpatialSourcemap(const GemmSpec &g) {
 // row-tiled kernels, which reuse the same compute bodies.
 void emitGemmComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef A,
                        StringRef B, StringRef C, StringRef M, StringRef K,
-                       StringRef N);
+                       StringRef N, StringRef Bcount = "1");
 void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                           StringRef G, StringRef Y, StringRef rows,
                           StringRef dim);
@@ -4364,14 +4373,45 @@ FailureOr<EmitResult> emitSwiglu(ProgramOp program) {
 /// thisCols).
 void emitGemmComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef A,
                        StringRef B, StringRef C, StringRef M, StringRef K,
-                       StringRef N) {
+                       StringRef N, StringRef Bcount) {
   // C[m,:] = sum_k A[m,k] * B[k,:] — the contraction is a chain of fmac
   // ops, each a whole row of B scaled by a scalar of A (the N dimension is
-  // done by the tensor engine, not a scalar loop).
+  // done by the tensor engine, not a scalar loop). If `Bcount` > 1, the
+  // contracted call computes B independent matmuls back-to-back, each
+  // advancing the A/B/C base pointers by M*K / K*N / M*N elements. This is
+  // how CerebrasStableHLO's dot_general with batching dims (e.g. Flax MHA
+  // multi-head QK^T and softmax @ V) lowers — the importer canonicalizes
+  // operand layouts so the batches sit in the leading flat dim.
+  const bool batched = Bcount != "1";
   os << "// stage body: gemm — " << C << " = " << A << " @ " << B
-     << "  (DSD fmac over the row)\n"
-     << "fn " << fn << "() void {\n"
-     << "  var c_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << C
+     << "  (DSD fmac over the row" << (batched ? "; batched" : "") << ")\n"
+     << "fn " << fn << "() void {\n";
+  if (batched) {
+    os << "  for (@range(i16, " << Bcount << ")) |bi| {\n"
+       << "    var a_base: i16 = bi * " << M << " * " << K << ";\n"
+       << "    var b_base: i16 = bi * " << K << " * " << N << ";\n"
+       << "    var c_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << C
+       << ", .extent = " << N << " });\n"
+       << "    c_dsd = @increment_dsd_offset(c_dsd, bi * " << M << " * "
+       << N << ", f32);\n"
+       << "    for (@range(i16, " << M << ")) |m| {\n"
+       << "      var b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &"
+       << B << ", .extent = " << N << " });\n"
+       << "      b_dsd = @increment_dsd_offset(b_dsd, b_base, f32);\n"
+       << "      @fmuls(c_dsd, " << A << "[a_base + m*" << K << "], b_dsd);\n"
+       << "      var k: i16 = 1;\n"
+       << "      while (k < " << K << ") : (k += 1) {\n"
+       << "        b_dsd = @increment_dsd_offset(b_dsd, " << N << ", f32);\n"
+       << "        @fmacs(c_dsd, c_dsd, b_dsd, " << A << "[a_base + m*"
+       << K << " + k]);\n"
+       << "      }\n"
+       << "      c_dsd = @increment_dsd_offset(c_dsd, " << N << ", f32);\n"
+       << "    }\n"
+       << "  }\n"
+       << "}\n";
+    return;
+  }
+  os << "  var c_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << C
      << ", .extent = " << N << " });\n"
      << "  for (@range(i16, " << M << ")) |m| {\n"
      << "    var b_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &" << B
@@ -6759,7 +6799,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   };
   SmallVector<DistInfo> dists;
   SmallVector<std::string> op0(n), op1(n), op2(n);
-  SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), attnTk(n, 0);
+  SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), gemmB(n, 1),
+                       attnTk(n, 0);
   SmallVector<int64_t> inElems(n, 0); // operand-0 element count (@broadcast)
   SmallVector<std::string> actKind(n); // op_kind of an @activation kernel
   SmallVector<float> actScalar(n, 0.0f); // scalar_val for scalar_* op_kinds
@@ -6867,6 +6908,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         outRows[i] = m.getInt();
       if (auto n = Ks[i]->getAttrOfType<IntegerAttr>("gemm_n"))
         outCols[i] = n.getInt();
+      if (auto bb = Ks[i]->getAttrOfType<IntegerAttr>("gemm_b"))
+        gemmB[i] = bb.getInt();
     }
     if (callee == "broadcast") {
       // operand 0's element count — the tile period of the broadcast.
@@ -7042,7 +7085,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   for (int j = 0; j < R; ++j)
     maxElems = std::max<int64_t>(maxElems, rElems[j]);
   for (int i = 0; i < n; ++i)
-    maxElems = std::max<int64_t>(maxElems, outRows[i] * outCols[i]);
+    maxElems = std::max<int64_t>(maxElems,
+                                 gemmB[i] * outRows[i] * outCols[i]);
   // The attention softmax scratch is sized to the widest key count.
   int64_t maxTk = 1;
   bool anyAttn = false;
@@ -7151,7 +7195,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
            << outC(i, 1) << ", .out_color_c = " << outC(i, 2) << ",\n"
            << "    .recv_ext_a = " << inE(i, 0) << ", .recv_ext_b = "
            << inE(i, 1) << ", .recv_ext_c = " << inE(i, 2)
-           << ", .send_ext = " << (outRows[i] * outCols[i]) << ",\n"
+           << ", .send_ext = "
+           << (gemmB[i] * outRows[i] * outCols[i]) << ",\n"
            << "  });\n";
       }
       // Trailing grid cells (the grid is WxH ≥ n) get an idle filler tile so
@@ -7261,7 +7306,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitGemmComputeFn(os, fn, op0[i], op1[i], "Cout",
                           std::to_string(outRows[i]),
                           std::to_string(gemmK[i]),
-                          std::to_string(outCols[i]));
+                          std::to_string(outCols[i]),
+                          std::to_string(gemmB[i]));
       else if (callee == "rmsnorm")
         emitRmsNormComputeFn(os, fn, op0[i], op1[i], "Cout",
                              std::to_string(outRows[i]),
