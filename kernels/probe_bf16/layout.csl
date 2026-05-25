@@ -1,0 +1,27 @@
+// Single-PE layout for the bf16-storage probe.
+param W: u16 = 8;
+param H: u16 = 3;
+
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = W, .height = H });
+
+layout {
+  @set_rectangle(W, H);
+  var x: u16 = 0;
+  while (x < W) : (x += 1) {
+    const mp = memcpy.get_params(x);
+    var y: u16 = 0;
+    while (y < H) : (y += 1) {
+      if (x == 0 and y == 0) {
+        @set_tile_code(x, y, "pe.csl", .{ .memcpy_params = mp });
+      } else {
+        @set_tile_code(x, y, "filler.csl", .{ .memcpy_params = mp });
+      }
+    }
+  }
+
+  // SDK rejects MEMCPY_16BIT — exports are u32 wide. Each u32 holds
+  // 2 packed bf16 values (low half = element 2k, high half = 2k+1).
+  @export_name("X", [*]u32, true);
+  @export_name("Y", [*]u32, true);
+  @export_name("main", fn()void);
+}

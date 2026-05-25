@@ -1,0 +1,56 @@
+// Minimal single-PE probe for storage-bf16 in CSL on WSE-3.
+//
+// KEY FINDING: the SDK's memcpy_h2d / memcpy_d2h require 32-bit element
+// width (MEMCPY_16BIT is not accepted at runtime). So storage-bf16
+// packs TWO bf16 values per u32 word: low 16 bits = element 2k, high
+// 16 bits = element 2k+1. On a u32-typed device buffer this is still
+// 2 bytes/bf16-element — the memory savings are real, the wire is
+// just 32-bit-aligned.
+//
+// Program: Y[i] = 2 * X[i], all bf16; X and Y stored as packed u32.
+param memcpy_params;
+const N: u16 = 16;          // number of bf16 elements
+const N_U32: u16 = N / 2;   // number of u32 words (each holds 2 bf16)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var X = @zeros([N_U32]u32);
+var Y = @zeros([N_U32]u32);
+var ptr_X: [*]u32 = &X;
+var ptr_Y: [*]u32 = &Y;
+
+// bf16 (in u32 low or high half) -> f32. Shift into high half if not
+// already there, then reinterpret. The host packs element 2k into bits
+// [15:0] and 2k+1 into bits [31:16]; widening keeps them on the device.
+fn bf16_to_f32(b: u16) f32 {
+  const u: u32 = @as(u32, b) << @as(u32, 16);
+  return @bitcast(f32, u);
+}
+
+fn f32_to_bf16(f: f32) u16 {
+  const u: u32 = @bitcast(u32, f);
+  const lsb:  u32 = (u >> @as(u32, 16)) & @as(u32, 1);
+  const bias: u32 = @as(u32, 0x7FFF) + lsb;
+  return @as(u16, (u + bias) >> @as(u32, 16));
+}
+
+fn main() void {
+  for (@range(u16, N_U32)) |k| {
+    const word: u32 = X[k];
+    // Element 2k from low half, 2k+1 from high half.
+    const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
+    const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
+    const lo_f: f32 = bf16_to_f32(lo_bits) * 2.0;
+    const hi_f: f32 = bf16_to_f32(hi_bits) * 2.0;
+    const lo_b: u32 = @as(u32, f32_to_bf16(lo_f));
+    const hi_b: u32 = @as(u32, f32_to_bf16(hi_f)) << @as(u32, 16);
+    Y[k] = lo_b | hi_b;
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(ptr_X, "X");
+  @export_symbol(ptr_Y, "Y");
+  @export_symbol(main);
+}
