@@ -77,6 +77,21 @@ attention→FFN boundary. Stacking two blocks (`two_layer_block`) costs
 **1.91× one block** (895k vs 468k) — only 4% overhead from the
 inter-block unary rmsnorm, so depth scales nearly linearly in cycles.
 
+### `transformer_block` scaling sweep (M, P)
+
+| M | P | PEs | Cycles | Cycles / M² | Note |
+|---:|---:|---:|---:|---:|---|
+| 16 | 4 | 16 | 34,529 | 135 | small-M validation |
+| 32 | 4 | 16 | 106,114 | 104 | 3.07× M=16 (≈compute) |
+| 64 | 4 | 16 | 469,115 | 115 | 4.42× M=32 (baseline) |
+| 64 | 8 | 64 | 197,750 | 48 | **strong scaling**: 2.37× speedup on 4× PEs at same M |
+| 128 | 8 | 64 | 943,880 | 58 | **weak scaling**: 4× compute on 4× PEs ⇒ 2.01× cycles |
+| 128 | 4 | — | — | — | per-PE SRAM overflow (expected — keep P×M proportional) |
+
+Slice-3 is a real perf-per-PE story: at the same M=64 problem, going
+P=4→P=8 gives 2.37× speedup; at the same per-PE footprint (Mt=Kt=Nt=16),
+doubling M with proportional P-scaling gives ~2× cycles for 4× compute.
+
 ## Honest caveats
 
 - **`cycle_count` is the whole run** — host↔device `memcpy`, kernel launch,

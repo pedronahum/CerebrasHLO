@@ -23,3 +23,8 @@ midchain_softmax,3,64,slice3,257468,48,5.36e-07,mid-chain unary softmax (gemm+ad
 deep_chain,12,64,slice3,1035938,48,within-rtol,12-stage gemm+add chain validates cap=16
 attention_scaled,2,64,slice3,249600,48,2.38e-07,attention with 1/sqrt(d) softmax pre-scale (q10=128)
 two_layer_block,11,64,slice3,895775,48,2.44e-04,TWO transformer blocks stacked into ONE dispatch (12 ops; 3 mid-chain urmsnorms)
+transformer_block_M16_P4,5,16,slice3,34529,48,1.14e-05,scaling — M=16 P=4
+transformer_block_M32_P4,5,32,slice3,106114,48,6.10e-05,scaling — M=32 P=4
+transformer_block_M64_P4,5,64,slice3,469115,48,2.14e-04,scaling — M=64 P=4 (baseline)
+transformer_block_M64_P8,5,64,slice3,197750,160,2.44e-04,strong scaling — M=64 P=8 (2.37x speedup on 4x PEs)
+transformer_block_M128_P8,5,128,slice3,943880,160,5.74e-03,weak scaling — M=128 P=8 (4x compute on 4x PEs → 2x cycles)
