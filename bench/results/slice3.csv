@@ -1,0 +1,16 @@
+case,n_stages,m,path,cycles,tiles,parity,notes
+gemm_add,1,64,slice2d,359873,56,3.82e-06,gather + route + add@consumer
+gemm_add,1,64,slice3,130019,48,5.72e-06,2.77x vs slice2d
+gemm_gelu,1,64,slice2d,766698,56,4.77e-07,4096-iter scalar loop serialised at consumer
+gemm_gelu,1,64,slice3,141649,48,5.72e-06,5.41x vs slice2d — loop now parallel across 16 PEs
+gemm_mul,1,64,slice3,130404,48,2.86e-06,no slice2 comparable
+gemm_sub,1,64,slice3,135259,48,5.72e-06,no slice2 comparable
+gemm_div,1,64,slice3,160860,48,3.91e-03,no slice2 comparable
+gemm_rmsnorm,1,64,slice2d,525898,56,7.15e-07,host gamma + per-row reduction on snake gather
+gemm_rmsnorm,1,64,slice3,140466,48,2.38e-07,3.74x — in-block mpi_x reduce + per-PE scale
+chain_add_add,2,64,slice2b3,458869,125,1.22e-04,inter-block route + scatter
+chain_add_add,2,64,slice3,212382,48,1.22e-04,2.16x — stays cliff-sharded across stages
+chain_gelu_add,2,64,slice3,228201,48,1.22e-04,mixed-kind chain (no slice2 dispatch)
+chain_rmsnorm_add,2,64,slice3,227395,48,5.72e-06,mixed-kind chain with rmsnorm
+chain_gelu_add,2,16,slice3,17093,48,1.14e-05,small-M validation
+chain_rmsnorm_add,2,16,slice3,17686,48,1.43e-06,small-M validation
