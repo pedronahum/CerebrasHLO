@@ -242,3 +242,9 @@ examples/p2_transformer_block/transformer_block_bf16.fabric.mlir
 examples/p2_transformer_block/csl_bf16/
 examples/p2_two_layer_block/two_layer_bf16.fabric.mlir
 examples/p2_two_layer_block/csl_bf16/
+
+# storage-bf16 M-sweep derived files (xern fixtures are sed'd from f32 ones)
+examples/p2_transformer_block/transformer_block_M*_bf16.xern.mlir
+examples/p2_transformer_block/transformer_block_M*_bf16.fabric.mlir
+examples/p2_transformer_block/csl_M*_bf16/
+examples/p2_transformer_block/csl_M*_P*_bf16/

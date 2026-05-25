@@ -68,6 +68,10 @@ param softmax_scale_q10: u32 = 1024;
 // Optional pre-op kind run once on A_tile before stage 0's SUMMA.
 // 0 = none (default), 6 = rmsnorm (transformer pre-norm).
 param pre_op_kind: u16 = 0;
+// Storage-bf16 (DESIGN.md §5.4 with memory savings, not just precision
+// modelling): 0 = f32 (default — existing tests bit-identical), 1 =
+// bf16-packed storage for B_all + D_all (halved SRAM + wire bandwidth).
+param bf16_storage: u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -132,6 +136,7 @@ layout {
         .chain_mode = chain_mode,
         .softmax_scale_q10 = softmax_scale_q10,
         .pre_op_kind = pre_op_kind,
+        .bf16_storage = bf16_storage,
       });
     }
   }

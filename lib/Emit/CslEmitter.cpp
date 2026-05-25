@@ -2792,6 +2792,10 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     if (softmaxScaleQ10Pre != 1024)
       os << ",softmax_scale_q10:" << softmaxScaleQ10Pre;
     if (preOpKind != 0) os << ",pre_op_kind:" << preOpKind;
+    // Storage-bf16: when the chain's host dtype is bf16, opt the
+    // kernel into u32-packed B_all + D_all (halved SRAM and h2d
+    // bandwidth — see DESIGN.md §5.4 and kernels/probe_bf16).
+    if (hostDt == "bf16") os << ",bf16_storage:1";
     os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"

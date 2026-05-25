@@ -19,6 +19,26 @@ from cerebrashlo.distribution import to_cliff  # noqa: E402
 from cerebrashlo.precision import cast_host, round_bf16, TOLERANCE  # noqa: E402
 
 
+def pack_bf16_pairs(arr_f32: np.ndarray) -> np.ndarray:
+    """Pack a (..., 2N) f32 array into (..., N) f32 view where each
+    output element's bytes are 2 packed bf16 values (low 16 = even
+    index, high 16 = odd). The kernel widens these back in
+    widen_b_into_curr / widen_d_into_curr.
+
+    This is the storage-bf16 wire format (kernels/probe_bf16): SDK
+    requires MEMCPY_32BIT, so we send a shorter f32 array whose bytes
+    are packed bf16 pairs.
+    """
+    flat = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1)
+    assert flat.size % 2 == 0, "bf16 packing needs an even element count"
+    rounded = round_bf16(flat)
+    bits = (rounded.view(np.uint32) >> np.uint32(16)).astype(np.uint32)
+    lo = bits[0::2]
+    hi = bits[1::2] << np.uint32(16)
+    packed = (lo | hi).view(np.float32).copy()
+    return packed.reshape(arr_f32.shape[:-1] + (arr_f32.shape[-1] // 2,))
+
+
 def from_cliff(flat, P, Q, slab_size, M, N):
     Mt, Nt = M // P, N // Q
     out = np.zeros((M, N), dtype=flat.dtype)
@@ -224,11 +244,23 @@ def main() -> int:
                 per_stage_g.append(g_blocks)
             gamma_all = np.concatenate(per_stage_g, axis=2)
 
+        # Storage-bf16 (DESIGN.md §5.4): the chained kernel widens B/D
+        # at every stage start, so the host packs each PE's slab as
+        # u32-packed bf16 pairs (half the f32 element count). f32 mode
+        # is unchanged.
+        if host_dtype == "bf16":
+            B_all = pack_bf16_pairs(B_all)
+            if any_D:
+                D_all = pack_bf16_pairs(D_all)
+        b_elems = num_stages * Kt * Nt // 2 if host_dtype == "bf16" \
+                                            else num_stages * Kt * Nt
+        d_elems = num_stages * Mt * Nt // 2 if host_dtype == "bf16" \
+                                            else num_stages * Mt * Nt
         with CerebrasRuntime(args.artifact) as rt:
             rt.h2d("A", to_cliff(A, P, P), P, P, Mt * Kt, x=Cb, y=Rb)
-            rt.h2d("B", B_all, P, P, num_stages * Kt * Nt, x=Cb, y=Rb)
+            rt.h2d("B", B_all, P, P, b_elems, x=Cb, y=Rb)
             if any_D:
-                rt.h2d("D", D_all, P, P, num_stages * Mt * Nt, x=Cb, y=Rb)
+                rt.h2d("D", D_all, P, P, d_elems, x=Cb, y=Rb)
             if any_gamma:
                 rt.h2d("gamma", gamma_all, P, P, num_stages * Nt, x=Cb, y=Rb)
             if pre_op == 6:

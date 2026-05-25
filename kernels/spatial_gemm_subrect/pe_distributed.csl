@@ -151,8 +151,31 @@ var C_tile = @zeros([Mt*Nt]f32);
 // Both are host-loaded in cliff layout per PE.
 const B_LEN: u16 = @as(u16, Kt) * @as(u16, Nt);
 const D_LEN: u16 = @as(u16, Mt) * @as(u16, Nt);
-var B_all = @zeros([num_stages * B_LEN]f32);
-var D_all = @zeros([num_stages * D_LEN]f32);
+// Storage-bf16 (DESIGN.md §5.4 with real memory savings — proven by
+// the kernels/probe_bf16 round-trip):
+//   • bf16 mode (bf16_storage == 1): B_all is f32-typed with HALF the
+//     element count (num_stages * B_LEN / 2). Each f32 slot is the
+//     bit pattern of 2 packed bf16 values (low 16b = element 2k,
+//     high 16b = 2k+1). Wire is MEMCPY_32BIT either way (SDK rejects
+//     16-bit), so f32-typed exports stay compatible — the host just
+//     sends a shorter f32 array whose bytes are 2 packed bf16/word.
+//   • f32 mode (default): B_all is full-size f32 — existing tests
+//     stay bit-identical.
+// B_curr / D_curr are small f32 scratches populated at every stage
+// start (in bf16 mode) by widening one stage's slab.
+param bf16_storage: u16 = 0;
+const B_BACKED_LEN: u16 = if (bf16_storage == 1)
+    num_stages * B_LEN / @as(u16, 2)
+  else
+    num_stages * B_LEN;
+const D_BACKED_LEN: u16 = if (bf16_storage == 1)
+    num_stages * D_LEN / @as(u16, 2)
+  else
+    num_stages * D_LEN;
+var B_all = @zeros([B_BACKED_LEN]f32);
+var D_all = @zeros([D_BACKED_LEN]f32);
+var B_curr = @zeros([B_LEN]f32);
+var D_curr = @zeros([D_LEN]f32);
 
 // In-flight broadcast staging buffers (reused across stages).
 var A_buffer = @zeros([Mt*Kt]f32);
@@ -217,12 +240,52 @@ var mpi_inited: u16 = 0;
 task x_done() void { @activate(compute_task_id); }
 task y_done() void { @unblock(compute_task_id); }
 
+// Widen one bf16 (u16 bit pattern) to f32. Lossless: bf16's exponent
+// and sign match f32 exactly — only the truncated mantissa is zero.
+fn bf16_to_f32_scalar(b: u16) f32 {
+  const u: u32 = @as(u32, b) << @as(u32, 16);
+  return @bitcast(f32, u);
+}
+
+// Widen the current stage's bf16-packed slab into B_curr / D_curr.
+// Each B_all f32 slot holds 2 packed bf16 (low 16b = even index,
+// high 16b = odd). Called once per stage_start in bf16_storage mode.
+fn widen_b_into_curr() void {
+  const half: u16 = B_LEN / @as(u16, 2);
+  const off: u16 = current_stage * half;
+  for (@range(u16, half)) |k| {
+    const word: u32 = @bitcast(u32, B_all[off + k]);
+    const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
+    const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
+    B_curr[@as(u16, 2) * k]                  = bf16_to_f32_scalar(lo_bits);
+    B_curr[@as(u16, 2) * k + @as(u16, 1)] = bf16_to_f32_scalar(hi_bits);
+  }
+}
+fn widen_d_into_curr() void {
+  const half: u16 = D_LEN / @as(u16, 2);
+  const off: u16 = current_stage * half;
+  for (@range(u16, half)) |k| {
+    const word: u32 = @bitcast(u32, D_all[off + k]);
+    const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
+    const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
+    D_curr[@as(u16, 2) * k]                  = bf16_to_f32_scalar(lo_bits);
+    D_curr[@as(u16, 2) * k + @as(u16, 1)] = bf16_to_f32_scalar(hi_bits);
+  }
+}
+
 // Pointer to the start of the current stage's B / D within the flat
-// per-stage buffers.
+// per-stage buffers. In bf16 mode this is the widened f32 scratch;
+// in f32 mode it indexes into the host-loaded B_all/D_all directly.
 fn cur_B_ptr() [*]f32 {
+  if (bf16_storage == @as(u16, 1)) {
+    return @ptrcast([*]f32, &B_curr);
+  }
   return @ptrcast([*]f32, &B_all[current_stage * B_LEN]);
 }
 fn cur_D_ptr() [*]f32 {
+  if (bf16_storage == @as(u16, 1)) {
+    return @ptrcast([*]f32, &D_curr);
+  }
   return @ptrcast([*]f32, &D_all[current_stage * D_LEN]);
 }
 fn cur_gamma_ptr() [*]f32 {
@@ -299,6 +362,12 @@ fn main() void {
     rms_target = 1;
     rmsnorm_start();
     return;
+  }
+  // No pre-op: stage 0 starts directly via summa_main(). start_stage()
+  // is what widens B_curr/D_curr for later stages — do stage 0 here.
+  if (bf16_storage == @as(u16, 1)) {
+    widen_b_into_curr();
+    widen_d_into_curr();
   }
   summa_main();
 }
@@ -395,6 +464,10 @@ fn run_post_op() void {
 // post_op_<current_stage> on C_tile (no SUMMA, no promote) — the
 // mid-chain rmsnorm/softmax/etc. path.
 fn start_stage() void {
+  if (bf16_storage == @as(u16, 1)) {
+    widen_b_into_curr();
+    widen_d_into_curr();
+  }
   const sk: u16 = stage_kind_for(current_stage);
   if (sk == @as(u16, 1)) {
     run_post_op();

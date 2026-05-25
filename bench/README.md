@@ -92,6 +92,26 @@ Slice-3 is a real perf-per-PE story: at the same M=64 problem, going
 P=4→P=8 gives 2.37× speedup; at the same per-PE footprint (Mt=Kt=Nt=16),
 doubling M with proportional P-scaling gives ~2× cycles for 4× compute.
 
+### Storage-bf16 (halved B/D footprint + wire bandwidth)
+
+DESIGN.md §5.4. The SDK requires `MEMCPY_32BIT` (16-bit memcpy isn't
+accepted), so storage-bf16 packs **2 bf16 values per u32 word**:
+B_all + D_all are declared half-size in f32 (each slot holding the
+bit pattern of 2 packed bf16), the kernel widens one stage's slab
+into B_curr / D_curr at every stage start. f32 mode is unchanged
+(bit-identical to before).
+
+| Case | f32 cycles | bf16 cycles | Δ |
+|---|---:|---:|---:|
+| `transformer_block` (M=64 P=4) | 468,603 | 487,974 | +4.1% |
+| `two_layer_block` (M=64 P=4)   | 895,775 | 938,422 | +4.7% |
+| `transformer_block` (M=128 P=8) | 943,880 | **901,642** | **−4.5%** |
+
+At small M the per-stage widen loop is overhead; at larger M the
+halved h2d bandwidth dominates and bf16 storage runs **faster** than
+f32. SRAM headroom for B/D is halved across the board — useful as
+chain length grows and B_all dominates per-PE memory.
+
 ## Honest caveats
 
 - **`cycle_count` is the whole run** — host↔device `memcpy`, kernel launch,
