@@ -59,6 +59,8 @@ sub-blocks fused into a single dispatch:
 | `prenorm_ffn` | 244,540 | 2 | rmsnorm(X)·W1 → gelu → ·W2 + R |
 | `prenorm_attention` | 264,012 | 2 | softmax(rmsnorm(X)·Kᵀ)·V + R |
 | `transformer_block` | 468,603 | 5* | full pre-norm attn + pre-norm FFN, ONE dispatch |
+| `attention_scaled` | 249,600 | 2 | attention with 1/√d softmax pre-scale |
+| `two_layer_block` | 895,775 | 11* | TWO transformer blocks stacked into ONE dispatch |
 
 (*) `transformer_block` runs five chain stages including a mid-chain
 unary rmsnorm between the attention output and the FFN's pre-norm:
@@ -71,7 +73,9 @@ costs only ~6% (264k − 249k = 15k) on top of plain attention fusion.
 The fused `transformer_block` at 468k cycles is ~8% faster than running
 pre-norm-attention + pre-norm-FFN as two dispatches (264k + 244k = 508k)
 — the mid-chain unary keeps the residual cliff-sharded across the
-attention→FFN boundary.
+attention→FFN boundary. Stacking two blocks (`two_layer_block`) costs
+**1.91× one block** (895k vs 468k) — only 4% overhead from the
+inter-block unary rmsnorm, so depth scales nearly linearly in cycles.
 
 ## Honest caveats
 

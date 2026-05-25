@@ -226,3 +226,7 @@ examples/p2_transformer_block/*.fabric.mlir
 # scaled-softmax attention example: generated CSL and lowered IR
 examples/p2_attention_scaled/csl/
 examples/p2_attention_scaled/*.fabric.mlir
+
+# two-layer transformer block (slice-3) example: generated CSL and lowered IR
+examples/p2_two_layer_block/csl/
+examples/p2_two_layer_block/*.fabric.mlir

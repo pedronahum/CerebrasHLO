@@ -21,3 +21,5 @@ prenorm_attention,2,64,slice3,264012,48,4.77e-07,softmax(rmsnorm(X)·Kᵀ)·V+R 
 transformer_block,5,64,slice3,468603,48,2.44e-04,full pre-norm attn + pre-norm FFN in ONE dispatch (6 ops; mid-chain urmsnorm)
 midchain_softmax,3,64,slice3,257468,48,5.36e-07,mid-chain unary softmax (gemm+add -> usoftmax -> gemm+add)
 deep_chain,12,64,slice3,1035938,48,within-rtol,12-stage gemm+add chain validates cap=16
+attention_scaled,2,64,slice3,249600,48,2.38e-07,attention with 1/sqrt(d) softmax pre-scale (q10=128)
+two_layer_block,11,64,slice3,895775,48,2.44e-04,TWO transformer blocks stacked into ONE dispatch (12 ops; 3 mid-chain urmsnorms)
