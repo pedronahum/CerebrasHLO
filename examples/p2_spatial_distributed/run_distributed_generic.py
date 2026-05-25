@@ -171,6 +171,10 @@ def main() -> int:
         # manifests without stage_kinds default to all-gemm.
         stage_kinds = m.get("stage_kinds", [0] * num_stages)
         assert len(stage_kinds) == num_stages
+        # softmax_scale: pre-scale baked into softmax post-op stages
+        # (e.g., 1/sqrt(d) for scaled-dot-product attention). 1.0 is
+        # plain softmax. The host runner threads this into softmax_ref.
+        softmax_scale = float(m.get("softmax_scale", 1.0))
         KIND_NAMES = {1: "add", 2: "gelu", 3: "mul", 4: "sub", 5: "div",
                       6: "rmsnorm", 7: "softmax"}
         op_names = [KIND_NAMES[k] for k in post_ops]
@@ -248,7 +252,7 @@ def main() -> int:
             if kind == "rmsnorm":
                 Y_ref = rmsnorm_ref(C_stage, gammas[k])
             elif kind == "softmax":
-                Y_ref = softmax_ref(C_stage)
+                Y_ref = softmax_ref(C_stage, softmax_scale)
             else:
                 Y_ref = apply_op(kind, C_stage, Ds[k])
 

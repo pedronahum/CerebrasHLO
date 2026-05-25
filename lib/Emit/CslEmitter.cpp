@@ -2357,10 +2357,18 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
        << "  \"post_ops\": [" << postOp << "],\n"
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
-       << ",Nt:" << Nt << ",post_op_0:" << postOp << ",num_stages:1\",\n"
-       // softmax_scale_q10 (u32, 1024 = 1.0) defaults in the layout
-       // and is overridable via cslc --params at compile time when
-       // the front door eventually plumbs scale through xern.reduce.
+       << ",Nt:" << Nt << ",post_op_0:" << postOp << ",num_stages:1";
+    // softmax_scale_q10: encode the consumer's `scale` attr (xern.reduce
+    // {kind=4, scale=...}) as round(scale*1024). Default 1024 = 1.0
+    // (plain softmax).
+    if (postOp == 7) {
+      if (auto sc = opK->getAttrOfType<FloatAttr>("scale")) {
+        double v = sc.getValueAsDouble();
+        int q = static_cast<int>(std::lround(v * 1024.0));
+        if (q != 1024) os << ",softmax_scale_q10:" << q;
+      }
+    }
+    os << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
@@ -2703,6 +2711,22 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     if (stages[i].isUnary) chainName += "u";
     chainName += stages[i].consCallee.str();
   }
+  // Compute the softmax pre-scale once so it can both go in the
+  // manifest (for the host's numpy reference) and the cslc params.
+  int softmaxScaleQ10Pre = 1024;
+  double softmaxScalePre = 1.0;
+  for (auto &s : stages) {
+    if (s.consCallee != "softmax") continue;
+    if (auto sc = s.consK->getAttrOfType<FloatAttr>("scale")) {
+      double v = sc.getValueAsDouble();
+      int q = static_cast<int>(std::lround(v * 1024.0));
+      if (q != 1024) {
+        softmaxScaleQ10Pre = q;
+        softmaxScalePre = v;
+        break;
+      }
+    }
+  }
   {
     llvm::raw_string_ostream os(result.manifestJson);
     // Kernel name carries the pre-op prefix when present so the host
@@ -2720,6 +2744,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
        << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
        << "  \"num_stages\": " << N << ",\n"
        << "  \"pre_op\": " << preOpKind << ",\n"
+       << "  \"softmax_scale\": " << softmaxScalePre << ",\n"
        << "  \"post_ops\": [";
     for (int i = 0; i < N; ++i)
       os << (i ? ", " : "") << postOps[i];
@@ -2741,9 +2766,10 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
         os << ",stage_kind_" << i << ":"
            << (i < N && stages[i].isUnary ? 1 : 0);
     }
-    // softmax_scale_q10 defaults to 1024 (= 1.0) in the layout;
-    // override via cslc --params once the front door propagates the
-    // attention 1/sqrt(d) scale onto xern.reduce.
+    // softmax_scale_q10: round-trip the precomputed scale into the
+    // cslc params (the kernel multiplies the exp arg by this q10).
+    if (softmaxScaleQ10Pre != 1024)
+      os << ",softmax_scale_q10:" << softmaxScaleQ10Pre;
     if (preOpKind != 0) os << ",pre_op_kind:" << preOpKind;
     os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
