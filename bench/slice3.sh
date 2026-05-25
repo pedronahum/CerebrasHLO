@@ -70,6 +70,13 @@ run_one gemm_rmsnorm slice3 examples/p2_spatial_then_rmsnorm/spatial_then_rmsnor
 run_one chain_add_add slice2 examples/p2_two_gemms_chained/chained_64.xern.mlir ""
 run_one chain_add_add slice3 examples/p2_two_gemms_chained/chained_64.xern.mlir "--prefer-distributed"
 
+# Slice-3-only transformer sub-blocks — no slice-2 dispatch supports
+# these (softmax, attention fusion, pre-norm chains).
+run_one gemm_softmax      slice3 examples/p2_spatial_then_softmax/spatial_then_softmax.xern.mlir "--prefer-distributed" "gemm-grid=4"
+run_one attention_fused   slice3 examples/p2_attention_fused/attention_fused.xern.mlir          "--prefer-distributed" "gemm-grid=4"
+run_one prenorm_ffn       slice3 examples/p2_prenorm_ffn/prenorm_ffn.xern.mlir                  "--prefer-distributed" "gemm-grid=4"
+run_one prenorm_attention slice3 examples/p2_prenorm_attention/prenorm_attention.xern.mlir     "--prefer-distributed" "gemm-grid=4"
+
 echo
 echo "=== bench/results/slice3.csv (curated headline numbers) ==="
 column -t -s, "${OUT}"

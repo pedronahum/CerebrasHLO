@@ -14,3 +14,7 @@ chain_gelu_add,2,64,slice3,228201,48,1.22e-04,mixed-kind chain (no slice2 dispat
 chain_rmsnorm_add,2,64,slice3,227395,48,5.72e-06,mixed-kind chain with rmsnorm
 chain_gelu_add,2,16,slice3,17093,48,1.14e-05,small-M validation
 chain_rmsnorm_add,2,16,slice3,17686,48,1.43e-06,small-M validation
+gemm_softmax,1,64,slice3,162303,48,8.05e-07,two-phase mpi_x reduce (max + sum-of-exp) per row
+attention_fused,2,64,slice3,249089,48,4.77e-07,softmax(Q@Kᵀ)·V+R — full attention in one dispatch
+prenorm_ffn,2,64,slice3,244540,48,2.14e-04,rmsnorm(X)·W1 -> gelu -> ·W2 + R — pre-norm FFN block
+prenorm_attention,2,64,slice3,264012,48,4.77e-07,softmax(rmsnorm(X)·Kᵀ)·V+R — pre-norm attention block

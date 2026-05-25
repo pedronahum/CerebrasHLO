@@ -35,6 +35,35 @@ tensor-engine ops sped up the composed pipelines markedly:
 
 The gap widens with the tensor width.
 
+## Slice-3 stays-distributed (DESIGN.md §17.5)
+
+The slice-3 emitter lowers a slice-2-shaped composed graph to ONE PxP
+sub-block where every stage stays cliff-sharded — no per-stage gather,
+scatter, or inter-block route. `bench/results/slice3.csv` is the
+curated table; refresh with `bash bench/slice3.sh`. M=K=N=64 P=4:
+
+| Case | slice-2 cycles | slice-3 cycles | Speedup |
+|---|---:|---:|---:|
+| `gemm_add` | 359,873 (2d) | 130,019 | **2.77×** |
+| `gemm_gelu` | 766,698 (2d) | 141,649 | **5.41×** |
+| `gemm_rmsnorm` | 525,898 (2d) | 140,466 | **3.74×** |
+| `chain_add_add` (2-stage) | 458,869 (2b.3) | 212,382 | **2.16×** |
+
+And the slice-3-only cases (no slice-2 equivalent) — five-op transformer
+sub-blocks fused into a single dispatch:
+
+| Case | Cycles | Stages | Note |
+|---|---:|---:|---|
+| `gemm_softmax` | 162,303 | 1 | two-phase mpi_x reduce (max + sum-of-exp) |
+| `attention_fused` | 249,089 | 2 | softmax(Q@Kᵀ)·V + R |
+| `prenorm_ffn` | 244,540 | 2 | rmsnorm(X)·W1 → gelu → ·W2 + R |
+| `prenorm_attention` | 264,012 | 2 | softmax(rmsnorm(X)·Kᵀ)·V + R |
+
+`attention_fused` at 249k cycles is **~1.7× faster** than running its
+constituents standalone (2× gemm @ 130k + softmax @ 162k = 422k, before
+counting the inter-stage gather/scatter slice-2 would need). Pre-norm
+costs only ~6% (264k − 249k = 15k) on top of plain attention fusion.
+
 ## Honest caveats
 
 - **`cycle_count` is the whole run** — host↔device `memcpy`, kernel launch,
