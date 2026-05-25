@@ -7,3 +7,6 @@ csl_emitter_gelu/
 from_emitter_gelu.fabric.mlir
 csl_emitter_*/
 from_emitter_*.fabric.mlir
+from_chained.fabric.mlir
+csl_emitter_chained/
+csl_chain_64/

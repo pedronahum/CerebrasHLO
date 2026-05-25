@@ -7604,11 +7604,16 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
       return failure();
     }
     spec.actKind = k.getValue().str();
-    if (spec.actKind != "relu" && spec.actKind != "sigmoid" &&
-        spec.actKind != "tanh" && spec.actKind != "silu") {
+    static constexpr StringRef kSupported[] = {
+        "relu", "sigmoid", "tanh", "silu",
+        "exp", "neg", "sqrt", "rsqrt"};
+    bool ok = false;
+    for (StringRef s : kSupported) if (s == spec.actKind) { ok = true; break; }
+    if (!ok) {
       kernel.emitOpError(
           "@activation op_kind '" + spec.actKind + "' not supported "
-          "in single-PE mode (relu | sigmoid | tanh | silu)");
+          "in single-PE mode (relu | sigmoid | tanh | silu | exp | "
+          "neg | sqrt | rsqrt)");
       return failure();
     }
   }
@@ -7710,9 +7715,17 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
     } else if (spec.actKind == "sigmoid") {
       os << "    " << Y
          << "[i] = 1.0 / (1.0 + math_lib.exp_f32(-xv));\n";
-    } else { // silu
+    } else if (spec.actKind == "silu") {
       os << "    const s: f32 = 1.0 / (1.0 + math_lib.exp_f32(-xv));\n"
          << "    " << Y << "[i] = xv * s;\n";
+    } else if (spec.actKind == "exp") {
+      os << "    " << Y << "[i] = math_lib.exp_f32(xv);\n";
+    } else if (spec.actKind == "neg") {
+      os << "    " << Y << "[i] = -xv;\n";
+    } else if (spec.actKind == "sqrt") {
+      os << "    " << Y << "[i] = math_lib.sqrt_f32(xv);\n";
+    } else { // rsqrt
+      os << "    " << Y << "[i] = math_lib.invsqrt_f32(xv);\n";
     }
     os << "  }\n"
        << "  sys_mod.unblock_cmd_stream();\n"
