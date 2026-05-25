@@ -57,6 +57,10 @@ struct GemmSpec {
   int64_t m = 0, k = 0, n = 0;
   int64_t grid = 1; // PE-rectangle edge: 1 = single-PE, P>1 = spatial SUMMA
   Tensor a, b, c;
+  // Option C: original input/output dtensor shapes (rank ≥ 2). The PE
+  // body sees a flat [m,k] @ [k,n] = [m,n]; the manifest reports the
+  // original rank so the host shapes match what JAX expects.
+  SmallVector<int64_t> aShape, bShape, cShape;
   std::string kernelLoc;
 };
 
@@ -151,16 +155,54 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   DTensorType c = dtensor(kernel.getOutputs()[0]);
   for (DTensorType t : {a, b, c}) {
     if (!t || hostDtypeOf(t.getElementType()).empty() ||
-        t.getShape().size() != 2) {
-      kernel.emitOpError("@gemm operands must be f32 or bf16 2-D dtensors");
+        t.getShape().size() < 2) {
+      kernel.emitOpError(
+          "@gemm operands must be f32 or bf16 dtensors with rank ≥ 2");
       return failure();
     }
   }
-  if (a.getShape()[1] != b.getShape()[0] ||
-      a.getShape()[0] != c.getShape()[0] ||
-      b.getShape()[1] != c.getShape()[1]) {
-    kernel.emitOpError("@gemm operand shapes are not a valid A@B=C");
-    return failure();
+  // Option C: when the kernel carries `gemm_m`, `gemm_k`, `gemm_n` attrs
+  // (the importer sets them for any batched / N-D dot_general where the
+  // effective shape flattens to [M, K] @ [K, N] = [M, N]), trust the
+  // attrs and just validate element-count consistency. Otherwise fall
+  // back to the original rank-2 interpretation.
+  auto flatElemCount = [](DTensorType t) {
+    int64_t n = 1;
+    for (int64_t d : t.getShape()) n *= d;
+    return n;
+  };
+  auto mAttr = kernel->getAttrOfType<IntegerAttr>("gemm_m");
+  auto kAttr = kernel->getAttrOfType<IntegerAttr>("gemm_k");
+  auto nAttr = kernel->getAttrOfType<IntegerAttr>("gemm_n");
+  int64_t gemmM, gemmK, gemmN;
+  if (mAttr && kAttr && nAttr) {
+    gemmM = mAttr.getInt();
+    gemmK = kAttr.getInt();
+    gemmN = nAttr.getInt();
+    if (flatElemCount(a) != gemmM * gemmK ||
+        flatElemCount(b) != gemmK * gemmN ||
+        flatElemCount(c) != gemmM * gemmN) {
+      kernel.emitOpError(
+          "@gemm flat element counts don't match gemm_m/gemm_k/gemm_n");
+      return failure();
+    }
+  } else {
+    // Backward-compat 2-D path.
+    if (a.getShape().size() != 2 || b.getShape().size() != 2 ||
+        c.getShape().size() != 2) {
+      kernel.emitOpError(
+          "@gemm without gemm_m/gemm_k/gemm_n attrs needs rank-2 operands");
+      return failure();
+    }
+    if (a.getShape()[1] != b.getShape()[0] ||
+        a.getShape()[0] != c.getShape()[0] ||
+        b.getShape()[1] != c.getShape()[1]) {
+      kernel.emitOpError("@gemm operand shapes are not a valid A@B=C");
+      return failure();
+    }
+    gemmM = a.getShape()[0];
+    gemmK = a.getShape()[1];
+    gemmN = b.getShape()[1];
   }
 
   auto distA = kernel.getInputs()[0].getDefiningOp<DistOp>();
@@ -179,9 +221,12 @@ FailureOr<GemmSpec> matchGemm(ProgramOp program) {
   }
 
   GemmSpec spec;
-  spec.m = a.getShape()[0];
-  spec.k = a.getShape()[1];
-  spec.n = b.getShape()[1];
+  spec.m = gemmM;
+  spec.k = gemmK;
+  spec.n = gemmN;
+  spec.aShape.assign(a.getShape().begin(), a.getShape().end());
+  spec.bShape.assign(b.getShape().begin(), b.getShape().end());
+  spec.cShape.assign(c.getShape().begin(), c.getShape().end());
   spec.a = {distA.getName().str(), hostDtypeOf(a.getElementType()),
             locStr(distA)};
   spec.b = {distB.getName().str(), hostDtypeOf(b.getElementType()),
@@ -287,9 +332,13 @@ std::string buildLayoutCsl(const GemmSpec &g) {
 std::string buildManifest(const GemmSpec &g) {
   std::string out;
   llvm::raw_string_ostream os(out);
-  auto io = [&](const Tensor &t, int64_t r, int64_t c) {
-    os << "    { \"name\": \"" << t.name << "\", \"shape\": [" << r << ", " << c
-       << "], \"dtype\": \"" << t.hostDtype << "\" }";
+  auto io = [&](const Tensor &t, ArrayRef<int64_t> shape) {
+    os << "    { \"name\": \"" << t.name << "\", \"shape\": [";
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (i) os << ", ";
+      os << shape[i];
+    }
+    os << "], \"dtype\": \"" << t.hostDtype << "\" }";
   };
   os << "{\n"
      << "  \"arch\": \"wse3\",\n"
@@ -300,12 +349,12 @@ std::string buildManifest(const GemmSpec &g) {
      << "  \"fabric_offsets\": [4, 1],\n"
      << "  \"device_dtype\": \"f32\",\n"
      << "  \"inputs\": [\n";
-  io(g.a, g.m, g.k);
+  io(g.a, g.aShape);
   os << ",\n";
-  io(g.b, g.k, g.n);
+  io(g.b, g.bShape);
   os << "\n  ],\n"
      << "  \"outputs\": [\n";
-  io(g.c, g.m, g.n);
+  io(g.c, g.cShape);
   os << "\n  ]\n}\n";
   return out;
 }
@@ -6667,8 +6716,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     } else if (t.getShape().size() == 2) {
       rElems[j] = rowsOf(t) * t.getShape()[1];
     } else {
-      rt.emitOpError("graph composer routes must carry 1-D or 2-D dtensors");
-      return failure();
+      // Rank ≥ 3: compute the total flat element count. Treating
+      // higher-rank dtensors as flat memory is fine for routing
+      // (the per-PE compute knows what to do with the bytes).
+      int64_t n = 1;
+      for (int64_t d : t.getShape()) n *= d;
+      rElems[j] = n;
     }
     if (rSrc[j] < 0 || rDst[j] < 0 || rSrc[j] >= rDst[j]) {
       rt.emitOpError("graph composer expects program-order (east-flowing) "
@@ -6699,6 +6752,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     int pe;
     std::string dtype; // host dtype: "f32" or "bf16"
     bool rowTiled;     // its leading dim is split across the T replica bands
+    // Original input dtensor shape (rank-N). Used by the manifest emit
+    // so the host shape matches what JAX expects, even when the per-PE
+    // layout is just rows × cols.
+    SmallVector<int64_t> shape;
   };
   SmallVector<DistInfo> dists;
   SmallVector<std::string> op0(n), op1(n), op2(n);
@@ -6717,6 +6774,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<int64_t> oneHotN(n, 0);                 // @one_hot class count
   SmallVector<bool> outSharded(n, false);
   SmallVector<bool> outIs1D(n, false);
+  // Original output dtensor shape (rank-N). Used to report the right
+  // shape in the manifest output even when outRows × outCols flattens it.
+  SmallVector<SmallVector<int64_t>> outShape(n);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
     if (callee != "gemm" && callee != "rmsnorm" && callee != "layernorm" &&
@@ -6743,6 +6803,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       Ks[i].emitOpError("graph composer kernel output must be a dtensor");
       return failure();
     }
+    outShape[i].assign(ot.getShape().begin(), ot.getShape().end());
     if (ot.getShape().size() == 1) {
       // Treat 1-D outputs (e.g. @reduce(axis=-1) producing `[N]`) as
       // `[N, 1]` for the rest of the per-PE layout. Element count and
@@ -6756,10 +6817,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       outRows[i] = rowsOf(ot); // per-band row count
       outCols[i] = ot.getShape()[1];
     } else {
-      Ks[i].emitOpError(
-          "graph composer kernel output must be a 1-D or 2-D dtensor "
-          "(got rank " + std::to_string(ot.getShape().size()) + ")");
-      return failure();
+      // Rank ≥ 3 (e.g. Flax MHA's `[1, T, 1, D]` after a batched
+      // dot_general). Flatten leading dims into rows; last dim is cols.
+      int64_t rows = 1;
+      for (size_t k = 0; k < ot.getShape().size() - 1; ++k)
+        rows *= ot.getShape()[k];
+      outRows[i] = rows;
+      outCols[i] = ot.getShape().back();
     }
     outSharded[i] = rowShardFactor(ot) > 0;
     // gelu/softmax, the activation kernel, the shape ops and slice are
@@ -6787,8 +6851,22 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       return failure();
     }
     if (callee == "gemm") {
-      DTensorType a = dt(Ks[i].getInputs()[0]);
-      gemmK[i] = a ? a.getShape()[1] : 0;
+      // If the importer set explicit gemm_m / gemm_k / gemm_n attrs
+      // (Option C: any batching + contracting dot_general flattens to
+      // M @ K = K @ N = M @ N), trust them. Otherwise fall back to the
+      // rank-2 LHS interpretation (K = lhs.shape[1]).
+      if (auto k = Ks[i]->getAttrOfType<IntegerAttr>("gemm_k"))
+        gemmK[i] = k.getInt();
+      else {
+        DTensorType a = dt(Ks[i].getInputs()[0]);
+        gemmK[i] = a ? a.getShape()[1] : 0;
+      }
+      // Also honor gemm_m / gemm_n if set (otherwise outRows / outCols
+      // are derived from the output shape).
+      if (auto m = Ks[i]->getAttrOfType<IntegerAttr>("gemm_m"))
+        outRows[i] = m.getInt();
+      if (auto n = Ks[i]->getAttrOfType<IntegerAttr>("gemm_n"))
+        outCols[i] = n.getInt();
     }
     if (callee == "broadcast") {
       // operand 0's element count — the tile period of the broadcast.
@@ -6908,7 +6986,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                     rowsOf(t),
                     t.getShape().size() == 2 ? t.getShape()[1] : 0, i,
                     dty.empty() ? "f32" : dty,
-                    rowShardFactor(t) > 0};
+                    rowShardFactor(t) > 0,
+                    {t.getShape().begin(), t.getShape().end()}};
         // One record per (name, PE): a graph input shared by ops on different
         // PEs is loaded onto each of them (host h2d targets each PE).
         bool seen = false;
@@ -7150,12 +7229,18 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "const recv_c_task_id: local_task_id = @get_local_task_id(12);\n"
        << "const eps: f32 = 1.0e-5;\n\n";
     for (const DistInfo &d : uniqDists) {
-      os << "var " << d.name << " = @zeros([";
-      if (d.c)
-        os << (d.r * d.c);
-      else
-        os << d.r;
-      os << "]f32);\n";
+      // Allocate the full flat element count so rank-N inputs (e.g.
+      // [1, 4, 8] from a Flax MHA QKV-projection input) get the right
+      // buffer size. The rank-2 [r, c] form is preserved as a fallback
+      // when the shape isn't tracked.
+      int64_t totalElems = 1;
+      if (!d.shape.empty()) {
+        for (int64_t s : d.shape) totalElems *= s;
+      } else {
+        totalElems = d.c ? d.r * d.c : d.r;
+      }
+      os << "var " << d.name << " = @zeros([" << totalElems
+         << "]f32);\n";
     }
     os << "var Cin_a = @zeros([" << maxElems << "]f32);\n"
        << "var Cin_b = @zeros([" << maxElems << "]f32);\n"
@@ -7453,21 +7538,39 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     };
     for (size_t d = 0; d < dists.size(); ++d) {
       const DistInfo &di = dists[d];
-      int64_t fullR = di.rowTiled ? di.r * T : di.r;
-      os << "    { \"name\": \"" << di.name << "\", \"shape\": [" << fullR;
-      if (di.c)
-        os << ", " << di.c;
+      os << "    { \"name\": \"" << di.name << "\", \"shape\": [";
+      // Use the original dtensor shape verbatim. For tiled programs
+      // (T > 1) the row-tiled inputs get T multiplied into the leading
+      // dim. Fall back to the rows × cols form if shape isn't tracked
+      // (shouldn't happen with the current emitter but be defensive).
+      if (di.shape.empty()) {
+        int64_t fullR = di.rowTiled ? di.r * T : di.r;
+        os << fullR;
+        if (di.c) os << ", " << di.c;
+      } else {
+        for (size_t i = 0; i < di.shape.size(); ++i) {
+          if (i) os << ", ";
+          int64_t dim = di.shape[i];
+          if (i == 0 && di.rowTiled) dim *= T;
+          os << dim;
+        }
+      }
       os << "], \"dtype\": \"" << di.dtype << "\", ";
       place(di.pe, di.rowTiled);
       os << (d + 1 < dists.size() ? "," : "") << "\n";
     }
     os << "  ],\n  \"outputs\": [\n"
        << "    { \"name\": \"" << outName << "\", \"shape\": [";
-    int64_t outR = outSharded[outPe] ? outRows[outPe] * T : outRows[outPe];
-    if (outIs1D[outPe])
-      os << outR;
-    else
-      os << outR << ", " << outCols[outPe];
+    // Report the original output rank verbatim. For tiled programs
+    // (T > 1), the row count gets the band-replication factor.
+    const auto &osh = outShape[outPe];
+    for (size_t i = 0; i < osh.size(); ++i) {
+      if (i) os << ", ";
+      int64_t dim = osh[i];
+      // Apply the per-band scaling to the first dim only (rows axis).
+      if (i == 0 && outSharded[outPe]) dim *= T;
+      os << dim;
+    }
     os << "], \"dtype\": \"" << outDtype << "\", ";
     place(outPe, outSharded[outPe]);
     os << "\n  ]\n}\n";
