@@ -112,16 +112,34 @@ halved h2d bandwidth dominates and bf16 storage runs **faster** than
 f32. SRAM headroom for B/D is halved across the board — useful as
 chain length grows and B_all dominates per-PE memory.
 
-**What's NOT yet halved**: A_tile / A_buffer / B_buffer / C_tile.
-Halving A_tile + A_buffer (the SUMMA broadcast source/dest for the
-left operand) is the next bf16 axis. The mechanic is identical
-(2 bf16 per u32 slot + column-by-column widening into a small f32
-scratch in compute()), but the pre-norm rmsnorm path reads / writes
-A_tile directly as f32 — extending A_tile to bf16 requires
-rewriting `rmsnorm_start` and `finish_rmsnorm` to widen-on-read and
-narrow-on-write when `rms_target == 1` and `bf16_storage == 1`. The
-probe (`kernels/probe_bf16`) confirms the conversion mechanics; the
-rmsnorm refactor is the open piece.
+### Storage-bf16 + A_tile/A_buffer extension
+
+The A extension halves the SUMMA broadcast source/dest for the
+left operand (A_tile + A_buffer go from `Mt*Kt` f32 to `Mt*Kt/2` f32
+packing 2 bf16 each), saves another ~4 KB of per-PE SRAM, and halves
+the A broadcast bandwidth on every SUMMA step. Compute widens one
+column at a time into `A_col[Mt]` f32 (128 bytes scratch); the
+chain's C→A promote uses `narrow_c_to_a_packed`; pre-norm rmsnorm's
+`rms_target == 1` path uses `read_a_packed_f32` + `write_a_packed`
+helpers to read-modify-write the bf16-packed A_tile in place.
+
+| Case | f32 | bf16 B/D | bf16 B/D + A |
+|---|---:|---:|---:|
+| `transformer_block` (M=64) | 468,603 | 487,974 | 532,536 |
+| `two_layer_block` (M=64)   | 895,775 | 938,422 | 1,025,278 |
+| `attention_fused` (M=64)   | 249,089 | — | 270,764 |
+| `transformer_block` M=128 P=8 | 943,880 | 901,642 | 961,776 |
+
+The A extension adds ~5–10% cycles on top of B/D bf16 (the per-step
+column widen + the read-modify-write `_a_packed` helpers in the
+pre-norm rmsnorm path). At M=128 P=8 the halved h2d bandwidth still
+keeps bf16+A within +2% of f32 — and SRAM headroom grows another
+~4 KB, useful when the chain length pushes the f32 budget.
+
+**What's still NOT halved**: B_buffer (its source is the already-
+widened B_curr — would need per-step receiver widening), and C_tile
+(it's the f32 accumulator; halving would require narrowing on every
+fmacs result — a bigger architectural change).
 
 ## Honest caveats
 

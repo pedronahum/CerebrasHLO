@@ -244,20 +244,23 @@ def main() -> int:
                 per_stage_g.append(g_blocks)
             gamma_all = np.concatenate(per_stage_g, axis=2)
 
-        # Storage-bf16 (DESIGN.md §5.4): the chained kernel widens B/D
-        # at every stage start, so the host packs each PE's slab as
-        # u32-packed bf16 pairs (half the f32 element count). f32 mode
-        # is unchanged.
+        # Storage-bf16 (DESIGN.md §5.4): the chained kernel widens
+        # B/D/A at every stage start (or per outer-k for A), so the
+        # host packs each PE's slab as u32-packed bf16 pairs (half
+        # the f32 element count). f32 mode is unchanged.
+        A_cliff = to_cliff(A, P, P)
         if host_dtype == "bf16":
+            A_cliff = pack_bf16_pairs(A_cliff)
             B_all = pack_bf16_pairs(B_all)
             if any_D:
                 D_all = pack_bf16_pairs(D_all)
+        a_elems = Mt * Kt // 2 if host_dtype == "bf16" else Mt * Kt
         b_elems = num_stages * Kt * Nt // 2 if host_dtype == "bf16" \
                                             else num_stages * Kt * Nt
         d_elems = num_stages * Mt * Nt // 2 if host_dtype == "bf16" \
                                             else num_stages * Mt * Nt
         with CerebrasRuntime(args.artifact) as rt:
-            rt.h2d("A", to_cliff(A, P, P), P, P, Mt * Kt, x=Cb, y=Rb)
+            rt.h2d("A", A_cliff, P, P, a_elems, x=Cb, y=Rb)
             rt.h2d("B", B_all, P, P, b_elems, x=Cb, y=Rb)
             if any_D:
                 rt.h2d("D", D_all, P, P, d_elems, x=Cb, y=Rb)

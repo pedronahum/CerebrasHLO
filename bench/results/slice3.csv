@@ -33,3 +33,7 @@ two_layer_block_bf16,11,64,slice3,895775,48,0.00e+00,bf16 host-boundary policy o
 transformer_block_M64_storage_bf16,5,64,slice3,487974,48,0.00e+00,storage-bf16 — B/D packed 2 bf16 per u32 word; halves wire + B/D SRAM; +4.1% cycles vs f32
 two_layer_block_storage_bf16,11,64,slice3,938422,48,0.00e+00,storage-bf16 on 2-layer chain — +4.7% cycles vs f32; halved B/D footprint
 transformer_block_M128_P8_storage_bf16,5,128,slice3,901642,160,8.00e+00,storage-bf16 at M=128 P=8 — FASTER than f32 (943880) due to halved h2d bandwidth
+transformer_block_M64_storage_bf16_A,5,64,slice3,532536,48,4.00e+00,storage-bf16 + A/A_buffer halved (+9.1% vs B/D-only; pre-norm rmsnorm uses read_a_packed_f32 / write_a_packed)
+two_layer_block_storage_bf16_A,11,64,slice3,1025278,48,4.00e+00,storage-bf16 + A on 2-layer chain (+9.3% vs B/D-only)
+attention_fused_storage_bf16_A,2,64,slice3,270764,48,7.81e-03,attention_fused in bf16+A (no pre-norm, +8.7% vs f32)
+transformer_block_M128_P8_storage_bf16_A,5,128,slice3,961776,160,1.60e+01,M=128 P=8 bf16+A (still wins vs f32 943880 — +1.9% only despite extra widen)

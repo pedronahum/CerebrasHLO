@@ -141,29 +141,37 @@ const mpi_y = @import_module("./my_broadcast.csl", .{
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const math    = @import_module("<math>");
 
+// Storage-bf16 (DESIGN.md §5.4) — declared up here so A_tile sizing
+// can branch on it. When bf16_storage == 1, every multi-stage and
+// per-stage f32 buffer (A_tile, A_buffer, B_all, D_all) is half-sized
+// f32 with each slot holding 2 bf16 packed (low 16b / high 16b);
+// C_tile + B_buffer + reduction scratches stay f32 (C is the
+// accumulator, B_buffer's source is the already-widened B_curr).
+// f32 mode (default) keeps the original full-size buffers — every
+// existing test stays bit-identical.
+param bf16_storage: u16 = 0;
+
 // Local A_tile holds the current stage's A. Stage 0: host-loaded.
-// Stage k>0: copied from previous stage's C_tile in advance_stage().
-var A_tile = @zeros([Mt*Kt]f32);
+// Stage k>0: narrowed from C_tile by narrow_c_to_a_packed() (bf16
+// mode) or copied by @fmovs (f32 mode) in start_stage().
+const A_LEN: u16 = @as(u16, Mt) * @as(u16, Kt);
+const A_BACKED_LEN: u16 = if (bf16_storage == 1)
+    A_LEN / @as(u16, 2)
+  else
+    A_LEN;
+var A_tile = @zeros([A_BACKED_LEN]f32);
+var A_buffer = @zeros([A_BACKED_LEN]f32);
+// Per-column widened scratch for the SUMMA inner loop in bf16 mode
+// (Mt f32 = 128 bytes at Mt=32). Populated once per outer-k by
+// unpacking Mt/2 u32 slots from A_tile/A_buffer.
+var A_col = @zeros([Mt]f32);
 var C_tile = @zeros([Mt*Nt]f32);
 
-// Per-stage host operands. Stage k's B lives at B_all[k*(Kt*Nt) :
-// (k+1)*(Kt*Nt)]; stage k's D at D_all[k*(Mt*Nt) : (k+1)*(Mt*Nt)].
-// Both are host-loaded in cliff layout per PE.
+// Per-stage host operands. Stage k's B lives at B_all[k*B_LEN..],
+// stage k's D at D_all[k*D_LEN..]. In bf16 mode these are half-sized
+// f32 with packed bf16 — see widen_b/d_into_curr().
 const B_LEN: u16 = @as(u16, Kt) * @as(u16, Nt);
 const D_LEN: u16 = @as(u16, Mt) * @as(u16, Nt);
-// Storage-bf16 (DESIGN.md §5.4 with real memory savings — proven by
-// the kernels/probe_bf16 round-trip):
-//   • bf16 mode (bf16_storage == 1): B_all is f32-typed with HALF the
-//     element count (num_stages * B_LEN / 2). Each f32 slot is the
-//     bit pattern of 2 packed bf16 values (low 16b = element 2k,
-//     high 16b = 2k+1). Wire is MEMCPY_32BIT either way (SDK rejects
-//     16-bit), so f32-typed exports stay compatible — the host just
-//     sends a shorter f32 array whose bytes are 2 packed bf16/word.
-//   • f32 mode (default): B_all is full-size f32 — existing tests
-//     stay bit-identical.
-// B_curr / D_curr are small f32 scratches populated at every stage
-// start (in bf16 mode) by widening one stage's slab.
-param bf16_storage: u16 = 0;
 const B_BACKED_LEN: u16 = if (bf16_storage == 1)
     num_stages * B_LEN / @as(u16, 2)
   else
@@ -177,8 +185,12 @@ var D_all = @zeros([D_BACKED_LEN]f32);
 var B_curr = @zeros([B_LEN]f32);
 var D_curr = @zeros([D_LEN]f32);
 
-// In-flight broadcast staging buffers (reused across stages).
-var A_buffer = @zeros([Mt*Kt]f32);
+// In-flight B broadcast staging buffer (reused across stages). Kept
+// f32 — its source is the already-widened B_curr (bf16 mode) or
+// B_all directly (f32 mode); both are f32 byte-views. Making it
+// bf16 would require per-step receiver widening, costing more
+// cycles than the bandwidth saved. A_buffer (declared above) IS
+// bf16-packed because both source (A_tile) and dest are halved.
 var B_buffer = @zeros([Kt*Nt]f32);
 
 // Slice-3 rmsnorm workspace. gamma is per-stage in cliff: stage k's
@@ -273,6 +285,56 @@ fn widen_d_into_curr() void {
   }
 }
 
+// f32 narrow to bf16, round-to-nearest-even. The bias depends on the
+// retained LSB so a tie rounds to even.
+fn f32_to_bf16_scalar(f: f32) u16 {
+  const u: u32 = @bitcast(u32, f);
+  const lsb:  u32 = (u >> @as(u32, 16)) & @as(u32, 1);
+  const bias: u32 = @as(u32, 0x7FFF) + lsb;
+  return @as(u16, (u + bias) >> @as(u32, 16));
+}
+
+// Narrow C_tile (f32, Mt*Nt) into A_tile (bf16-packed, A_BACKED_LEN
+// = A_LEN/2 u32 slots). Square chain → Mt*Nt == Mt*Kt == A_LEN, so we
+// just pair-pack consecutive elements. Used as the chain's C → A
+// promote in bf16 mode.
+fn narrow_c_to_a_packed() void {
+  const half: u16 = A_LEN / @as(u16, 2);
+  for (@range(u16, half)) |k| {
+    const f0: f32 = C_tile[@as(u16, 2) * k];
+    const f1: f32 = C_tile[@as(u16, 2) * k + @as(u16, 1)];
+    const b0: u32 = @as(u32, f32_to_bf16_scalar(f0));
+    const b1: u32 = @as(u32, f32_to_bf16_scalar(f1)) << @as(u32, 16);
+    A_tile[k] = @bitcast(f32, b0 | b1);
+  }
+}
+
+// Read a single bf16 element from A_tile by flat (un-packed) index.
+// idx i is in u32 slot i/2; low half if i is even, high half if odd.
+fn read_a_packed_f32(i: u16) f32 {
+  const slot: u16 = i / @as(u16, 2);
+  const word: u32 = @bitcast(u32, A_tile[slot]);
+  const bits: u16 = if ((i & @as(u16, 1)) == @as(u16, 0))
+      @as(u16, word & @as(u32, 0xFFFF))
+    else
+      @as(u16, word >> @as(u32, 16));
+  return bf16_to_f32_scalar(bits);
+}
+
+// Read-modify-write a single bf16 element of A_tile by flat index.
+// Narrows new_f32 to bf16, masks the existing slot to clear the half
+// we're overwriting, ORs in the new bits, writes back.
+fn write_a_packed(i: u16, new_f32: f32) void {
+  const slot: u16 = i / @as(u16, 2);
+  const new_bits: u32 = @as(u32, f32_to_bf16_scalar(new_f32));
+  const old_word: u32 = @bitcast(u32, A_tile[slot]);
+  const new_word: u32 = if ((i & @as(u16, 1)) == @as(u16, 0))
+      (old_word & @as(u32, 0xFFFF0000)) | new_bits
+    else
+      (old_word & @as(u32, 0x0000FFFF)) | (new_bits << @as(u32, 16));
+  A_tile[slot] = @bitcast(f32, new_word);
+}
+
 // Pointer to the start of the current stage's B / D within the flat
 // per-stage buffers. In bf16 mode this is the widened f32 scratch;
 // in f32 mode it indexes into the host-loaded B_all/D_all directly.
@@ -343,7 +405,14 @@ fn summa_main() void {
   }
   const Ap = if (px == step) &A_tile else &A_buffer;
   const Bp = if (py == step) cur_B_ptr() else @ptrcast([*]f32, &B_buffer);
-  mpi_x.broadcast(step, @ptrcast([*]u32, Ap), Mt * Kt, x_task_id);
+  // bf16 mode: A_tile/A_buffer are half-sized (2 bf16 packed per u32
+  // slot), so the A broadcast carries half the words. B broadcast is
+  // unchanged — B_buffer stays f32.
+  const a_words: i16 = if (bf16_storage == @as(u16, 1))
+      Mt * Kt / @as(i16, 2)
+    else
+      Mt * Kt;
+  mpi_x.broadcast(step, @ptrcast([*]u32, Ap), a_words, x_task_id);
   mpi_y.broadcast(step, @ptrcast([*]u32, Bp), Kt * Nt, y_task_id);
 }
 
@@ -376,17 +445,42 @@ task compute() void {
   const Ap = if (px == step) &A_tile else &A_buffer;
   const Bp = if (py == step) cur_B_ptr() else @ptrcast([*]f32, &B_buffer);
 
-  var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
-  A_dsd = @set_dsd_base_addr(A_dsd, Ap);
-
-  for (@range(i16, Kt)) |k| {
-    var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
-    for (@range(i16, Nt)) |j| {
-      const b = Bp[j*Kt + k];
-      @fmacs(C_dsd, C_dsd, A_dsd, b);
-      C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
+  if (bf16_storage == @as(u16, 1)) {
+    // bf16 mode: widen one column of A at a time into A_col, then run
+    // the inner Nt @fmacs loop with A_dsd pointing at A_col. Each
+    // column is Mt bf16 = Mt/2 packed u32 slots; C_tile stays f32.
+    const Ap_u = @ptrcast([*]f32, Ap);
+    const half_Mt: u16 = @as(u16, Mt) / @as(u16, 2);
+    for (@range(i16, Kt)) |k| {
+      const col_off: u16 = @as(u16, k) * half_Mt;
+      for (@range(u16, half_Mt)) |i| {
+        const word: u32 = @bitcast(u32, Ap_u[col_off + i]);
+        const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
+        const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
+        A_col[@as(u16, 2) * i]                  = bf16_to_f32_scalar(lo_bits);
+        A_col[@as(u16, 2) * i + @as(u16, 1)] = bf16_to_f32_scalar(hi_bits);
+      }
+      const A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_col[i] });
+      var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
+      for (@range(i16, Nt)) |j| {
+        const b = Bp[j * Kt + k];
+        @fmacs(C_dsd, C_dsd, A_dsd, b);
+        C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
+      }
     }
-    A_dsd = @increment_dsd_offset(A_dsd, Mt, f32);
+  } else {
+    // f32 path (unchanged) — A_dsd walks A_tile / A_buffer directly.
+    var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
+    A_dsd = @set_dsd_base_addr(A_dsd, Ap);
+    for (@range(i16, Kt)) |k| {
+      var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
+      for (@range(i16, Nt)) |j| {
+        const b = Bp[j*Kt + k];
+        @fmacs(C_dsd, C_dsd, A_dsd, b);
+        C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
+      }
+      A_dsd = @increment_dsd_offset(A_dsd, Mt, f32);
+    }
   }
 
   step += 1;
@@ -479,9 +573,15 @@ fn start_stage() void {
   // loaded A; chain_mode == 1 (shared-input) keeps A_tile across all
   // stages and lets SUMMA's fmacs accumulate into C_tile.
   if (current_stage > @as(u16, 0) and chain_mode == @as(u16, 0)) {
-    const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = Mt * Kt });
-    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
-    @fmovs(a, c);
+    if (bf16_storage == @as(u16, 1)) {
+      // C_tile is f32; A_tile is bf16-packed (half size). Narrow and
+      // pair-pack each pair of C elements into a u32 A_tile slot.
+      narrow_c_to_a_packed();
+    } else {
+      const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = Mt * Kt });
+      const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+      @fmovs(a, c);
+    }
     const z = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
     @fmovs(z, 0.0);
   }
@@ -511,13 +611,23 @@ fn finish_rmsnorm() void {
   const N_f:   f32 = @as(f32, N_VAL);
   if (rms_target == @as(u16, 1)) {
     // Pre-norm: scale A_tile with pre_gamma, then begin stage 0.
-    // rms_target stays 1 only until here.
+    // rms_target stays 1 only until here. In bf16_storage mode A_tile
+    // is packed-bf16, so we read-modify-write each element via the
+    // {read,write}_a_packed helpers; f32 mode keeps the direct path.
     const g_ptr = @ptrcast([*]f32, &pre_gamma);
     for (@range(u16, @as(u16, Mt))) |r| {
       const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
-      for (@range(u16, @as(u16, Nt))) |j| {
-        const idx: u16 = j * @as(u16, Mt) + r;
-        A_tile[idx] = A_tile[idx] * inv_rms * g_ptr[j];
+      if (bf16_storage == @as(u16, 1)) {
+        for (@range(u16, @as(u16, Nt))) |j| {
+          const idx: u16 = j * @as(u16, Mt) + r;
+          const x: f32 = read_a_packed_f32(idx);
+          write_a_packed(idx, x * inv_rms * g_ptr[j]);
+        }
+      } else {
+        for (@range(u16, @as(u16, Nt))) |j| {
+          const idx: u16 = j * @as(u16, Mt) + r;
+          A_tile[idx] = A_tile[idx] * inv_rms * g_ptr[j];
+        }
       }
     }
     rms_target = 0;
@@ -567,12 +677,21 @@ task rms_bcast_done() void {
 fn rmsnorm_start() void {
   // Local partial sum_sq per row (sum across this PE's Nt columns).
   // Walks A_tile for pre-op (rms_target == 1) or C_tile for post-op.
+  // In bf16 mode the pre-op path widens each A_tile element via
+  // read_a_packed_f32; C_tile is always f32.
   for (@range(u16, @as(u16, Mt))) |r| {
     var s: f32 = 0.0;
     if (rms_target == @as(u16, 1)) {
-      for (@range(u16, @as(u16, Nt))) |j| {
-        const x: f32 = A_tile[j * @as(u16, Mt) + r];
-        s += x * x;
+      if (bf16_storage == @as(u16, 1)) {
+        for (@range(u16, @as(u16, Nt))) |j| {
+          const x: f32 = read_a_packed_f32(j * @as(u16, Mt) + r);
+          s += x * x;
+        }
+      } else {
+        for (@range(u16, @as(u16, Nt))) |j| {
+          const x: f32 = A_tile[j * @as(u16, Mt) + r];
+          s += x * x;
+        }
       }
     } else {
       for (@range(u16, @as(u16, Nt))) |j| {
