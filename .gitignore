@@ -248,3 +248,17 @@ examples/p2_transformer_block/transformer_block_M*_bf16.xern.mlir
 examples/p2_transformer_block/transformer_block_M*_bf16.fabric.mlir
 examples/p2_transformer_block/csl_M*_bf16/
 examples/p2_transformer_block/csl_M*_P*_bf16/
+
+# bf16 variants of the slice-3 examples (xern fixtures sed'd from f32)
+examples/p2_attention_fused/attention_fused_bf16.xern.mlir
+examples/p2_attention_fused/attention_fused_bf16.fabric.mlir
+examples/p2_attention_fused/csl_bf16/
+examples/p2_prenorm_attention/prenorm_attention_bf16.xern.mlir
+examples/p2_prenorm_attention/prenorm_attention_bf16.fabric.mlir
+examples/p2_prenorm_attention/csl_bf16/
+examples/p2_attention_scaled/attention_scaled_bf16.xern.mlir
+examples/p2_attention_scaled/attention_scaled_bf16.fabric.mlir
+examples/p2_attention_scaled/csl_bf16/
+examples/p2_prenorm_ffn/prenorm_ffn_bf16.xern.mlir
+examples/p2_prenorm_ffn/prenorm_ffn_bf16.fabric.mlir
+examples/p2_prenorm_ffn/csl_bf16/
