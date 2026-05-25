@@ -6501,11 +6501,20 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         dst = b;
     rDst[j] = dst;
     DTensorType t = dt(rt.getSource());
-    if (!t || t.getShape().size() != 2) {
-      rt.emitOpError("graph composer routes must carry 2-D dtensors");
+    if (!t) {
+      rt.emitOpError("graph composer routes need a dtensor source");
       return failure();
     }
-    rElems[j] = rowsOf(t) * t.getShape()[1];
+    if (t.getShape().size() == 1) {
+      // 1-D dtensor: treat as `[shape[0], 1]` for element-count purposes.
+      // The composer's per-PE buffers and routing are flat anyway.
+      rElems[j] = t.getShape()[0];
+    } else if (t.getShape().size() == 2) {
+      rElems[j] = rowsOf(t) * t.getShape()[1];
+    } else {
+      rt.emitOpError("graph composer routes must carry 1-D or 2-D dtensors");
+      return failure();
+    }
     if (rSrc[j] < 0 || rDst[j] < 0 || rSrc[j] >= rDst[j]) {
       rt.emitOpError("graph composer expects program-order (east-flowing) "
                      "routes");
