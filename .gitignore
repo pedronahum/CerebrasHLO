@@ -270,3 +270,7 @@ examples/p2_nonsq_gemm/*.fabric.mlir
 # non-square multi-stage FFN demo: generated CSL and fabric MLIR
 examples/p2_ffn_nonsq/csl*/
 examples/p2_ffn_nonsq/*.fabric.mlir
+
+# megatron slice-3 derived artifacts
+examples/p2_megatron/megatron_ffn_slice3.fabric.mlir
+examples/p2_megatron/csl_slice3/

@@ -58,3 +58,4 @@ nonsq_gemm_rmsnorm,1,—,slice3,272356,48,2.98e-07,(M=64 K=64 N=128) gemm+rmsnor
 nonsq_gemm_add_bf16,1,—,slice3,495271,48,0.00e+00,(M=64 K=64 N=256) gemm+add bf16+A+C+Bbuf — non-square with full storage-bf16
 ffn_nonsq,2,—,slice3,746477,48,4.88e-04,FFN expand-project (M=64 D=64 4D=256) in ONE dispatch — non-square multi-stage chain
 ffn_nonsq_bf16,2,—,slice3,904031,48,1.60e+01,FFN expand-project bf16+A+C+Bbuf — first real-shape FFN with full bf16 storage
+megatron_ffn_slice3,2,—,slice3,728685,48,4.88e-04,REAL XERN dump (examples/14_megatron_tp.xern) — Megatron FFN expand-project through slice-3

@@ -72,6 +72,7 @@ def gelu_silu(x):
 
 # Per-stage op for slice-3 chained — apply once per stage.
 def apply_op(kind: str, C: np.ndarray, D: np.ndarray) -> np.ndarray:
+    if kind == "passthrough": return C  # trailing gemm-only stage
     if kind == "add":  return C + D
     if kind == "gelu": return gelu_silu(C)
     if kind == "mul":  return C * D
@@ -280,8 +281,8 @@ def main() -> int:
         # (e.g., 1/sqrt(d) for scaled-dot-product attention). 1.0 is
         # plain softmax. The host runner threads this into softmax_ref.
         softmax_scale = float(m.get("softmax_scale", 1.0))
-        KIND_NAMES = {1: "add", 2: "gelu", 3: "mul", 4: "sub", 5: "div",
-                      6: "rmsnorm", 7: "softmax"}
+        KIND_NAMES = {0: "passthrough", 1: "add", 2: "gelu", 3: "mul",
+                      4: "sub", 5: "div", 6: "rmsnorm", 7: "softmax"}
         op_names = [KIND_NAMES[k] for k in post_ops]
         prefix = f"prermsnorm -> " if pre_op == 6 else ""
         labels = [("u" if sk == 1 else "") + n

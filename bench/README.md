@@ -228,6 +228,17 @@ running `B_off` / `D_off` offsets advancing by `cur_B_LEN_packed()`
 |---|---|---:|---|
 | `ffn_nonsq` | M=64 D=64 4D=256 (gelu+add) | 746,477 | f32 |
 | `ffn_nonsq_bf16` | same | 904,031 | bf16+A+C+Bbuf |
+| `megatron_ffn_slice3` | same (gelu+passthrough) | 728,685 | f32 — REAL XERN dump |
+
+`megatron_ffn_slice3` is the real `examples/14_megatron_tp.xern` dump
+(`xernc lower --stop-after=manual-computation` output, plumbed through
+`--xern-to-fabric` + `--prefer-distributed`). It's the FFN above but
+without a trailing residual — the second gemm IS the chain's output.
+The slice-3 chain emitter handles this as a final stage with `post_op
+= 0` (passthrough): a trailing [P,P] gemm rect whose `fabric.collect`
+lives inside the gemm rect itself, no following [1,1] consumer.
+Slightly faster than `ffn_nonsq` because there's no extra add at the
+end. **This is the first real-XERN dump end-to-end through slice-3.**
 
 At M=64 with D=64 the expand is 4× compute vs the square case — so
 the fused FFN is naturally heavier than the square `prenorm_ffn`

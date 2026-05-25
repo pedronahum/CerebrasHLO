@@ -2464,18 +2464,13 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
                                  /*layout=*/{});
       }
       bool isOut = o->getResult(0) == returnedVal;
-      // Slice 2a: a spatial GEMM as the *final* op of a *composed* graph is
-      // not yet lowered — the [P,P]→[] gather has to be folded into the
-      // rect's collect path, and the existing `emitGemm` SUMMA only matches
-      // a single-rect program. A standalone single-op spatial gemm is the
-      // existing path and still works.
-      if (spatialP[opi] > 0 && isOut && numOps > 1) {
-        o->emitError("P2 importer (slice 2a): a spatial GEMM as the final op "
-                     "of a composed graph is not yet lowered — add a "
-                     "downstream op or run the matmul as a standalone "
-                     "single-op program");
-        return signalPassFailure();
-      }
+      // Trailing spatial GEMM in a composed graph: emit the [P,P] gemm
+      // rect with the fabric.collect *inside* it (cliff tiling on the
+      // sharded result). This carries the chain through to its final
+      // output without an unsharded narrowing — the slice-3 chain
+      // emitter then handles it as a final stage whose post_op is a
+      // passthrough (kind 0). The single-op spatial gemm path (numOps
+      // == 1) still goes through emitGemm.
 
       // Batched attention runs on a [T,1] PE strip — one independent
       // attention per (batch x head) slice; every other kernel is a [1,1]
