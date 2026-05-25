@@ -40,3 +40,8 @@ transformer_block_M128_P8_storage_bf16_A,5,128,slice3,961776,160,1.60e+01,M=128 
 prenorm_attention_storage_bf16_A,2,64,slice3,295361,48,7.81e-03,prenorm_attention in bf16+A (pre-norm + softmax + add)
 attention_scaled_storage_bf16_A,2,64,slice3,271276,48,7.81e-03,attention_scaled (1/sqrt(d)) in bf16+A — softmax_scale_q10=128 + storage-bf16
 prenorm_ffn_storage_bf16_A,2,64,slice3,276112,48,4.00e+00,prenorm_ffn in bf16+A (pre-norm + gemm+gelu + gemm+add)
+transformer_block_storage_bf16_A_C,5,64,slice3,516553,48,4.00e+00,bf16+A+C — C_tile narrowed to C_out (Mt*Nt/2 packed) before d2h; halves d2h bandwidth (−3% vs bf16+A)
+two_layer_block_storage_bf16_A_C,11,64,slice3,1009385,48,4.00e+00,2-layer in bf16+A+C — d2h halved
+attention_fused_storage_bf16_A_C,2,64,slice3,254747,48,7.81e-03,attention_fused in bf16+A+C — only +2.3% vs f32 (d2h narrowing offsets widen overhead)
+attention_scaled_storage_bf16_A_C,2,64,slice3,255260,48,7.81e-03,attention_scaled in bf16+A+C — d2h halved
+prenorm_attention_storage_bf16_A_C,2,64,slice3,279185,48,7.81e-03,prenorm_attention in bf16+A+C — d2h halved

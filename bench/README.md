@@ -136,10 +136,34 @@ pre-norm rmsnorm path). At M=128 P=8 the halved h2d bandwidth still
 keeps bf16+A within +2% of f32 — and SRAM headroom grows another
 ~4 KB, useful when the chain length pushes the f32 budget.
 
+### Storage-bf16 + C output narrowing
+
+C_tile stays f32 across the chain (it's the SUMMA accumulator), but
+at every unblock point in bf16 mode the kernel narrows it into a
+half-size `C_out` mirror via `narrow_c_to_c_out_packed`. The "C"
+export aliases the bf16-packed mirror via a comptime if, so the
+host's d2h reads `Mt*Nt/2` packed words instead of `Mt*Nt` f32 —
+halves the d2h wire bandwidth.
+
+| Case | f32 | bf16+A | bf16+A+C | Δ vs f32 |
+|---|---:|---:|---:|---:|
+| `attention_fused` | 249,089 | 270,764 | 254,747 | +2.3% |
+| `attention_scaled` | 249,600 | 271,276 | 255,260 | +2.3% |
+| `prenorm_attention` | 264,012 | 295,361 | 279,185 | +5.7% |
+| `transformer_block` | 468,603 | 532,536 | 516,553 | +10.2% |
+| `two_layer_block` | 895,775 | 1,025,278 | 1,009,385 | +12.7% |
+
+The C narrowing offsets the bf16+A widen overhead — at small chains
+bf16+A+C lands within 2-3% of f32 cycles while sending half the
+host↔device bytes for B/D/A and half the bytes back for C. Real
+SRAM savings still hold across the chain (the B/D/A halving stays);
+C_out adds Mt*Nt/2 f32 (~0.5 KB at M=64, 2 KB at M=128) — small
+overhead next to the multi-stage savings.
+
 **What's still NOT halved**: B_buffer (its source is the already-
-widened B_curr — would need per-step receiver widening), and C_tile
-(it's the f32 accumulator; halving would require narrowing on every
-fmacs result — a bigger architectural change).
+widened B_curr — would need per-step receiver widening), and the
+C_tile *internal* accumulator (the SRAM stays full f32 to keep the
+SUMMA accumulator precision; only the d2h export view is halved).
 
 ## Honest caveats
 

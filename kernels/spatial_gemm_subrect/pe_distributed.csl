@@ -166,6 +166,16 @@ var A_buffer = @zeros([A_BACKED_LEN]f32);
 // unpacking Mt/2 u32 slots from A_tile/A_buffer.
 var A_col = @zeros([Mt]f32);
 var C_tile = @zeros([Mt*Nt]f32);
+// Output bf16-packed mirror of C_tile, populated by
+// narrow_c_to_c_out_packed() at every unblock point in bf16 mode.
+// Halved size — each f32 slot holds 2 packed bf16 (the same wire
+// format we use for A/B/D). f32 mode allocates a single placeholder
+// slot to avoid type complications; the kernel never touches it.
+const C_OUT_LEN: u16 = if (bf16_storage == 1)
+    (@as(u16, Mt) * @as(u16, Nt)) / @as(u16, 2)
+  else
+    @as(u16, 1);
+var C_out = @zeros([C_OUT_LEN]f32);
 
 // Per-stage host operands. Stage k's B lives at B_all[k*B_LEN..],
 // stage k's D at D_all[k*D_LEN..]. In bf16 mode these are half-sized
@@ -236,6 +246,9 @@ const softmax_scale: f32 = @as(f32, softmax_scale_q10) * (1.0 / 1024.0);
 
 var ptr_A         : [*]f32 = &A_tile;
 var ptr_C         : [*]f32 = &C_tile;
+// bf16 mode export: ptr_C_out aliases the bf16-packed mirror so the
+// host's d2h reads half the wire bytes. f32 mode never exports it.
+var ptr_C_out     : [*]f32 = &C_out;
 var ptr_B         : [*]f32 = &B_all;
 var ptr_D         : [*]f32 = &D_all;
 var ptr_gamma     : [*]f32 = &gamma_all;
@@ -292,6 +305,31 @@ fn f32_to_bf16_scalar(f: f32) u16 {
   const lsb:  u32 = (u >> @as(u32, 16)) & @as(u32, 1);
   const bias: u32 = @as(u32, 0x7FFF) + lsb;
   return @as(u16, (u + bias) >> @as(u32, 16));
+}
+
+// Narrow C_tile (f32, Mt*Nt) into C_out (bf16-packed, Mt*Nt/2 u32
+// slots). Called at every unblock point in bf16 mode so the host's
+// d2h transfer halves vs f32. C_tile stays f32 across the kernel for
+// the SUMMA accumulator; C_out is a write-only output mirror.
+fn narrow_c_to_c_out_packed() void {
+  for (@range(u16, C_OUT_LEN)) |k| {
+    const f0: f32 = C_tile[@as(u16, 2) * k];
+    const f1: f32 = C_tile[@as(u16, 2) * k + @as(u16, 1)];
+    const b0: u32 = @as(u32, f32_to_bf16_scalar(f0));
+    const b1: u32 = @as(u32, f32_to_bf16_scalar(f1)) << @as(u32, 16);
+    C_out[k] = @bitcast(f32, b0 | b1);
+  }
+}
+
+// Single unblock point so the optional C → C_out narrow stays in one
+// place. Every chain finish path (sync post_ops, rmsnorm, softmax)
+// routes through finish_current_stage which calls this on the last
+// stage.
+fn unblock_host() void {
+  if (bf16_storage == @as(u16, 1)) {
+    narrow_c_to_c_out_packed();
+  }
+  sys_mod.unblock_cmd_stream();
 }
 
 // Narrow C_tile (f32, Mt*Nt) into A_tile (bf16-packed, A_BACKED_LEN
@@ -595,7 +633,7 @@ fn finish_current_stage() void {
     current_stage += 1;
     start_stage();
   } else {
-    sys_mod.unblock_cmd_stream();
+    unblock_host();
   }
 }
 
@@ -826,7 +864,14 @@ comptime {
   @block(compute_task_id);
   @export_symbol(ptr_A,         "A");
   @export_symbol(ptr_B,         "B");
-  @export_symbol(ptr_C,         "C");
+  // "C" aliases C_tile (f32) or C_out (bf16-packed) depending on
+  // storage mode. The host runner reads "C" either way; the manifest
+  // tells it how many elements to expect (Mt*Nt vs Mt*Nt/2).
+  if (bf16_storage == @as(u16, 1)) {
+    @export_symbol(ptr_C_out, "C");
+  } else {
+    @export_symbol(ptr_C,     "C");
+  }
   @export_symbol(ptr_D,         "D");
   @export_symbol(ptr_gamma,     "gamma");
   @export_symbol(ptr_pre_gamma, "pre_gamma");

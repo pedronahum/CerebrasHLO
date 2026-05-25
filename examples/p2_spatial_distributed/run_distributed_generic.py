@@ -39,6 +39,22 @@ def pack_bf16_pairs(arr_f32: np.ndarray) -> np.ndarray:
     return packed.reshape(arr_f32.shape[:-1] + (arr_f32.shape[-1] // 2,))
 
 
+def unpack_bf16_pairs(packed_f32: np.ndarray, out_last_dim: int) -> np.ndarray:
+    """Inverse of pack_bf16_pairs — widen back to f32 (lossless;
+    bf16 → f32 is just shift-left-16). Used to read the bf16-packed
+    "C" output the device wrote via narrow_c_to_c_out_packed."""
+    flat = np.ascontiguousarray(packed_f32, dtype=np.float32).reshape(-1)
+    u32 = flat.view(np.uint32)
+    lo = (u32 & np.uint32(0xFFFF)).astype(np.uint32)
+    hi = (u32 >> np.uint32(16)) & np.uint32(0xFFFF)
+    n = flat.size * 2
+    bits = np.empty(n, dtype=np.uint32)
+    bits[0::2] = lo
+    bits[1::2] = hi
+    widened = (bits << np.uint32(16)).view(np.float32).copy()
+    return widened.reshape(packed_f32.shape[:-1] + (out_last_dim,))
+
+
 def from_cliff(flat, P, Q, slab_size, M, N):
     Mt, Nt = M // P, N // Q
     out = np.zeros((M, N), dtype=flat.dtype)
@@ -276,7 +292,14 @@ def main() -> int:
                         g_blocks[py, px] = pre_gamma[px * Nt:(px + 1) * Nt]
                 rt.h2d("pre_gamma", g_blocks, P, P, Nt, x=Cb, y=Rb)
             rt.launch(m["launch"])
-            flat = rt.d2h("C", P, P, Mt * Nt, dtype=np.float32, x=Cb, y=Rb)
+            # Storage-bf16 narrows C_tile → C_out (Mt*Nt/2 packed slots)
+            # on device; read half the count and unpack back to f32.
+            c_elems = Mt * Nt // 2 if host_dtype == "bf16" else Mt * Nt
+            flat = rt.d2h("C", P, P, c_elems, dtype=np.float32, x=Cb, y=Rb)
+            if host_dtype == "bf16":
+                # Reshape per-PE then unpack each PE's slab.
+                packed = flat.reshape(P, P, c_elems)
+                flat = unpack_bf16_pairs(packed, Mt * Nt).reshape(-1)
         Y = from_cliff(flat, P, P, Mt * Nt, M, N)
         if pre_op == 6:
             Y_ref = rmsnorm_ref(A, pre_gamma)
