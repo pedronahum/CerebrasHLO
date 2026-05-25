@@ -112,6 +112,17 @@ halved h2d bandwidth dominates and bf16 storage runs **faster** than
 f32. SRAM headroom for B/D is halved across the board — useful as
 chain length grows and B_all dominates per-PE memory.
 
+**What's NOT yet halved**: A_tile / A_buffer / B_buffer / C_tile.
+Halving A_tile + A_buffer (the SUMMA broadcast source/dest for the
+left operand) is the next bf16 axis. The mechanic is identical
+(2 bf16 per u32 slot + column-by-column widening into a small f32
+scratch in compute()), but the pre-norm rmsnorm path reads / writes
+A_tile directly as f32 — extending A_tile to bf16 requires
+rewriting `rmsnorm_start` and `finish_rmsnorm` to widen-on-read and
+narrow-on-write when `rms_target == 1` and `bf16_storage == 1`. The
+probe (`kernels/probe_bf16`) confirms the conversion mechanics; the
+rmsnorm refactor is the open piece.
+
 ## Honest caveats
 
 - **`cycle_count` is the whole run** — host↔device `memcpy`, kernel launch,
