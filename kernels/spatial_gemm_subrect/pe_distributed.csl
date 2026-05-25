@@ -63,6 +63,15 @@ param post_op_5: u16 = 1;
 param post_op_6: u16 = 1;
 param post_op_7: u16 = 1;
 
+// Optional pre-op that runs ONCE before stage 0's SUMMA, applied
+// in place to A_tile. 0 = none (default), 6 = rmsnorm (transformer
+// pre-norm). The pre-op reuses the same in-block reduction plumbing
+// as the post-op variant; its only state difference is the target
+// buffer (A_tile vs. C_tile). pre_gamma below carries the host-loaded
+// gamma slab for the pre-norm; per-stage gammas (gamma_all) cover
+// post-op rmsnorms.
+param pre_op_kind: u16 = 0;
+
 const EXIT:            local_task_id = @get_local_task_id(12);
 const compute_task_id: local_task_id = @get_local_task_id(13);
 const x_task_id:       local_task_id = @get_local_task_id(14);
@@ -121,11 +130,21 @@ var B_buffer = @zeros([Kt*Nt]f32);
 // across stages — they're transient buffers for the in-block reduction.
 const GAMMA_LEN: u16 = @as(u16, Nt);
 var gamma_all     = @zeros([num_stages * GAMMA_LEN]f32);
+// Pre-norm rmsnorm's gamma — a length-N vector sliced by column across
+// the block (each PE owns Nt slots). Sits alongside gamma_all so the
+// host can h2d only this buffer for pre-norm-only programs.
+var pre_gamma     = @zeros([GAMMA_LEN]f32);
 var my_partial    = @zeros([Mt]f32);
 var rms_bcast_buf = @zeros([Mt]f32);
 var full_sum      = @zeros([Mt]f32);
 var rms_step: u16 = 0;
 const RMS_EPS: f32 = 1.0e-5;
+// rms_target selects which buffer the in-flight rmsnorm walks:
+//   0 = C_tile (post-op rmsnorm, the established stage-end path).
+//   1 = A_tile (pre-op rmsnorm — applies to A_tile before stage 0's
+//       SUMMA, then resumes the chain). rms_advance/rms_bcast_done are
+//       buffer-agnostic; only rmsnorm_start and finish_rmsnorm branch.
+var rms_target: u16 = 0;
 
 // Slice-3 softmax workspace. full_max[Mt] holds the per-row max
 // accumulator during phase 0 of the two-phase reduction; my_partial /
@@ -138,16 +157,20 @@ var smx_phase: u16 = 0;
 var smx_step:  u16 = 0;
 param softmax_scale: f32 = 1.0;
 
-var ptr_A     : [*]f32 = &A_tile;
-var ptr_C     : [*]f32 = &C_tile;
-var ptr_B     : [*]f32 = &B_all;
-var ptr_D     : [*]f32 = &D_all;
-var ptr_gamma : [*]f32 = &gamma_all;
+var ptr_A         : [*]f32 = &A_tile;
+var ptr_C         : [*]f32 = &C_tile;
+var ptr_B         : [*]f32 = &B_all;
+var ptr_D         : [*]f32 = &D_all;
+var ptr_gamma     : [*]f32 = &gamma_all;
+var ptr_pre_gamma : [*]f32 = &pre_gamma;
 
 var px: u16;
 var py: u16;
 var step: u16 = 0;
 var current_stage: u16 = 0;
+// Set to 1 once mpi_x/mpi_y have been initialised — guards
+// summa_main's lazy-init when a pre-op already initialised them.
+var mpi_inited: u16 = 0;
 
 task x_done() void { @activate(compute_task_id); }
 task y_done() void { @unblock(compute_task_id); }
@@ -178,11 +201,12 @@ fn current_post_op() u16 {
 
 fn summa_main() void {
   @assert(step < P);
-  if (step == 0 and current_stage == 0) {
+  if (step == 0 and current_stage == 0 and mpi_inited == @as(u16, 0)) {
     mpi_x.init();
     mpi_y.init();
     px = mpi_x.pe_id;
     py = mpi_y.pe_id;
+    mpi_inited = 1;
   }
   const Ap = if (px == step) &A_tile else &A_buffer;
   const Bp = if (py == step) cur_B_ptr() else @ptrcast([*]f32, &B_buffer);
@@ -191,6 +215,21 @@ fn summa_main() void {
 }
 
 fn main() void {
+  // Pre-op (optional, applied to A_tile once before stage 0). Only
+  // rmsnorm (kind 6) is wired today — transformer pre-norm. For
+  // pre-norm, mpi_x.init() must run before the broadcast chain; the
+  // ordinary fast-path (summa_main) does that lazily on step 0 of
+  // stage 0, so we have to do it here.
+  if (pre_op_kind == @as(u16, 6)) {
+    mpi_x.init();
+    mpi_y.init();
+    px = mpi_x.pe_id;
+    py = mpi_y.pe_id;
+    mpi_inited = 1;
+    rms_target = 1;
+    rmsnorm_start();
+    return;
+  }
   summa_main();
 }
 
@@ -289,6 +328,21 @@ fn advance_stage() void {
 fn finish_rmsnorm() void {
   const N_VAL: u16 = @as(u16, P) * @as(u16, Nt);
   const N_f:   f32 = @as(f32, N_VAL);
+  if (rms_target == @as(u16, 1)) {
+    // Pre-norm: scale A_tile with pre_gamma, then resume the chain by
+    // firing stage 0's SUMMA. rms_target stays 1 only until here.
+    const g_ptr = @ptrcast([*]f32, &pre_gamma);
+    for (@range(u16, @as(u16, Mt))) |r| {
+      const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
+      for (@range(u16, @as(u16, Nt))) |j| {
+        const idx: u16 = j * @as(u16, Mt) + r;
+        A_tile[idx] = A_tile[idx] * inv_rms * g_ptr[j];
+      }
+    }
+    rms_target = 0;
+    summa_main();
+    return;
+  }
   const gamma_ptr = cur_gamma_ptr();
   for (@range(u16, @as(u16, Mt))) |r| {
     const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
@@ -337,11 +391,19 @@ task rms_bcast_done() void {
 
 fn rmsnorm_start() void {
   // Local partial sum_sq per row (sum across this PE's Nt columns).
+  // Walks A_tile for pre-op (rms_target == 1) or C_tile for post-op.
   for (@range(u16, @as(u16, Mt))) |r| {
     var s: f32 = 0.0;
-    for (@range(u16, @as(u16, Nt))) |j| {
-      const x: f32 = C_tile[j * @as(u16, Mt) + r];
-      s += x * x;
+    if (rms_target == @as(u16, 1)) {
+      for (@range(u16, @as(u16, Nt))) |j| {
+        const x: f32 = A_tile[j * @as(u16, Mt) + r];
+        s += x * x;
+      }
+    } else {
+      for (@range(u16, @as(u16, Nt))) |j| {
+        const x: f32 = C_tile[j * @as(u16, Mt) + r];
+        s += x * x;
+      }
     }
     my_partial[r] = s;
     full_sum[r]   = 0.0;
@@ -488,10 +550,11 @@ comptime {
   @bind_local_task(rms_bcast_done, rms_bcast_done_id);
   @bind_local_task(smx_bcast_done, smx_bcast_done_id);
   @block(compute_task_id);
-  @export_symbol(ptr_A,     "A");
-  @export_symbol(ptr_B,     "B");
-  @export_symbol(ptr_C,     "C");
-  @export_symbol(ptr_D,     "D");
-  @export_symbol(ptr_gamma, "gamma");
+  @export_symbol(ptr_A,         "A");
+  @export_symbol(ptr_B,         "B");
+  @export_symbol(ptr_C,         "C");
+  @export_symbol(ptr_D,         "D");
+  @export_symbol(ptr_gamma,     "gamma");
+  @export_symbol(ptr_pre_gamma, "pre_gamma");
   @export_symbol(main);
 }

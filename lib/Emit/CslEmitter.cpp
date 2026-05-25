@@ -2419,13 +2419,6 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   program.getBody().walk([&](RectOp r) { rects.push_back(r); });
   SmallVector<RelayoutOp> relayouts;
   program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
-  if (rects.size() < 4 || rects.size() % 2 != 0 ||
-      relayouts.size() != rects.size() - 1) {
-    program.emitOpError("composed spatial distributed-chain: expected "
-                        "2N rects + 2N-1 relayouts with N>=2");
-    return failure();
-  }
-  int N = static_cast<int>(rects.size() / 2);
 
   auto is11 = [](RectOp r) {
     auto s = r.getShape();
@@ -2438,6 +2431,47 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     if (P_out) *P_out = static_cast<int>(s[0]);
     return true;
   };
+
+  // Optional pre-norm prefix: a leading [1,1] @rmsnorm with one host
+  // dist (gamma) acting on the input. The IR shape becomes 2N+1 rects
+  // + 2N relayouts. We strip the prefix here and feed the remaining
+  // 2N rects through the regular chain logic, plumbing pre_op_kind=6
+  // and pre_gamma into the kernel.
+  unsigned preOpKind = 0;
+  std::string preGammaName;
+  std::string prefixAName;  // input X to the leading rmsnorm — the
+                            // "A" tensor the device loads for stage 0.
+  bool hasPrefix = false;
+  if (rects.size() >= 5 && rects.size() % 2 == 1 &&
+      relayouts.size() == rects.size() - 1 && is11(rects[0])) {
+    KernelOp k0;
+    SmallVector<DistOp> dists0;
+    rects[0].walk([&](Operation *op) {
+      if (auto kk = dyn_cast<KernelOp>(op)) k0 = kk;
+      if (auto dd = dyn_cast<DistOp>(op)) dists0.push_back(dd);
+    });
+    // The front door emits xern.rmsnorm(X, gamma) as a [1,1] rect with
+    // both X and gamma as host dists; X is dist[0], gamma is dist[1].
+    if (k0 && k0.getCallee() == "rmsnorm" && dists0.size() == 2) {
+      preOpKind = 6;
+      prefixAName  = dists0[0].getName().str();
+      preGammaName = dists0[1].getName().str();
+      hasPrefix = true;
+      // Drop the prefix rect + the relayout that immediately follows
+      // (it carries the [1,1] -> shard[P,P] handoff to stage 0's gemm).
+      rects.erase(rects.begin());
+      relayouts.erase(relayouts.begin());
+    }
+  }
+
+  if (rects.size() < 4 || rects.size() % 2 != 0 ||
+      relayouts.size() != rects.size() - 1) {
+    program.emitOpError("composed spatial distributed-chain: expected "
+                        "2N rects + 2N-1 relayouts with N>=2 (optionally "
+                        "preceded by a [1,1] @rmsnorm pre-norm prefix)");
+    return failure();
+  }
+  int N = static_cast<int>(rects.size() / 2);
 
   struct Stage {
     RectOp gemmRect, consRect;
@@ -2518,9 +2552,15 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   for (unsigned k : postOps) if (k == 6) anyRms = true;
 
   // Validate dist counts and square shape across the whole chain.
-  if (stages[0].gemmDists.size() != 2) {
+  // With a pre-norm prefix, stage 0's A arrives via the relayout from
+  // the rmsnorm output, so its rect carries only the B dist. Without
+  // the prefix, stage 0 carries both A and B.
+  unsigned stage0Dists = hasPrefix ? 1u : 2u;
+  if (stages[0].gemmDists.size() != stage0Dists) {
     stages[0].gemmK.emitOpError("composed spatial distributed-chain: "
-                                "gemm0 must have 2 host dists (A, B)");
+                                "gemm0 must have ") << stage0Dists
+        << " host dist(s)" << (hasPrefix ? " (B only; A from pre-norm)"
+                                         : " (A, B)");
     return failure();
   }
   for (int i = 1; i < N; ++i) {
@@ -2575,9 +2615,14 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
                         "consumer must fabric.collect the output");
     return failure();
   }
-  std::string A0name = stages[0].gemmDists[0].getName().str();
+  // With a pre-norm prefix, the A name (the device load) is the X
+  // tensor that fed the rmsnorm, and stage 0's only dist is B.
+  // Without prefix, stage 0's dists are (A, B) in that order.
+  std::string A0name = hasPrefix ? prefixAName
+                                 : stages[0].gemmDists[0].getName().str();
   SmallVector<std::string, 4> Bnames(N), Dnames(N);
-  Bnames[0] = stages[0].gemmDists[1].getName().str();
+  Bnames[0] = hasPrefix ? stages[0].gemmDists[0].getName().str()
+                        : stages[0].gemmDists[1].getName().str();
   for (int i = 1; i < N; ++i)
     Bnames[i] = stages[i].gemmDists[0].getName().str();
   for (int i = 0; i < N; ++i)
@@ -2612,14 +2657,21 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   }
   {
     llvm::raw_string_ostream os(result.manifestJson);
+    // Kernel name carries the pre-op prefix when present so the host
+    // runner can dispatch on it. E.g. "spatial_distributed_chain_
+    // prermsnorm_gelu_add" for pre-norm-FFN.
+    std::string chainKernel = "spatial_distributed_chain_";
+    if (preOpKind == 6) chainKernel += "prermsnorm_";
+    chainKernel += chainName;
     os << "{\n"
        << "  \"arch\": \"wse3\",\n"
-       << "  \"kernel\": \"spatial_distributed_chain_" << chainName << "\",\n"
+       << "  \"kernel\": \"" << chainKernel << "\",\n"
        << "  \"launch\": \"main\",\n"
        << "  \"P\": " << P << ",\n"
        << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt << ",\n"
        << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
        << "  \"num_stages\": " << N << ",\n"
+       << "  \"pre_op\": " << preOpKind << ",\n"
        << "  \"post_ops\": [";
     for (int i = 0; i < N; ++i)
       os << (i ? ", " : "") << postOps[i];
@@ -2632,6 +2684,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     // softmax_scale (f32) defaults to 1.0 in layout_distributed.csl
     // — cslc --params only accepts integers, so non-default scales
     // (e.g., attention's 1/sqrt(d)) plumb via a separate channel.
+    if (preOpKind != 0) os << ",pre_op_kind:" << preOpKind;
     os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
@@ -2673,6 +2726,15 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
          << "\"cliff_gamma_stacked\", \"slab_size\": " << (N * Nt)
          << ", \"stage_count\": " << N << " }";
+    }
+    if (preOpKind == 6) {
+      // Pre-norm gamma — single length-N vector sliced by column across
+      // the block (cliff_gamma tiling) and h2d'd into the pre_gamma
+      // device symbol. Used only when the chain has a leading rmsnorm.
+      os << ",\n    { \"name\": \"" << preGammaName << "\", \"shape\": ["
+         << M << "], \"dtype\": \"f32\", \"device_name\": \"pre_gamma\", "
+         << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
+         << "\"cliff_gamma\" }";
     }
     os << "\n  ],\n"
        << "  \"outputs\": [\n"
@@ -8183,6 +8245,241 @@ FailureOr<EmitResult> emitUnarySingle(ProgramOp program,
   return r;
 }
 
+//===-- Single-rect shape ops -------------------------------------------===//
+//
+// @reshape / @transpose / @broadcast / @reduce / @slice on a 1x1 rect.
+// The compute body for each kind already exists as `emit<Op>ComputeFn`
+// (the graph composer uses it for its multi-rect stages); here we just
+// wrap it in the 1-rect dist/collect boilerplate the simulator runs.
+//
+// Concat is variadic (2 or 3 inputs) and doesn't fit this 1-input shape
+// — handle separately if/when needed.
+
+struct ShapeOpSpec {
+  std::string op;                 // "reshape" | "transpose" | "broadcast" |
+                                  //   "reduce" | "slice"
+  Tensor x, y;
+  std::vector<int64_t> inShape, outShape;
+  std::string kernelLoc;
+
+  // Per-op extras, populated by matchShapeOpSingle:
+  SmallVector<int64_t> transposePerm;    // @transpose
+  int64_t bcastMode = 0;                  // @broadcast (0 = tile, 1 = repeat)
+  std::string reduceKind;                 // @reduce ("sum" | "max" | "min")
+  SmallVector<int64_t> sliceWindow;       // @slice (r0, rs, c0, cs, inCols)
+};
+
+FailureOr<ShapeOpSpec> matchShapeOpSingle(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) return failure();
+  RectOp rect = rects.front();
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != 1 || rshape[1] != 1) return failure();
+
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op)) kernel = k;
+  if (!kernel) return failure();
+
+  StringRef callee = kernel.getCallee();
+  if (callee != "reshape" && callee != "transpose" && callee != "broadcast" &&
+      callee != "reduce" && callee != "slice")
+    return failure();
+  if (kernel.getInputs().size() != 1 || kernel.getOutputs().size() != 1)
+    return failure();
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType tx = dt(kernel.getInputs()[0]);
+  DTensorType ty = dt(kernel.getOutputs()[0]);
+  for (DTensorType t : {tx, ty})
+    if (!t || !t.getElementType().isF32()) return failure();
+
+  auto distX = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  if (!distX) return failure();
+  CollectOp collect;
+  for (Operation *user : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(user)) collect = c;
+  if (!collect) return failure();
+
+  ShapeOpSpec s;
+  s.op = callee.str();
+  s.x = {distX.getName().str(), hostDtypeOf(tx.getElementType()),
+         locStr(distX)};
+  s.y = {collect.getName().str(), hostDtypeOf(ty.getElementType()),
+         locStr(collect)};
+  s.inShape.assign(tx.getShape().begin(), tx.getShape().end());
+  s.outShape.assign(ty.getShape().begin(), ty.getShape().end());
+  s.kernelLoc = locStr(kernel);
+
+  // Per-op attributes.
+  if (callee == "transpose") {
+    auto p = kernel->getAttrOfType<DenseI64ArrayAttr>("transpose_perm");
+    if (!p || (int)p.size() != (int)s.inShape.size()) {
+      kernel.emitOpError("@transpose needs a transpose_perm attribute "
+                         "matching the input rank");
+      return failure();
+    }
+    s.transposePerm.assign(p.asArrayRef().begin(), p.asArrayRef().end());
+  } else if (callee == "broadcast") {
+    auto m = kernel->getAttrOfType<IntegerAttr>("bcast_mode");
+    s.bcastMode = m ? m.getInt() : 0;
+  } else if (callee == "reduce") {
+    auto k = kernel->getAttrOfType<StringAttr>("reduce_kind");
+    if (!k) {
+      kernel.emitOpError("@reduce needs a reduce_kind attribute "
+                         "(sum | max | min)");
+      return failure();
+    }
+    s.reduceKind = k.getValue().str();
+    if (s.inShape.size() != 2 || s.outShape.size() != 1 ||
+        s.outShape[0] != s.inShape[0]) {
+      kernel.emitOpError("@reduce single-rect expects rank-2 input → "
+                         "rank-1 output (one scalar per row, reduces the "
+                         "last axis)");
+      return failure();
+    }
+  } else if (callee == "slice") {
+    auto w = kernel->getAttrOfType<DenseI64ArrayAttr>("slice_window");
+    if (!w || w.size() != 5) {
+      kernel.emitOpError("@slice needs a 5-entry slice_window "
+                         "(rowStart, rowStride, colStart, colStride, inCols)");
+      return failure();
+    }
+    s.sliceWindow.assign(w.asArrayRef().begin(), w.asArrayRef().end());
+  }
+  // @reshape needs no attributes; the shape change is metadata-only.
+
+  return s;
+}
+
+std::string buildPeShapeOpCsl(const ShapeOpSpec &s,
+                              std::vector<SrcEntry> &smap) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto mark = [&](StringRef op, StringRef loc, StringRef detail) {
+    os.flush();
+    smap.push_back({"pe.csl", lineOf(out), op.str(), loc.str(), detail.str()});
+  };
+  int64_t inN = 1, outN = 1;
+  for (int64_t d : s.inShape) inN *= d;
+  for (int64_t d : s.outShape) outN *= d;
+  const std::string &X = s.x.name, &Y = s.y.name;
+
+  os << "// CerebrasHLO single-rect @" << s.op << " — generated.\n"
+     << "// in[" << s.inShape.size() << "D] " << inN
+     << " elems → out[" << s.outShape.size() << "D] " << outN << " elems\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+        "memcpy_params);\n";
+  // <math> only needed for kinds that might emit math.* — keep it harmless.
+  os << "const math = @import_module(\"<math>\");\n\n";
+
+  mark("fabric.dist", s.x.loc, X);
+  os << "var " << X << ": [" << inN << "]f32;\n";
+  mark("fabric.collect", s.y.loc, Y);
+  os << "var " << Y << ": [" << outN << "]f32;\n\n"
+     << "var " << X << "_ptr: [*]f32 = &" << X << ";\n"
+     << "var " << Y << "_ptr: [*]f32 = &" << Y << ";\n\n";
+
+  mark("fabric.kernel", s.kernelLoc, s.op);
+  // Emit the compute body via the existing graph-composer helpers, then
+  // call it from `main`.
+  if (s.op == "reshape") {
+    emitReshapeComputeFn(os, "compute", X, Y, std::to_string(outN));
+  } else if (s.op == "transpose") {
+    emitTransposeComputeFn(os, "compute", X, Y, s.inShape, s.transposePerm);
+  } else if (s.op == "broadcast") {
+    emitBroadcastComputeFn(os, "compute", X, Y, inN, outN, s.bcastMode);
+  } else if (s.op == "reduce") {
+    emitReduceComputeFn(os, "compute", X, Y, s.reduceKind,
+                        s.inShape[0], s.inShape[1]);
+  } else { // slice
+    // emitSliceComputeFn signature varies — wire via raw window for now.
+    int64_t r0 = s.sliceWindow[0], rs = s.sliceWindow[1];
+    int64_t c0 = s.sliceWindow[2], cs = s.sliceWindow[3];
+    int64_t inCols = s.sliceWindow[4];
+    int64_t outRows = s.outShape[0], outCols = s.outShape[1];
+    os << "fn compute() void {\n"
+       << "  for (@range(i16, " << outRows << ")) |r| {\n"
+       << "    for (@range(i16, " << outCols << ")) |c| {\n"
+       << "      const ir: i16 = " << r0 << " + r * " << rs << ";\n"
+       << "      const ic: i16 = " << c0 << " + c * " << cs << ";\n"
+       << "      " << Y << "[r * " << outCols << " + c] = "
+       << X << "[ir * " << inCols << " + ic];\n"
+       << "    }\n"
+       << "  }\n"
+       << "}\n";
+  }
+  os << "\nfn main() void {\n"
+     << "  compute();\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << X << "_ptr, \"" << X << "\");\n"
+     << "  @export_symbol(" << Y << "_ptr, \"" << Y << "\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  os.flush();
+  return out;
+}
+
+std::string buildLayoutShapeOpCsl(const ShapeOpSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "// CerebrasHLO single-rect @" << s.op << " layout — generated.\n\n"
+     << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+        ".{ .width = 1, .height = 1 });\n\n"
+     << "layout {\n"
+     << "  @set_rectangle(1, 1);\n"
+     << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+     << "    .memcpy_params = memcpy.get_params(0),\n"
+     << "  });\n\n"
+     << "  @export_name(\"" << s.x.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << s.y.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"main\", fn()void);\n"
+     << "}\n";
+  return out;
+}
+
+std::string buildShapeOpManifest(const ShapeOpSpec &s) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto shapeJson = [&](ArrayRef<int64_t> shape) {
+    os << "[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (i) os << ", ";
+      os << shape[i];
+    }
+    os << "]";
+  };
+  os << "{\n"
+     << "  \"arch\": \"wse3\",\n"
+     << "  \"kernel\": \"" << s.op << "\",\n"
+     << "  \"launch\": \"main\",\n"
+     << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [4, 1] },\n"
+     << "  \"fabric_dims\": [8, 3],\n"
+     << "  \"fabric_offsets\": [4, 1],\n"
+     << "  \"device_dtype\": \"f32\",\n"
+     << "  \"inputs\": [\n    { \"name\": \"" << s.x.name << "\", \"shape\": ";
+  shapeJson(s.inShape);
+  os << ", \"dtype\": \"" << s.x.hostDtype << "\" }\n  ],\n"
+     << "  \"outputs\": [\n    { \"name\": \"" << s.y.name << "\", \"shape\": ";
+  shapeJson(s.outShape);
+  os << ", \"dtype\": \"" << s.y.hostDtype << "\" }\n  ]\n}\n";
+  return out;
+}
+
+FailureOr<EmitResult> emitShapeOpSingle(ProgramOp program,
+                                        const ShapeOpSpec &spec) {
+  EmitResult r;
+  std::vector<SrcEntry> smap;
+  r.peCsl = buildPeShapeOpCsl(spec, smap);
+  r.layoutCsl = buildLayoutShapeOpCsl(spec);
+  r.manifestJson = buildShapeOpManifest(spec);
+  r.sourcemapJson = buildSourcemap(smap);
+  return r;
+}
+
 FailureOr<EmitResult> emitPassthrough(ProgramOp program,
                                      const PassthroughSpec &spec) {
   EmitResult r;
@@ -8299,6 +8596,50 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
           // declines (e.g., non-square shapes).
         }
         return emitComposedSpatialChain(program);
+      }
+    }
+    // Slice-3 pre-norm chained: same as above but with a leading [1,1]
+    // @rmsnorm that runs on A before stage 0's SUMMA. IR shape is
+    // 2N+1 rects + 2N relayouts (N>=2 gemm/consumer pairs). Only the
+    // slice-3 stays-distributed emitter knows how to fold the pre-op
+    // in — no slice-2 fallback.
+    if (PreferDistributed && rects.size() >= 5 &&
+        rects.size() % 2 == 1 &&
+        relayouts.size() == rects.size() - 1) {
+      auto isSquarePxP = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] > 1 && s[0] == s[1];
+      };
+      auto is11pn = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] == 1 && s[1] == 1;
+      };
+      auto isSupportedConsumer = [](StringRef c) {
+        return c == "add" || c == "gelu" || c == "mul" || c == "sub" ||
+               c == "div" || c == "rmsnorm" || c == "softmax";
+      };
+      KernelOp k0;
+      rects[0].walk([&](KernelOp k) { k0 = k; });
+      bool prefixOk = is11pn(rects[0]) && k0 && k0.getCallee() == "rmsnorm";
+      bool chainOk = prefixOk;
+      for (size_t i = 1; i + 1 < rects.size() && chainOk; i += 2) {
+        if (!isSquarePxP(rects[i]) || !is11pn(rects[i + 1])) {
+          chainOk = false;
+          break;
+        }
+        KernelOp g, c;
+        rects[i].walk([&](KernelOp k) { g = k; });
+        rects[i + 1].walk([&](KernelOp k) { c = k; });
+        if (!g || !c || g.getCallee() != "gemm" ||
+            !isSupportedConsumer(c.getCallee())) {
+          chainOk = false;
+          break;
+        }
+      }
+      if (chainOk) {
+        auto r = emitComposedSpatialDistributedChain(program);
+        if (succeeded(r)) return r;
+        // No slice-2 fallback for pre-norm chains.
       }
     }
     // Slice 2b.3 multi-block (DESIGN.md §17.5): N parallel
@@ -8486,6 +8827,11 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
   // decomposition to a fabric.kernel @gelu call that lands here.
   if (auto us = matchUnarySingle(program); succeeded(us))
     return emitUnarySingle(program, *us);
+  // Single-PE shape ops: @reshape / @transpose / @broadcast / @reduce /
+  // @slice. CerebrasStableHLO's S4 importer (and standalone `jit(x.T)`,
+  // `x.sum(axis=-1)`, etc.) lands here.
+  if (auto ss = matchShapeOpSingle(program); succeeded(ss))
+    return emitShapeOpSingle(program, *ss);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }

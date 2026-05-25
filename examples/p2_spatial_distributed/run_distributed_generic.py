@@ -165,15 +165,19 @@ def main() -> int:
         # them; stages without a host operand get a zero-filled slot.
         post_ops = m["post_ops"]
         assert len(post_ops) == num_stages, (post_ops, num_stages)
+        pre_op = m.get("pre_op", 0)  # 6 = pre-norm rmsnorm; 0 = none
         KIND_NAMES = {1: "add", 2: "gelu", 3: "mul", 4: "sub", 5: "div",
                       6: "rmsnorm", 7: "softmax"}
         op_names = [KIND_NAMES[k] for k in post_ops]
-        print(f"[dist-gen] stages: {' -> '.join(op_names)}")
+        prefix = f"prermsnorm -> " if pre_op == 6 else ""
+        print(f"[dist-gen] stages: {prefix}{' -> '.join(op_names)}")
         any_D = any(k in (1, 3, 4, 5) for k in post_ops)
         any_gamma = any(k == 6 for k in post_ops)
 
         A = rng.random((M, K), dtype=np.float32)
         Bs = [rng.random((M, M), dtype=np.float32) for _ in range(num_stages)]
+        # Pre-norm gamma (length N), used only if pre_op == 6.
+        pre_gamma = rng.random((M,), dtype=np.float32) if pre_op == 6 else None
         # D per stage if the kind takes one, else a zero slab (the
         # device-side apply_post_op ignores it anyway).
         Ds = [(rng.random((M, M), dtype=np.float32)
@@ -209,10 +213,22 @@ def main() -> int:
                 rt.h2d("D", D_all, P, P, num_stages * Mt * Nt, x=Cb, y=Rb)
             if any_gamma:
                 rt.h2d("gamma", gamma_all, P, P, num_stages * Nt, x=Cb, y=Rb)
+            if pre_op == 6:
+                # Pre-norm gamma — length-N vector sliced by column
+                # across the block (same layout as a single-stage rmsnorm
+                # gamma; cf. the one-stage path above).
+                g_blocks = np.zeros((P, P, Nt), dtype=np.float32)
+                for px in range(P):
+                    for py in range(P):
+                        g_blocks[py, px] = pre_gamma[px * Nt:(px + 1) * Nt]
+                rt.h2d("pre_gamma", g_blocks, P, P, Nt, x=Cb, y=Rb)
             rt.launch(m["launch"])
             flat = rt.d2h("C", P, P, Mt * Nt, dtype=np.float32, x=Cb, y=Rb)
         Y = from_cliff(flat, P, P, Mt * Nt, M, N)
-        Y_ref = A
+        if pre_op == 6:
+            Y_ref = rmsnorm_ref(A, pre_gamma)
+        else:
+            Y_ref = A
         for k in range(num_stages):
             kind = op_names[k]
             C_stage = Y_ref @ Bs[k]

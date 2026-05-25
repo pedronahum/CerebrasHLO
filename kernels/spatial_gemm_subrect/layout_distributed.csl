@@ -37,6 +37,9 @@ param chain_mode: u16 = 0;
 // Optional pre-scale folded into the softmax post-op (= 1 / sqrt(d) for
 // scaled-dot-product attention; default 1.0 for plain softmax).
 param softmax_scale: f32 = 1.0;
+// Optional pre-op kind run once on A_tile before stage 0's SUMMA.
+// 0 = none (default), 6 = rmsnorm (transformer pre-norm).
+param pre_op_kind: u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -76,6 +79,7 @@ layout {
         .num_stages = num_stages,
         .chain_mode = chain_mode,
         .softmax_scale = softmax_scale,
+        .pre_op_kind = pre_op_kind,
       });
     }
   }
@@ -103,5 +107,8 @@ layout {
   // Slice-3 rmsnorm post-op uses a host-loaded length-N gamma vector,
   // sliced by column across the block (each PE owns Nt slots).
   @export_name("gamma", [*]f32, true);
+  // Pre-norm gamma — length-N vector, sliced by column across the
+  // block. Only used when pre_op_kind == 6 (rmsnorm).
+  @export_name("pre_gamma", [*]f32, true);
   @export_name("main", fn()void);
 }
