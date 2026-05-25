@@ -58,6 +58,14 @@ param Kt_12: i16 = Kt; param Nt_12: i16 = Nt;
 param Kt_13: i16 = Kt; param Nt_13: i16 = Nt;
 param Kt_14: i16 = Kt; param Nt_14: i16 = Nt;
 param Kt_15: i16 = Kt; param Nt_15: i16 = Nt;
+param Kt_16: i16 = Kt; param Nt_16: i16 = Nt;
+param Kt_17: i16 = Kt; param Nt_17: i16 = Nt;
+param Kt_18: i16 = Kt; param Nt_18: i16 = Nt;
+param Kt_19: i16 = Kt; param Nt_19: i16 = Nt;
+param Kt_20: i16 = Kt; param Nt_20: i16 = Nt;
+param Kt_21: i16 = Kt; param Nt_21: i16 = Nt;
+param Kt_22: i16 = Kt; param Nt_22: i16 = Nt;
+param Kt_23: i16 = Kt; param Nt_23: i16 = Nt;
 
 // Compile-time upper bounds for buffer sizing. Default to Kt/Nt for
 // square chains (no buffer growth). For non-square multi-stage the
@@ -121,6 +129,14 @@ param post_op_12: u16 = 1;
 param post_op_13: u16 = 1;
 param post_op_14: u16 = 1;
 param post_op_15: u16 = 1;
+param post_op_16: u16 = 1;
+param post_op_17: u16 = 1;
+param post_op_18: u16 = 1;
+param post_op_19: u16 = 1;
+param post_op_20: u16 = 1;
+param post_op_21: u16 = 1;
+param post_op_22: u16 = 1;
+param post_op_23: u16 = 1;
 
 // Per-stage kind selector:
 //   0 (gemm, default) — stage runs a SUMMA + the matching post_op.
@@ -147,6 +163,14 @@ param stage_kind_12: u16 = 0;
 param stage_kind_13: u16 = 0;
 param stage_kind_14: u16 = 0;
 param stage_kind_15: u16 = 0;
+param stage_kind_16: u16 = 0;
+param stage_kind_17: u16 = 0;
+param stage_kind_18: u16 = 0;
+param stage_kind_19: u16 = 0;
+param stage_kind_20: u16 = 0;
+param stage_kind_21: u16 = 0;
+param stage_kind_22: u16 = 0;
+param stage_kind_23: u16 = 0;
 
 // Optional pre-op that runs ONCE before stage 0's SUMMA, applied
 // in place to A_tile. 0 = none (default), 6 = rmsnorm (transformer
@@ -369,7 +393,15 @@ fn cur_Kt() i16 {
   if (current_stage == @as(u16, 12)) return Kt_12;
   if (current_stage == @as(u16, 13)) return Kt_13;
   if (current_stage == @as(u16, 14)) return Kt_14;
-  return Kt_15;
+  if (current_stage == @as(u16, 15)) return Kt_15;
+  if (current_stage == @as(u16, 16)) return Kt_16;
+  if (current_stage == @as(u16, 17)) return Kt_17;
+  if (current_stage == @as(u16, 18)) return Kt_18;
+  if (current_stage == @as(u16, 19)) return Kt_19;
+  if (current_stage == @as(u16, 20)) return Kt_20;
+  if (current_stage == @as(u16, 21)) return Kt_21;
+  if (current_stage == @as(u16, 22)) return Kt_22;
+  return Kt_23;
 }
 fn cur_Nt() i16 {
   if (current_stage == @as(u16, 0))  return Nt_0;
@@ -387,7 +419,15 @@ fn cur_Nt() i16 {
   if (current_stage == @as(u16, 12)) return Nt_12;
   if (current_stage == @as(u16, 13)) return Nt_13;
   if (current_stage == @as(u16, 14)) return Nt_14;
-  return Nt_15;
+  if (current_stage == @as(u16, 15)) return Nt_15;
+  if (current_stage == @as(u16, 16)) return Nt_16;
+  if (current_stage == @as(u16, 17)) return Nt_17;
+  if (current_stage == @as(u16, 18)) return Nt_18;
+  if (current_stage == @as(u16, 19)) return Nt_19;
+  if (current_stage == @as(u16, 20)) return Nt_20;
+  if (current_stage == @as(u16, 21)) return Nt_21;
+  if (current_stage == @as(u16, 22)) return Nt_22;
+  return Nt_23;
 }
 
 // Per-stage B / D extents in f32 slots (bf16 mode they're the packed
@@ -563,7 +603,15 @@ fn stage_kind_for(s: u16) u16 {
   if (s == @as(u16, 12)) return stage_kind_12;
   if (s == @as(u16, 13)) return stage_kind_13;
   if (s == @as(u16, 14)) return stage_kind_14;
-  return stage_kind_15;
+  if (s == @as(u16, 15)) return stage_kind_15;
+  if (s == @as(u16, 16)) return stage_kind_16;
+  if (s == @as(u16, 17)) return stage_kind_17;
+  if (s == @as(u16, 18)) return stage_kind_18;
+  if (s == @as(u16, 19)) return stage_kind_19;
+  if (s == @as(u16, 20)) return stage_kind_20;
+  if (s == @as(u16, 21)) return stage_kind_21;
+  if (s == @as(u16, 22)) return stage_kind_22;
+  return stage_kind_23;
 }
 
 // Current stage's post-op kind. CSL doesn't take array params here, so
@@ -584,7 +632,15 @@ fn current_post_op() u16 {
   if (current_stage == @as(u16, 12)) return post_op_12;
   if (current_stage == @as(u16, 13)) return post_op_13;
   if (current_stage == @as(u16, 14)) return post_op_14;
-  return post_op_15;
+  if (current_stage == @as(u16, 15)) return post_op_15;
+  if (current_stage == @as(u16, 16)) return post_op_16;
+  if (current_stage == @as(u16, 17)) return post_op_17;
+  if (current_stage == @as(u16, 18)) return post_op_18;
+  if (current_stage == @as(u16, 19)) return post_op_19;
+  if (current_stage == @as(u16, 20)) return post_op_20;
+  if (current_stage == @as(u16, 21)) return post_op_21;
+  if (current_stage == @as(u16, 22)) return post_op_22;
+  return post_op_23;
 }
 
 fn summa_main() void {

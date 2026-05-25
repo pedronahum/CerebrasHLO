@@ -274,3 +274,7 @@ examples/p2_ffn_nonsq/*.fabric.mlir
 # megatron slice-3 derived artifacts
 examples/p2_megatron/megatron_ffn_slice3.fabric.mlir
 examples/p2_megatron/csl_slice3/
+
+# 3-layer transformer (slice-3 24-stage cap demo) generated artifacts
+examples/p2_three_layer_block/csl*/
+examples/p2_three_layer_block/*.fabric.mlir

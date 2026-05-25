@@ -230,6 +230,32 @@ running `B_off` / `D_off` offsets advancing by `cur_B_LEN_packed()`
 | `ffn_nonsq_bf16` | same | 904,031 | bf16+A+C+Bbuf |
 | `megatron_ffn_slice3` | same (gelu+passthrough) | 728,685 | f32 — REAL XERN dump |
 
+### 3-layer pre-norm transformer in one dispatch
+
+The chain cap is now 24 (up from 16). The full 3-layer transformer
+fits as a SINGLE slice-3 dispatch with 17 chain stages + 1 leading
+pre-norm prefix — see `examples/p2_three_layer_block`. f32 mode
+overflows per-PE SRAM at this stage count (B_all + D_all alone = 34
+KB at M=64 P=4); bf16+A+C+Bbuf halves it and fits.
+
+| Layers | Stages | Cycles | Storage |
+|---:|---:|---:|---|
+| 1 | 5  | 558,660  | bf16+A+C+Bbuf |
+| 2 | 11 | 1,089,615 | bf16+A+C+Bbuf |
+| 3 | 17 | 1,622,318 | bf16+A+C+Bbuf |
+
+Depth scales nearly linearly: 2L ≈ 1.95× 1L, 3L ≈ 2.91× 1L (= 97%
+of perfect linear scaling). Each additional layer costs roughly the
+same — the per-stage SUMMA + post-op cost dominates and the inter-
+layer urmsnorm boundary is cheap (the residual stays cliff-sharded
+across layers).
+
+This is the deepest single-dispatch transformer we've benchmarked.
+The bf16 storage path is what unlocks it — f32 mode hits the per-PE
+SRAM ceiling well before 17 stages.
+
+---
+
 `megatron_ffn_slice3` is the real `examples/14_megatron_tp.xern` dump
 (`xernc lower --stop-after=manual-computation` output, plumbed through
 `--xern-to-fabric` + `--prefer-distributed`). It's the FFN above but

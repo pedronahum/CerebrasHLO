@@ -35,6 +35,14 @@ param Kt_12: u16 = Kt; param Nt_12: u16 = Nt;
 param Kt_13: u16 = Kt; param Nt_13: u16 = Nt;
 param Kt_14: u16 = Kt; param Nt_14: u16 = Nt;
 param Kt_15: u16 = Kt; param Nt_15: u16 = Nt;
+param Kt_16: u16 = Kt; param Nt_16: u16 = Nt;
+param Kt_17: u16 = Kt; param Nt_17: u16 = Nt;
+param Kt_18: u16 = Kt; param Nt_18: u16 = Nt;
+param Kt_19: u16 = Kt; param Nt_19: u16 = Nt;
+param Kt_20: u16 = Kt; param Nt_20: u16 = Nt;
+param Kt_21: u16 = Kt; param Nt_21: u16 = Nt;
+param Kt_22: u16 = Kt; param Nt_22: u16 = Nt;
+param Kt_23: u16 = Kt; param Nt_23: u16 = Nt;
 param Kt_max: u16 = Kt;
 param Nt_max: u16 = Nt;
 // Largest per-stage Kt_<i> * Nt_<i> — drives B_curr / B_buffer
@@ -61,6 +69,14 @@ param post_op_12: u16 = 1;
 param post_op_13: u16 = 1;
 param post_op_14: u16 = 1;
 param post_op_15: u16 = 1;
+param post_op_16: u16 = 1;
+param post_op_17: u16 = 1;
+param post_op_18: u16 = 1;
+param post_op_19: u16 = 1;
+param post_op_20: u16 = 1;
+param post_op_21: u16 = 1;
+param post_op_22: u16 = 1;
+param post_op_23: u16 = 1;
 // Per-stage kind selector: 0 = gemm + post_op, 1 = unary mid-chain.
 param stage_kind_0:  u16 = 0;
 param stage_kind_1:  u16 = 0;
@@ -78,6 +94,14 @@ param stage_kind_12: u16 = 0;
 param stage_kind_13: u16 = 0;
 param stage_kind_14: u16 = 0;
 param stage_kind_15: u16 = 0;
+param stage_kind_16: u16 = 0;
+param stage_kind_17: u16 = 0;
+param stage_kind_18: u16 = 0;
+param stage_kind_19: u16 = 0;
+param stage_kind_20: u16 = 0;
+param stage_kind_21: u16 = 0;
+param stage_kind_22: u16 = 0;
+param stage_kind_23: u16 = 0;
 // Number of SUMMA + post-op stages run sequentially in place. Default 1
 // preserves the single-stage MVP behaviour.
 param num_stages: u16 = 1;
@@ -146,6 +170,14 @@ layout {
         .Kt_13 = Kt_13, .Nt_13 = Nt_13,
         .Kt_14 = Kt_14, .Nt_14 = Nt_14,
         .Kt_15 = Kt_15, .Nt_15 = Nt_15,
+        .Kt_16 = Kt_16, .Nt_16 = Nt_16,
+        .Kt_17 = Kt_17, .Nt_17 = Nt_17,
+        .Kt_18 = Kt_18, .Nt_18 = Nt_18,
+        .Kt_19 = Kt_19, .Nt_19 = Nt_19,
+        .Kt_20 = Kt_20, .Nt_20 = Nt_20,
+        .Kt_21 = Kt_21, .Nt_21 = Nt_21,
+        .Kt_22 = Kt_22, .Nt_22 = Nt_22,
+        .Kt_23 = Kt_23, .Nt_23 = Nt_23,
         .Kt_max = Kt_max, .Nt_max = Nt_max,
         .B_CURR_LEN = B_CURR_LEN,
         .B_ALL_LEN = B_ALL_LEN, .D_ALL_LEN = D_ALL_LEN,
@@ -165,6 +197,14 @@ layout {
         .post_op_13 = post_op_13,
         .post_op_14 = post_op_14,
         .post_op_15 = post_op_15,
+        .post_op_16 = post_op_16,
+        .post_op_17 = post_op_17,
+        .post_op_18 = post_op_18,
+        .post_op_19 = post_op_19,
+        .post_op_20 = post_op_20,
+        .post_op_21 = post_op_21,
+        .post_op_22 = post_op_22,
+        .post_op_23 = post_op_23,
         .stage_kind_0 = stage_kind_0,
         .stage_kind_1 = stage_kind_1,
         .stage_kind_2 = stage_kind_2,
@@ -181,6 +221,14 @@ layout {
         .stage_kind_13 = stage_kind_13,
         .stage_kind_14 = stage_kind_14,
         .stage_kind_15 = stage_kind_15,
+        .stage_kind_16 = stage_kind_16,
+        .stage_kind_17 = stage_kind_17,
+        .stage_kind_18 = stage_kind_18,
+        .stage_kind_19 = stage_kind_19,
+        .stage_kind_20 = stage_kind_20,
+        .stage_kind_21 = stage_kind_21,
+        .stage_kind_22 = stage_kind_22,
+        .stage_kind_23 = stage_kind_23,
         .num_stages = num_stages,
         .chain_mode = chain_mode,
         .softmax_scale_q10 = softmax_scale_q10,
