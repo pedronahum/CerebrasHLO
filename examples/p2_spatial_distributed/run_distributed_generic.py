@@ -43,13 +43,22 @@ def apply_op(kind: str, C: np.ndarray, D: np.ndarray) -> np.ndarray:
     raise ValueError(f"unknown op kind {kind!r}")
 
 
+def rmsnorm_ref(C, gamma, eps=1e-5):
+    """C: [M, N]; gamma: [N]. Row-wise RMSNorm: y[r, j] = C[r, j] *
+    gamma[j] / sqrt(mean(C[r, :]^2) + eps)."""
+    sum_sq = (C * C).sum(axis=1, keepdims=True)
+    inv_rms = 1.0 / np.sqrt(sum_sq / C.shape[1] + eps)
+    return C * inv_rms * gamma[None, :]
+
+
 # Single-stage references — kept for backward compat with the 1-stage runner.
 REF = {
-    "spatial_distributed_add":  lambda A, B, D: apply_op("add", A @ B, D),
-    "spatial_distributed_gelu": lambda A, B, _D: apply_op("gelu", A @ B, None),
-    "spatial_distributed_mul":  lambda A, B, D: apply_op("mul", A @ B, D),
-    "spatial_distributed_sub":  lambda A, B, D: apply_op("sub", A @ B, D),
-    "spatial_distributed_div":  lambda A, B, D: apply_op("div", A @ B, D),
+    "spatial_distributed_add":      lambda A, B, D: apply_op("add", A @ B, D),
+    "spatial_distributed_gelu":     lambda A, B, _D: apply_op("gelu", A @ B, None),
+    "spatial_distributed_mul":      lambda A, B, D: apply_op("mul", A @ B, D),
+    "spatial_distributed_sub":      lambda A, B, D: apply_op("sub", A @ B, D),
+    "spatial_distributed_div":      lambda A, B, D: apply_op("div", A @ B, D),
+    "spatial_distributed_rmsnorm":  lambda A, B, G: rmsnorm_ref(A @ B, G),
 }
 
 
@@ -85,20 +94,35 @@ def main() -> int:
         A = rng.random((M, K), dtype=np.float32)
         B = rng.random((K, N), dtype=np.float32)
         D = rng.random((M, N), dtype=np.float32)
+        gamma = rng.random((N,), dtype=np.float32)
         by_dev = {ent["device_name"]: ent for ent in m["inputs"]}
         has_D = "D" in by_dev
+        has_gamma = "gamma" in by_dev
         with CerebrasRuntime(args.artifact) as rt:
             rt.h2d("A", to_cliff(A, P, P), P, P, Mt * Kt, x=Cb, y=Rb)
             rt.h2d("B", to_cliff(B, P, P), P, P, Kt * Nt, x=Cb, y=Rb)
             if has_D:
                 rt.h2d("D", to_cliff(D, P, P), P, P, Mt * Nt, x=Cb, y=Rb)
+            if has_gamma:
+                # Gamma is length N, sliced by column across the block.
+                # PE (px, py) needs gamma[px*Nt:(px+1)*Nt] in its Nt slot.
+                # Replicate across rows: build a (P, P, Nt) array.
+                g_blocks = np.zeros((P, P, Nt), dtype=np.float32)
+                for px in range(P):
+                    for py in range(P):
+                        g_blocks[py, px] = gamma[px * Nt:(px + 1) * Nt]
+                rt.h2d("gamma", g_blocks, P, P, Nt, x=Cb, y=Rb)
             rt.launch(m["launch"])
             flat = rt.d2h("C", P, P, Mt * Nt, dtype=np.float32, x=Cb, y=Rb)
         Y = from_cliff(flat, P, P, Mt * Nt, M, N)
         if kernel not in REF:
             print(f"[dist-gen] no reference for kernel {kernel}")
             return 1
-        Y_ref = REF[kernel](A, B, D)
+        # Select reference operand based on the kernel.
+        if kernel == "spatial_distributed_rmsnorm":
+            Y_ref = REF[kernel](A, B, gamma)
+        else:
+            Y_ref = REF[kernel](A, B, D)
     else:
         # Multi-stage chained-distributed. Kernel name is
         # "spatial_distributed_chain_<kind>"; all stages share <kind>.

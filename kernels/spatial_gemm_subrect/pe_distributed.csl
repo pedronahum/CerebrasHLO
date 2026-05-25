@@ -40,6 +40,11 @@ const EXIT:            local_task_id = @get_local_task_id(12);
 const compute_task_id: local_task_id = @get_local_task_id(13);
 const x_task_id:       local_task_id = @get_local_task_id(14);
 const y_task_id:       local_task_id = @get_local_task_id(15);
+// Slice-3 rmsnorm (post_op == 6): one task fires after each step of the
+// P-step mpi_x.broadcast reduction. The same id is reused across all
+// P steps; the task body counts `rms_step` and either re-fires the
+// broadcast or moves on to the per-row scale.
+const rms_bcast_done_id: local_task_id = @get_local_task_id(16);
 
 const mpi_x = @import_module("./my_broadcast.csl", .{
     .dim_params  = c2d_params.x,
@@ -76,10 +81,25 @@ var D_all = @zeros([num_stages * D_LEN]f32);
 var A_buffer = @zeros([Mt*Kt]f32);
 var B_buffer = @zeros([Kt*Nt]f32);
 
-var ptr_A   : [*]f32 = &A_tile;
-var ptr_C   : [*]f32 = &C_tile;
-var ptr_B   : [*]f32 = &B_all;
-var ptr_D   : [*]f32 = &D_all;
+// Slice-3 rmsnorm (post_op == 6) workspace. Each PE owns Nt slots of the
+// length-N gamma (column-cliff slice: gamma_local[j] is gamma[px*Nt + j]).
+// my_partial holds Mt partial sum_sq per row; rms_bcast_buf is the
+// rotating broadcast slab (Mt f32 per step); full_sum accumulates the
+// P partials. N_VAL = P*Nt = total column count of the chain. rmsnorm is
+// only wired for num_stages == 1; multi-stage rmsnorm chains fall back
+// to slice 2b.3 via the emitter dispatch.
+var gamma_local   = @zeros([Nt]f32);
+var my_partial    = @zeros([Mt]f32);
+var rms_bcast_buf = @zeros([Mt]f32);
+var full_sum      = @zeros([Mt]f32);
+var rms_step: u16 = 0;
+const RMS_EPS: f32 = 1.0e-5;
+
+var ptr_A     : [*]f32 = &A_tile;
+var ptr_C     : [*]f32 = &C_tile;
+var ptr_B     : [*]f32 = &B_all;
+var ptr_D     : [*]f32 = &D_all;
+var ptr_gamma : [*]f32 = &gamma_local;
 
 var px: u16;
 var py: u16;
@@ -195,7 +215,77 @@ fn advance_stage() void {
   summa_main();
 }
 
+// Slice-3 rmsnorm async chain. The per-row sum_sq spans P slabs across
+// one block row, so we need an in-block reduction along the x (column)
+// axis. mpi_x.broadcast is async-with-callback; we chain P invocations:
+// step k has root=k broadcasting its local partial into rms_bcast_buf,
+// every PE then `@fadds` it into full_sum. After P steps, full_sum
+// holds the per-row sum_sq totals.
+
+fn finish_rmsnorm() void {
+  const N_VAL: u16 = @as(u16, P) * @as(u16, Nt);
+  const N_f:   f32 = @as(f32, N_VAL);
+  for (@range(u16, @as(u16, Mt))) |r| {
+    const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
+    for (@range(u16, @as(u16, Nt))) |j| {
+      const idx: u16 = j * @as(u16, Mt) + r;
+      C_tile[idx] = C_tile[idx] * inv_rms * gamma_local[j];
+    }
+  }
+  // rmsnorm is single-stage-only in slice 3 today (the emitter falls
+  // back to slice 2b.3 for multi-stage rmsnorm chains), so just unblock.
+  sys_mod.unblock_cmd_stream();
+}
+
+fn rms_advance() void {
+  // Root for this step pre-loads its my_partial into rms_bcast_buf.
+  // Receivers don't touch rms_bcast_buf — the broadcast overwrites it.
+  if (mpi_x.pe_id == rms_step) {
+    const src = @get_dsd(mem1d_dsd, .{ .base_address = &my_partial,
+                                       .extent = @as(i16, Mt) });
+    const dst = @get_dsd(mem1d_dsd, .{ .base_address = &rms_bcast_buf,
+                                       .extent = @as(i16, Mt) });
+    @fmovs(dst, src);
+  }
+  mpi_x.broadcast(rms_step, @ptrcast([*]u32, &rms_bcast_buf),
+                  @as(u16, Mt), rms_bcast_done_id);
+}
+
+task rms_bcast_done() void {
+  // Accumulate this step's contribution into full_sum.
+  const a = @get_dsd(mem1d_dsd, .{ .base_address = &full_sum,
+                                   .extent = @as(i16, Mt) });
+  const b = @get_dsd(mem1d_dsd, .{ .base_address = &rms_bcast_buf,
+                                   .extent = @as(i16, Mt) });
+  @fadds(a, a, b);
+  rms_step += 1;
+  if (rms_step < P) {
+    rms_advance();
+  } else {
+    finish_rmsnorm();
+  }
+}
+
+fn rmsnorm_start() void {
+  // Local partial sum_sq per row (sum across this PE's Nt columns).
+  for (@range(u16, @as(u16, Mt))) |r| {
+    var s: f32 = 0.0;
+    for (@range(u16, @as(u16, Nt))) |j| {
+      const x: f32 = C_tile[j * @as(u16, Mt) + r];
+      s += x * x;
+    }
+    my_partial[r] = s;
+    full_sum[r]   = 0.0;
+  }
+  rms_step = 0;
+  rms_advance();
+}
+
 task f_exit() void {
+  if (post_op == 6) {
+    rmsnorm_start();  // async — finish_rmsnorm() unblocks the host
+    return;
+  }
   apply_post_op();
   if (current_stage < num_stages - @as(u16, 1)) {
     advance_stage();
@@ -209,10 +299,12 @@ comptime {
   @bind_local_task(compute, compute_task_id);
   @bind_local_task(x_done, x_task_id);
   @bind_local_task(y_done, y_task_id);
+  @bind_local_task(rms_bcast_done, rms_bcast_done_id);
   @block(compute_task_id);
-  @export_symbol(ptr_A, "A");
-  @export_symbol(ptr_B, "B");
-  @export_symbol(ptr_C, "C");
-  @export_symbol(ptr_D, "D");
+  @export_symbol(ptr_A,     "A");
+  @export_symbol(ptr_B,     "B");
+  @export_symbol(ptr_C,     "C");
+  @export_symbol(ptr_D,     "D");
+  @export_symbol(ptr_gamma, "gamma");
   @export_symbol(main);
 }

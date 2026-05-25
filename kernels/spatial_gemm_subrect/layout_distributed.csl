@@ -74,5 +74,8 @@ layout {
   @export_name("B", [*]f32, true);
   @export_name("C", [*]f32, true);
   @export_name("D", [*]f32, true);
+  // Slice-3 rmsnorm post-op uses a host-loaded length-N gamma vector,
+  // sliced by column across the block (each PE owns Nt slots).
+  @export_name("gamma", [*]f32, true);
   @export_name("main", fn()void);
 }

@@ -36,6 +36,7 @@ static llvm::cl::opt<bool> PreferDistributed(
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 using namespace mlir;
@@ -2277,9 +2278,10 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
     gemmRect.emitOpError("composed spatial distributed: malformed pattern");
     return failure();
   }
-  // Five of the six slice-2d consumer kinds are wired in
-  // pe_distributed.csl: add (1), gelu (2), mul (3), sub (4), div (5).
-  // rmsnorm (6) needs an in-block per-row reduction and is queued.
+  // All six slice-2d consumer kinds wired in pe_distributed.csl:
+  // add (1), gelu (2), mul (3), sub (4), div (5), rmsnorm (6).
+  // rmsnorm uses a P-step mpi_x.broadcast loop for the per-row sum_sq
+  // reduction, plus a host-loaded length-N gamma sliced by column.
   StringRef opCallee = opK.getCallee();
   unsigned postOp;
   if (opCallee == "add" && opDists.size() == 1) postOp = 1;
@@ -2287,11 +2289,11 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
   else if (opCallee == "mul" && opDists.size() == 1) postOp = 3;
   else if (opCallee == "sub" && opDists.size() == 1) postOp = 4;
   else if (opCallee == "div" && opDists.size() == 1) postOp = 5;
+  else if (opCallee == "rmsnorm" && opDists.size() == 1) postOp = 6;
   else {
-    opK.emitOpError("composed spatial distributed: rmsnorm not yet wired "
-                    "in pe_distributed.csl (got ")
-        << opCallee << " with " << opDists.size() << " dist(s) — falls "
-        << "through to slice 2d)";
+    opK.emitOpError("composed spatial distributed: unsupported consumer "
+                    "(got ") << opCallee << " with " << opDists.size()
+        << " dist(s))";
     return failure();
   }
 
@@ -2364,7 +2366,15 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
        << "    { \"name\": \"" << gemmB << "\", \"shape\": [" << K_dim << ", "
        << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
        << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
-    if (postOp != 2) {  // every kind except gelu takes a host D operand
+    if (postOp == 6) {
+      // rmsnorm: host operand is a length-N gamma, sliced by column
+      // (each PE owns Nt slots). The runtime cliff-distribute lays out
+      // a 1xN matrix into a P-column grid; "tiling": "cliff_gamma"
+      // tells the host runner to send a length-N vector instead of M*N.
+      os << ",\n    { \"name\": \"" << opD << "\", \"shape\": [" << N
+         << "], \"dtype\": \"f32\", \"device_name\": \"gamma\", \"pe\": ["
+         << Cb << ", " << Rb << "], \"tiling\": \"cliff_gamma\" }";
+    } else if (postOp != 2) {  // add/mul/sub/div: M*N host D operand
       os << ",\n    { \"name\": \"" << opD << "\", \"shape\": [" << M << ", "
          << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
          << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
@@ -4127,10 +4137,19 @@ void emitReduceComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 /// activation: O = act(X), elementwise — the parametrised `xern.unary`
 /// kernel. CSL <math> has `sig` and `invsqrt_f32` but no `exp`/`tanh`, so
 /// those use the sigmoid identities exp(z)=1/sig(-z)-1, tanh(z)=2·sig(2z)-1.
+/// `scalar` is the baked constant for scalar_* kinds (ignored otherwise).
 void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
-                        StringRef O, StringRef kind, StringRef count) {
+                        StringRef O, StringRef kind, StringRef count,
+                        float scalar = 0.0f) {
   // the per-element expression for `kind`, in terms of `x`.
   std::string expr;
+  auto fmt = [&](float f) {
+    std::string s;
+    llvm::raw_string_ostream o(s);
+    o << llvm::format("%.9e", f);
+    o.flush();
+    return s;
+  };
   if (kind == "relu")
     expr = "if (x > 0.0) x else 0.0";
   else if (kind == "silu" || kind == "swish")
@@ -4149,7 +4168,20 @@ void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
     expr = "math.invsqrt_f32(x)";
   else if (kind == "sign")
     expr = "if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0";
-  else // sqrt — 1/rsqrt(x); rsqrt(0)=+inf so sqrt(0)=0 falls out cleanly
+  else if (kind == "sqrt")
+    expr = "1.0 / math.invsqrt_f32(x)";
+  // scalar_* kinds — bake the constant into the expression.
+  else if (kind == "scalar_add")     expr = "x + " + fmt(scalar);
+  else if (kind == "scalar_mul")     expr = "x * " + fmt(scalar);
+  else if (kind == "scalar_sub_rhs") expr = "x - " + fmt(scalar);
+  else if (kind == "scalar_sub_lhs") expr = fmt(scalar) + " - x";
+  else if (kind == "scalar_div_rhs") expr = "x / " + fmt(scalar);
+  else if (kind == "scalar_div_lhs") expr = fmt(scalar) + " / x";
+  else if (kind == "scalar_max")
+    expr = "if (x > " + fmt(scalar) + ") x else " + fmt(scalar);
+  else if (kind == "scalar_min")
+    expr = "if (x < " + fmt(scalar) + ") x else " + fmt(scalar);
+  else // fall through: 1/rsqrt(x); rsqrt(0)=+inf so sqrt(0)=0 falls out cleanly
     expr = "1.0 / math.invsqrt_f32(x)";
   os << "// stage body: " << kind << " — " << O << " = " << kind << "(" << X
      << ")  elementwise\n"
@@ -6177,6 +6209,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<int64_t> outRows(n), outCols(n), gemmK(n, 0), attnTk(n, 0);
   SmallVector<int64_t> inElems(n, 0); // operand-0 element count (@broadcast)
   SmallVector<std::string> actKind(n); // op_kind of an @activation kernel
+  SmallVector<float> actScalar(n, 0.0f); // scalar_val for scalar_* op_kinds
   SmallVector<SmallVector<int64_t>> sliceWin(n); // {r0,rs,c0,cs,inCols}
   SmallVector<int64_t> concatAx(n, 0);           // @concat join axis
   SmallVector<SmallVector<int64_t>> transPerm(n), transInShape(n); // @transpose
@@ -6259,6 +6292,15 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         return failure();
       }
       actKind[i] = k.getValue().str();
+      if (StringRef(actKind[i]).starts_with("scalar_")) {
+        auto sv = Ks[i]->getAttrOfType<FloatAttr>("scalar_val");
+        if (!sv) {
+          Ks[i].emitOpError("@activation op_kind '" + actKind[i] +
+                            "' requires a `scalar_val` float attribute");
+          return failure();
+        }
+        actScalar[i] = (float)sv.getValueAsDouble();
+      }
     }
     if (callee == "slice") {
       auto w = Ks[i]->getAttrOfType<DenseI64ArrayAttr>("slice_window");
@@ -6665,7 +6707,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                                outRows[i] * outCols[i], bcastMode[i]);
       else if (callee == "activation")
         emitUnaryComputeFn(os, fn, op0[i], "Cout", actKind[i],
-                           std::to_string(outRows[i] * outCols[i]));
+                           std::to_string(outRows[i] * outCols[i]),
+                           actScalar[i]);
       else if (callee == "rope")
         emitRopeComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
                           std::to_string(outRows[i]),
@@ -7573,7 +7616,10 @@ FailureOr<EmitResult> emitEwiseSingle(ProgramOp program,
 
 struct UnarySpec {
   std::string op;        // "gelu" | "softmax" | "activation"
-  std::string actKind;   // when op == "activation": "relu" | "sigmoid" | "tanh" | "silu"
+  std::string actKind;   // when op == "activation": "relu" | "sigmoid" | "tanh" |
+                         //   "silu" | "exp" | "neg" | "sqrt" | "rsqrt" |
+                         //   "scalar_{add,mul,sub_rhs,sub_lhs,div_rhs,div_lhs,max,min}"
+  std::optional<float> scalarVal;  // for scalar_* kinds
   Tensor x, y;
   std::vector<int64_t> shape;
   std::string kernelLoc;
@@ -7606,15 +7652,28 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
     spec.actKind = k.getValue().str();
     static constexpr StringRef kSupported[] = {
         "relu", "sigmoid", "tanh", "silu",
-        "exp", "neg", "sqrt", "rsqrt"};
+        "exp", "neg", "sqrt", "rsqrt",
+        "scalar_add", "scalar_mul", "scalar_max", "scalar_min",
+        "scalar_sub_rhs", "scalar_sub_lhs",
+        "scalar_div_rhs", "scalar_div_lhs"};
     bool ok = false;
     for (StringRef s : kSupported) if (s == spec.actKind) { ok = true; break; }
     if (!ok) {
       kernel.emitOpError(
           "@activation op_kind '" + spec.actKind + "' not supported "
-          "in single-PE mode (relu | sigmoid | tanh | silu | exp | "
-          "neg | sqrt | rsqrt)");
+          "in single-PE mode");
       return failure();
+    }
+    // Scalar binops need the value baked in via `scalar_val`.
+    if (StringRef(spec.actKind).starts_with("scalar_")) {
+      auto sv = kernel->getAttrOfType<FloatAttr>("scalar_val");
+      if (!sv) {
+        kernel.emitOpError(
+            "@activation op_kind '" + spec.actKind + "' requires a "
+            "`scalar_val` float attribute");
+        return failure();
+      }
+      spec.scalarVal = (float)sv.getValueAsDouble();
     }
   }
   // @softmax operates row-wise so it needs a 2-D operand; @gelu and
@@ -7724,8 +7783,34 @@ std::string buildPeUnaryCsl(const UnarySpec &spec,
       os << "    " << Y << "[i] = -xv;\n";
     } else if (spec.actKind == "sqrt") {
       os << "    " << Y << "[i] = math_lib.sqrt_f32(xv);\n";
-    } else { // rsqrt
+    } else if (spec.actKind == "rsqrt") {
       os << "    " << Y << "[i] = math_lib.invsqrt_f32(xv);\n";
+    } else {
+      // scalar_* kinds with a baked constant
+      float sv = *spec.scalarVal;
+      std::string c;
+      llvm::raw_string_ostream csOs(c);
+      csOs << llvm::format("%.9e", sv);
+      csOs.flush();
+      if (spec.actKind == "scalar_add") {
+        os << "    " << Y << "[i] = xv + " << c << ";\n";
+      } else if (spec.actKind == "scalar_mul") {
+        os << "    " << Y << "[i] = xv * " << c << ";\n";
+      } else if (spec.actKind == "scalar_sub_rhs") {
+        os << "    " << Y << "[i] = xv - " << c << ";\n";
+      } else if (spec.actKind == "scalar_sub_lhs") {
+        os << "    " << Y << "[i] = " << c << " - xv;\n";
+      } else if (spec.actKind == "scalar_div_rhs") {
+        os << "    " << Y << "[i] = xv / " << c << ";\n";
+      } else if (spec.actKind == "scalar_div_lhs") {
+        os << "    " << Y << "[i] = " << c << " / xv;\n";
+      } else if (spec.actKind == "scalar_max") {
+        os << "    " << Y << "[i] = if (xv > " << c
+           << ") xv else " << c << ";\n";
+      } else { // scalar_min
+        os << "    " << Y << "[i] = if (xv < " << c
+           << ") xv else " << c << ";\n";
+      }
     }
     os << "  }\n"
        << "  sys_mod.unblock_cmd_stream();\n"
@@ -7878,7 +7963,7 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         if (PreferDistributed &&
             (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
              aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
-             aK.getCallee() == "div")) {
+             aK.getCallee() == "div" || aK.getCallee() == "rmsnorm")) {
           auto r = emitComposedSpatialDistributed(program);
           if (succeeded(r)) return r;
           // Distributed emission failed (e.g., shape not square) — fall
