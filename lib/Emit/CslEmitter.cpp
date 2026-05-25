@@ -4761,6 +4761,10 @@ void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
   };
   if (kind == "relu")
     expr = "if (x > 0.0) x else 0.0";
+  else if (kind == "elu")
+    // JAX elu (alpha=1): x>0 ? x : exp(x)-1. exp(x) = 1/sig(-x) - 1,
+    // so exp(x)-1 = 1/sig(-x) - 2.
+    expr = "if (x > 0.0) x else 1.0 / math.sig(-x) - 2.0";
   else if (kind == "silu" || kind == "swish")
     expr = "x * math.sig(x)";
   else if (kind == "sigmoid" || kind == "logistic")
@@ -6807,10 +6811,20 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<SmallVector<int>> inR(n), outR(n);
   for (int j = 0; j < R; ++j)
     outR[rSrc[j]].push_back(j);
-  for (int i = 0; i < n; ++i)
+  for (int i = 0; i < n; ++i) {
+    // A kernel can reference the same incoming route from multiple
+    // operand slots (e.g. `@mul(%r, %r)` for an `x * x` rect). The
+    // route only delivers data once; counting it twice inflates the
+    // PE's `expected` arrival count and the per-PE program hangs
+    // waiting for a phantom second arrival. Dedupe by route index so
+    // the actual arrival count matches the physical routing.
     for (Value op : Ks[i].getInputs())
-      if (int j = routeOfVal(op); j >= 0)
-        inR[i].push_back(j);
+      if (int j = routeOfVal(op); j >= 0) {
+        bool dup = false;
+        for (int k : inR[i]) if (k == j) { dup = true; break; }
+        if (!dup) inR[i].push_back(j);
+      }
+  }
   for (int i = 0; i < n; ++i)
     if (inR[i].size() > 3 || outR[i].size() > 3) {
       Rects[i].emitOpError("graph composer supports at most 3 incoming and 3 "
@@ -7359,14 +7373,17 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                              std::to_string(outCols[i]));
       else if (callee == "reduce") {
         // @reduce produces (outRows*outCols) scalars (one per leading
-        // input row); the trailing extent is operand 0's cols. The output
-        // dtensor is either [R,1] (the 1-D-xern-promotion path) or the
-        // original N-D-collapsed shape; in both cases R = outRows*outCols.
+        // input row); the trailing extent is the input's last dim
+        // (rank-2: cols, rank-≥3: shape.back() after the leading axes
+        // collapse to rows). The output dtensor is either [R,1] (the
+        // 1-D-xern-promotion path) or the original N-D-collapsed shape;
+        // in both cases R = outRows*outCols.
         DTensorType a = dt(Ks[i].getInputs()[0]);
+        int64_t trail = 0;
+        if (a && !a.getShape().empty())
+          trail = a.getShape().back();
         emitReduceComputeFn(os, fn, op0[i], "Cout", redKind[i],
-                            outRows[i] * outCols[i],
-                            a && a.getShape().size() == 2 ? a.getShape()[1]
-                                                          : 0);
+                            outRows[i] * outCols[i], trail);
       }
       else if (callee == "attention")
         emitAttentionComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
@@ -8203,15 +8220,21 @@ std::string buildPeEwiseCsl(const EwiseSpec &spec,
         "memcpy_params);\n\n"
      << "const N: i16 = " << N << ";\n\n";
 
+  // Same dist feeding both operands (e.g. `x * x`) gives A == B; only
+  // declare/export the buffer once.
+  const bool sameInput = A == B;
   mark("fabric.dist", spec.a.loc, A);
   os << "var " << A << ": [N]f32;\n";
-  mark("fabric.dist", spec.b.loc, B);
-  os << "var " << B << ": [N]f32;\n";
+  if (!sameInput) {
+    mark("fabric.dist", spec.b.loc, B);
+    os << "var " << B << ": [N]f32;\n";
+  }
   mark("fabric.collect", spec.c.loc, C);
   os << "var " << C << ": [N]f32;\n\n"
-     << "var " << A << "_ptr: [*]f32 = &" << A << ";\n"
-     << "var " << B << "_ptr: [*]f32 = &" << B << ";\n"
-     << "var " << C << "_ptr: [*]f32 = &" << C << ";\n\n";
+     << "var " << A << "_ptr: [*]f32 = &" << A << ";\n";
+  if (!sameInput)
+    os << "var " << B << "_ptr: [*]f32 = &" << B << ";\n";
+  os << "var " << C << "_ptr: [*]f32 = &" << C << ";\n\n";
 
   mark("fabric.kernel", spec.kernelLoc, spec.op);
   os << "fn main() void {\n"
@@ -8231,9 +8254,10 @@ std::string buildPeEwiseCsl(const EwiseSpec &spec,
      << "  sys_mod.unblock_cmd_stream();\n"
      << "}\n\n"
      << "comptime {\n"
-     << "  @export_symbol(" << A << "_ptr, \"" << A << "\");\n"
-     << "  @export_symbol(" << B << "_ptr, \"" << B << "\");\n"
-     << "  @export_symbol(" << C << "_ptr, \"" << C << "\");\n"
+     << "  @export_symbol(" << A << "_ptr, \"" << A << "\");\n";
+  if (!sameInput)
+    os << "  @export_symbol(" << B << "_ptr, \"" << B << "\");\n";
+  os << "  @export_symbol(" << C << "_ptr, \"" << C << "\");\n"
      << "  @export_symbol(main);\n"
      << "}\n";
   os.flush();
@@ -8251,9 +8275,10 @@ std::string buildLayoutEwiseCsl(const EwiseSpec &spec) {
      << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
      << "    .memcpy_params = memcpy.get_params(0),\n"
      << "  });\n\n"
-     << "  @export_name(\"" << spec.a.name << "\", [*]f32, true);\n"
-     << "  @export_name(\"" << spec.b.name << "\", [*]f32, true);\n"
-     << "  @export_name(\"" << spec.c.name << "\", [*]f32, true);\n"
+     << "  @export_name(\"" << spec.a.name << "\", [*]f32, true);\n";
+  if (spec.a.name != spec.b.name)
+    os << "  @export_name(\"" << spec.b.name << "\", [*]f32, true);\n";
+  os << "  @export_name(\"" << spec.c.name << "\", [*]f32, true);\n"
      << "  @export_name(\"main\", fn()void);\n"
      << "}\n";
   return out;
@@ -8285,8 +8310,10 @@ std::string buildEwiseManifest(const EwiseSpec &spec) {
      << "  \"device_dtype\": \"f32\",\n"
      << "  \"inputs\": [\n";
   io(spec.a);
-  os << ",\n";
-  io(spec.b);
+  if (spec.a.name != spec.b.name) {
+    os << ",\n";
+    io(spec.b);
+  }
   os << "\n  ],\n"
      << "  \"outputs\": [\n";
   io(spec.c);
@@ -8354,7 +8381,7 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
     }
     spec.actKind = k.getValue().str();
     static constexpr StringRef kSupported[] = {
-        "relu", "sigmoid", "tanh", "silu",
+        "relu", "sigmoid", "tanh", "silu", "elu",
         "exp", "neg", "sqrt", "rsqrt",
         "scalar_add", "scalar_mul", "scalar_max", "scalar_min",
         "scalar_sub_rhs", "scalar_sub_lhs",
@@ -8702,12 +8729,23 @@ FailureOr<ShapeOpSpec> matchShapeOpSingle(ProgramOp program) {
       return failure();
     }
     s.reduceKind = k.getValue().str();
-    if (s.inShape.size() != 2 || s.outShape.size() != 1 ||
-        s.outShape[0] != s.inShape[0]) {
-      kernel.emitOpError("@reduce single-rect expects rank-2 input → "
-                         "rank-1 output (one scalar per row, reduces the "
-                         "last axis)");
+    // The kernel reduces the last axis, flattening any leading axes into
+    // rows. So [R0,R1,...,Rn-1,D] -> [R0,R1,...,Rn-1]: rank-N input with
+    // rank N-1 output, both shapes matching except for the dropped tail.
+    if (s.inShape.size() < 2 ||
+        s.outShape.size() + 1 != s.inShape.size()) {
+      kernel.emitOpError("@reduce single-rect expects rank-≥2 input with "
+                         "rank-(N-1) output (reduces the last axis; "
+                         "leading axes flatten to rows)");
       return failure();
+    }
+    for (size_t k = 0; k < s.outShape.size(); ++k) {
+      if (s.outShape[k] != s.inShape[k]) {
+        kernel.emitOpError("@reduce single-rect input/output leading "
+                           "shape mismatch (only the last axis is "
+                           "reduced)");
+        return failure();
+      }
     }
   } else if (callee == "slice") {
     auto w = kernel->getAttrOfType<DenseI64ArrayAttr>("slice_window");
@@ -8762,8 +8800,10 @@ std::string buildPeShapeOpCsl(const ShapeOpSpec &s,
   } else if (s.op == "broadcast") {
     emitBroadcastComputeFn(os, "compute", X, Y, inN, outN, s.bcastMode);
   } else if (s.op == "reduce") {
-    emitReduceComputeFn(os, "compute", X, Y, s.reduceKind,
-                        s.inShape[0], s.inShape[1]);
+    // rank-N input: collapse leading axes to rows, reduce last axis.
+    int64_t rows = 1, trail = s.inShape.back();
+    for (size_t k = 0; k + 1 < s.inShape.size(); ++k) rows *= s.inShape[k];
+    emitReduceComputeFn(os, "compute", X, Y, s.reduceKind, rows, trail);
   } else { // slice
     // emitSliceComputeFn signature varies — wire via raw window for now.
     int64_t r0 = s.sliceWindow[0], rs = s.sliceWindow[1];
