@@ -81,12 +81,14 @@ std::string locStr(Operation *op) {
   return s;
 }
 
-/// "f32", "bf16", or "" for an unsupported element type.
+/// "f32", "bf16", "i32", or "" for an unsupported element type.
 std::string hostDtypeOf(Type t) {
   if (t.isF32())
     return "f32";
   if (t.isBF16())
     return "bf16";
+  if (t.isInteger(32))
+    return "i32";
   return "";
 }
 
@@ -2702,14 +2704,26 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
 
   auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
   DTensorType a0 = dtOf(stages[0].gemmK.getInputs()[0]);
-  if (!a0 || a0.getShape().size() != 2 || a0.getShape()[0] != a0.getShape()[1]) {
-    program.emitOpError("composed spatial distributed-chain: square chain "
-                        "required (M == K == N)");
+  if (!a0 || a0.getShape().size() != 2) {
+    program.emitOpError("composed spatial distributed-chain: stage 0 A must "
+                        "be 2-D");
     return failure();
   }
+  // M is constant across the chain (the row dim never changes between
+  // stages). K_<i> and N_<i> can vary; the chain rule K_<i> == N_<i-1>
+  // is enforced below.
   int64_t M = a0.getShape()[0];
+  // Per-stage K and N (in elements, not per-PE Kt/Nt). Unary stages
+  // inherit the prior stage's shape (no SUMMA — just runs on C_tile).
+  SmallVector<int64_t, 16> stageK(N, 0), stageN(N, 0);
   for (int i = 0; i < N; ++i) {
-    if (stages[i].isUnary) continue;  // unary stages have no gemm operands
+    if (stages[i].isUnary) {
+      // Unary: shape comes from the previous stage's output.
+      int64_t prevN = (i == 0) ? a0.getShape()[1] : stageN[i - 1];
+      stageK[i] = prevN;
+      stageN[i] = prevN;
+      continue;
+    }
     DTensorType ai = dtOf(stages[i].gemmK.getInputs()[0]);
     DTensorType bi = dtOf(stages[i].gemmK.getInputs()[1]);
     DTensorType ci = dtOf(stages[i].gemmK.getOutputs()[0]);
@@ -2724,20 +2738,79 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
         return failure();
       }
     }
-    if (ai.getShape()[0] != M || ai.getShape()[1] != M ||
-        bi.getShape()[0] != M || bi.getShape()[1] != M ||
-        ci.getShape()[0] != M || ci.getShape()[1] != M) {
-      stages[i].gemmK.emitOpError("composed spatial distributed-chain MVP: "
-                                  "all dims must equal ") << M;
+    if (ai.getShape()[0] != M || ci.getShape()[0] != M) {
+      stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
+                                  "M dim must equal ") << M
+                                  << " at every stage (got "
+                                  << ai.getShape()[0] << ")";
       return failure();
     }
+    int64_t K_i = ai.getShape()[1];
+    int64_t N_i = ci.getShape()[1];
+    if (bi.getShape()[0] != K_i || bi.getShape()[1] != N_i) {
+      stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
+                                  "B shape must match (K_i, N_i)");
+      return failure();
+    }
+    // Chain rule: stage i's K equals prior stage's N (output of stage
+    // i-1 feeds stage i's A). For i == 0, K_0 = A0's K dim.
+    int64_t expectedK = (i == 0) ? a0.getShape()[1] : stageN[i - 1];
+    if (K_i != expectedK) {
+      stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
+                                  "stage chain rule broken — K_") << i
+          << " (=" << K_i << ") must equal N_" << (i - 1) << " (="
+          << expectedK << ")";
+      return failure();
+    }
+    stageK[i] = K_i;
+    stageN[i] = N_i;
   }
   if (M % P) {
     program.emitOpError("composed spatial distributed-chain: M must "
                         "divide P");
     return failure();
   }
-  int64_t Mt = M / P, Kt = M / P, Nt = M / P;
+  for (int i = 0; i < N; ++i) {
+    if (stageK[i] % P || stageN[i] % P) {
+      stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
+                                  "K and N at stage ") << i
+          << " must divide P (got K=" << stageK[i] << ", N=" << stageN[i]
+          << ")";
+      return failure();
+    }
+  }
+  // Per-stage per-PE tile dims.
+  SmallVector<int64_t, 16> stageKt(N, 0), stageNt(N, 0);
+  int64_t Kt_max = 0, Nt_max = 0;
+  int64_t B_ALL_LEN = 0, D_ALL_LEN = 0;
+  for (int i = 0; i < N; ++i) {
+    stageKt[i] = stageK[i] / P;
+    stageNt[i] = stageN[i] / P;
+    if (stageKt[i] > Kt_max) Kt_max = stageKt[i];
+    if (stageNt[i] > Nt_max) Nt_max = stageNt[i];
+    // B_all only allocates real slabs for gemm stages — unary stages
+    // skip SUMMA and don't read a B slab.
+    if (!stages[i].isUnary) {
+      B_ALL_LEN += stageKt[i] * stageNt[i];
+    }
+    // D_all carries any stage with a host operand (add/mul/sub/div).
+    // gelu / softmax / rmsnorm have none — they contribute zero slots.
+    bool hasD = !stages[i].consDists.empty();
+    if (hasD) D_ALL_LEN += static_cast<int64_t>(M / P) * stageNt[i];
+  }
+  // For the manifest's legacy Kt/Nt fields (which the host runner used
+  // to size square chains), use stage 0's values — that's what
+  // pre-existing single-(Kt,Nt) examples assume. Per-stage shapes go
+  // in the new stage_Kts / stage_Nts arrays.
+  int64_t Mt = M / P;
+  int64_t Kt = stageKt[0], Nt = stageNt[0];
+  // Square-chain detection: if every per-stage (Kt_i, Nt_i) equals
+  // (Kt, Nt), we can suppress the per-stage emission to keep the
+  // existing bit-identical regression intact.
+  bool squareChain = true;
+  for (int i = 0; i < N; ++i) {
+    if (stageKt[i] != Kt || stageNt[i] != Nt) { squareChain = false; break; }
+  }
 
   CollectOp collectY;
   stages[N - 1].consRect.walk([&](CollectOp c) { collectY = c; });
@@ -2852,6 +2925,12 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     for (int i = 0; i < N; ++i)
       os << (i ? ", " : "") << (stages[i].isUnary ? 1 : 0);
     os << "],\n"
+       << "  \"stage_Kts\": [";
+    for (int i = 0; i < N; ++i) os << (i ? ", " : "") << stageKt[i];
+    os << "],\n"
+       << "  \"stage_Nts\": [";
+    for (int i = 0; i < N; ++i) os << (i ? ", " : "") << stageNt[i];
+    os << "],\n"
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
        << ",Nt:" << Nt;
@@ -2864,6 +2943,18 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       for (int i = 0; i < kMaxChainStages; ++i)
         os << ",stage_kind_" << i << ":"
            << (i < N && stages[i].isUnary ? 1 : 0);
+    }
+    // Non-square chain: emit per-stage Kt_<i> / Nt_<i> plus Kt_max,
+    // Nt_max, B_ALL_LEN, D_ALL_LEN for buffer sizing. Square chains
+    // skip these (defaults make them Kt / Nt / num_stages*Kt*Nt /
+    // num_stages*Mt*Nt — bit-identical to pre-extension behavior).
+    if (!squareChain) {
+      for (int i = 0; i < N; ++i) {
+        os << ",Kt_" << i << ":" << stageKt[i]
+           << ",Nt_" << i << ":" << stageNt[i];
+      }
+      os << ",Kt_max:" << Kt_max << ",Nt_max:" << Nt_max
+         << ",B_ALL_LEN:" << B_ALL_LEN << ",D_ALL_LEN:" << D_ALL_LEN;
     }
     // softmax_scale_q10: round-trip the precomputed scale into the
     // cslc params (the kernel multiplies the exp arg by this q10).
@@ -2882,14 +2973,26 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
        << "  \"device_dtype\": \"f32\",\n"
        << "  \"host_dtype\": \"" << hostDt << "\",\n"
        << "  \"inputs\": [\n"
-       << "    { \"name\": \"" << A0name << "\", \"shape\": [" << M << ", " << M
+       << "    { \"name\": \"" << A0name << "\", \"shape\": [" << M << ", "
+       << stageK[0]
        << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"A\", \"pe\": [" << Cb
        << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
-       << "    { \"name\": \"B_all\", \"shape\": [" << N << ", " << M << ", "
-       << M << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"B\", \"pe\": ["
+       // B_all shape is per-stage — we emit a flat element count for
+       // backward compat plus stage_slab_sizes for the host runner to
+       // walk per-stage offsets. Slab counts are in elements (not
+       // packed; the runner halves for bf16 host_dtype).
+       << "    { \"name\": \"B_all\", \"shape\": [" << B_ALL_LEN
+       << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"B\", \"pe\": ["
        << Cb << ", " << Rb << "], \"tiling\": \"cliff_stacked\", "
-       << "\"slab_size\": " << (N * Kt * Nt) << ", \"stage_count\": " << N
-       << ", \"stage_names\": [";
+       << "\"slab_size\": " << B_ALL_LEN << ", \"stage_count\": " << N
+       << ", \"stage_slab_sizes\": [";
+    for (int i = 0; i < N; ++i)
+      os << (i ? ", " : "") << (stages[i].isUnary ? 0 : (stageKt[i] * stageNt[i]));
+    os << "], \"stage_Kts\": [";
+    for (int i = 0; i < N; ++i) os << (i ? ", " : "") << stageKt[i];
+    os << "], \"stage_Nts\": [";
+    for (int i = 0; i < N; ++i) os << (i ? ", " : "") << stageNt[i];
+    os << "], \"stage_names\": [";
     for (int i = 0; i < N; ++i) os << (i ? ", " : "") << "\"" << Bnames[i] << "\"";
     os << "] }";
     // D_all: emit if ANY stage takes a D operand (add/mul/sub/div).
@@ -2899,11 +3002,22 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     for (unsigned k : postOps)
       if (k == 1 || k == 3 || k == 4 || k == 5) { anyD = true; break; }
     if (anyD) {
-      os << ",\n    { \"name\": \"D_all\", \"shape\": [" << N << ", " << M
-         << ", " << M << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"D\", "
+      // D slab is Mt * Nt_<i> per stage that takes a D operand;
+      // stages without D contribute zero.
+      os << ",\n    { \"name\": \"D_all\", \"shape\": [" << D_ALL_LEN
+         << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"D\", "
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
-         << "\"cliff_stacked\", \"slab_size\": " << (N * Mt * Nt)
-         << ", \"stage_count\": " << N << ", \"stage_names\": [";
+         << "\"cliff_stacked\", \"slab_size\": " << D_ALL_LEN
+         << ", \"stage_count\": " << N << ", \"stage_slab_sizes\": [";
+      for (int i = 0; i < N; ++i) {
+        bool hasD = !stages[i].consDists.empty();
+        unsigned k = (i < (int)postOps.size()) ? postOps[i] : 0u;
+        bool needsD = hasD && (k == 1 || k == 3 || k == 4 || k == 5);
+        os << (i ? ", " : "") << (needsD ? (Mt * stageNt[i]) : 0);
+      }
+      os << "], \"stage_Nts\": [";
+      for (int i = 0; i < N; ++i) os << (i ? ", " : "") << stageNt[i];
+      os << "], \"stage_names\": [";
       for (int i = 0; i < N; ++i)
         os << (i ? ", " : "") << "\"" << Dnames[i] << "\"";
       os << "] }";
@@ -2920,17 +3034,20 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
          << ", \"stage_count\": " << N << " }";
     }
     if (preOpKind == 6) {
-      // Pre-norm gamma — single length-N vector sliced by column across
-      // the block (cliff_gamma tiling) and h2d'd into the pre_gamma
-      // device symbol. Used only when the chain has a leading rmsnorm.
+      // Pre-norm gamma — single length-K_0 vector sliced by column
+      // across the block (cliff_gamma tiling) and h2d'd into the
+      // pre_gamma device symbol. Used only when the chain has a
+      // leading rmsnorm.
       os << ",\n    { \"name\": \"" << preGammaName << "\", \"shape\": ["
-         << M << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"pre_gamma\", "
+         << stageK[0] << "], \"dtype\": \"" << hostDt
+         << "\", \"device_name\": \"pre_gamma\", "
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
          << "\"cliff_gamma\" }";
     }
     os << "\n  ],\n"
        << "  \"outputs\": [\n"
-       << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", " << M
+       << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", "
+       << stageN[N - 1]
        << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"C\", \"pe\": [" << Cb
        << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
        << "  ]\n}\n";
@@ -7298,8 +7415,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
            << ", " << c << ", .{ .routes = .{ .rx = .{ " << bwd(rDst[j])
            << " }, .tx = .{ RAMP } } });\n";
       }
-    for (const DistInfo &d : uniqDists)
-      os << "  @export_name(\"" << d.name << "\", [*]f32, true);\n";
+    for (const DistInfo &d : uniqDists) {
+      const std::string distEltTy = d.dtype == "i32" ? "i32" : "f32";
+      os << "  @export_name(\"" << d.name << "\", [*]" << distEltTy
+         << ", true);\n";
+    }
     os << "  @export_name(\"" << outName << "\", [*]f32, true);\n"
        << "  @export_name(\"main\", fn()void);\n"
        << "}\n";
@@ -7352,8 +7472,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       } else {
         totalElems = d.c ? d.r * d.c : d.r;
       }
+      // dtype defaults to f32; i32 lands here for Flax Embed indices
+      // (the gather kernel reads the ids as int32).
+      const std::string distEltTy = d.dtype == "i32" ? "i32" : "f32";
       os << "var " << d.name << " = @zeros([" << totalElems
-         << "]f32);\n";
+         << "]" << distEltTy << ");\n";
     }
     os << "var Cin_a = @zeros([" << maxElems << "]f32);\n"
        << "var Cin_b = @zeros([" << maxElems << "]f32);\n"
@@ -7363,8 +7486,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       os << "var Srow = @zeros([" << maxTk << "]f32); // attention scratch\n";
     os << "var arrived: i16 = 0;\n"
        << "var done: i16 = 0;\n\n";
-    for (const DistInfo &d : uniqDists)
-      os << "var " << d.name << "_ptr: [*]f32 = &" << d.name << ";\n";
+    for (const DistInfo &d : uniqDists) {
+      const std::string distEltTy = d.dtype == "i32" ? "i32" : "f32";
+      os << "var " << d.name << "_ptr: [*]" << distEltTy << " = &"
+         << d.name << ";\n";
+    }
     os << "var Cout_ptr: [*]f32 = &Cout;\n\n";
     // one stage fn per rectangle.
     for (int i = 0; i < n; ++i) {
@@ -9076,6 +9202,169 @@ FailureOr<EmitResult> emitConcatSingle(ProgramOp program,
   return r;
 }
 
+// Single-rect @gather: table[V, D] f32 + ids[..., N] i32 -> out[..., N, D] f32.
+// The CerebrasStableHLO `tryMatchEmbed` matcher absorbs the JAX Embed
+// 16-op decomposition (negative-index wrap, bounds check, NaN fill)
+// down to a single fabric.kernel @gather(table, ids), so the kernel
+// itself can assume ids are already valid in [0, V).
+struct GatherSpec {
+  Tensor table, ids, y;
+  std::vector<int64_t> tableShape;  // [V, D]
+  std::vector<int64_t> idsShape;    // [..., (optional trailing 1)]
+  std::vector<int64_t> outShape;    // [..., D]
+  int64_t V = 0, D = 0;
+  int64_t N = 0;                    // product of leading idx dims
+  std::string kernelLoc;
+};
+
+FailureOr<GatherSpec> matchGatherSingle(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  if (rects.size() != 1) return failure();
+  RectOp rect = rects.front();
+  ArrayRef<int64_t> rshape = rect.getShape();
+  if (rshape.size() != 2 || rshape[0] != 1 || rshape[1] != 1) return failure();
+  KernelOp kernel;
+  for (Operation &op : rect.getBody().front())
+    if (auto k = dyn_cast<KernelOp>(op)) kernel = k;
+  if (!kernel || kernel.getCallee() != "gather") return failure();
+  if (kernel.getInputs().size() != 2 || kernel.getOutputs().size() != 1)
+    return failure();
+  auto dt = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType tt = dt(kernel.getInputs()[0]);
+  DTensorType ti = dt(kernel.getInputs()[1]);
+  DTensorType ty = dt(kernel.getOutputs()[0]);
+  if (!tt || !ti || !ty) return failure();
+  if (!tt.getElementType().isF32() ||
+      !ti.getElementType().isInteger(32) ||
+      !ty.getElementType().isF32())
+    return failure();
+  if (tt.getShape().size() != 2) {
+    kernel.emitOpError("@gather: table must be rank-2 [V, D]");
+    return failure();
+  }
+  auto tableDist = kernel.getInputs()[0].getDefiningOp<DistOp>();
+  auto idsDist   = kernel.getInputs()[1].getDefiningOp<DistOp>();
+  if (!tableDist || !idsDist) return failure();
+  CollectOp collect;
+  for (Operation *u : kernel.getOutputs()[0].getUsers())
+    if (auto c = dyn_cast<CollectOp>(u)) collect = c;
+  if (!collect) return failure();
+  GatherSpec s;
+  s.table = {tableDist.getName().str(), "f32", locStr(tableDist)};
+  s.ids   = {idsDist.getName().str(),   "i32", locStr(idsDist)};
+  s.y     = {collect.getName().str(),   "f32", locStr(collect)};
+  s.tableShape.assign(tt.getShape().begin(), tt.getShape().end());
+  s.idsShape.assign(ti.getShape().begin(), ti.getShape().end());
+  s.outShape.assign(ty.getShape().begin(), ty.getShape().end());
+  s.V = s.tableShape[0];
+  s.D = s.tableShape[1];
+  s.N = 1;
+  for (int64_t d : s.idsShape) s.N *= d;
+  s.kernelLoc = locStr(kernel);
+  return s;
+}
+
+FailureOr<EmitResult> emitGatherSingle(ProgramOp program,
+                                       const GatherSpec &s) {
+  EmitResult r;
+  std::vector<SrcEntry> smap;
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  auto mark = [&](StringRef op, StringRef loc, StringRef detail) {
+    os.flush();
+    smap.push_back({"pe.csl", lineOf(out), op.str(), loc.str(), detail.str()});
+  };
+
+  os << "// CerebrasHLO single-rect @gather — generated.\n"
+     << "// out[..., d] = table[ids[...], d]\n\n"
+     << "param memcpy_params;\n\n"
+     << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
+        "memcpy_params);\n\n"
+     << "const N: i16 = " << s.N << ";\n"
+     << "const D: i16 = " << s.D << ";\n"
+     << "const V: i16 = " << s.V << ";\n\n";
+  mark("fabric.dist", s.table.loc, s.table.name);
+  os << "var " << s.table.name << ": [V*D]f32;\n";
+  mark("fabric.dist", s.ids.loc, s.ids.name);
+  os << "var " << s.ids.name << ": [N]i32;\n";
+  mark("fabric.collect", s.y.loc, s.y.name);
+  os << "var " << s.y.name << ": [N*D]f32;\n\n"
+     << "var " << s.table.name << "_ptr: [*]f32 = &" << s.table.name << ";\n"
+     << "var " << s.ids.name   << "_ptr: [*]i32 = &" << s.ids.name   << ";\n"
+     << "var " << s.y.name     << "_ptr: [*]f32 = &" << s.y.name     << ";\n\n";
+
+  mark("fabric.kernel", s.kernelLoc, "gather");
+  os << "fn main() void {\n"
+     << "  for (@range(i16, N)) |r| {\n"
+     << "    const idx: i16 = @as(i16, " << s.ids.name << "[r]);\n"
+     << "    for (@range(i16, D)) |d| {\n"
+     << "      " << s.y.name << "[r*D + d] = " << s.table.name
+     << "[idx*D + d];\n"
+     << "    }\n"
+     << "  }\n"
+     << "  sys_mod.unblock_cmd_stream();\n"
+     << "}\n\n"
+     << "comptime {\n"
+     << "  @export_symbol(" << s.table.name << "_ptr, \"" << s.table.name << "\");\n"
+     << "  @export_symbol(" << s.ids.name   << "_ptr, \"" << s.ids.name   << "\");\n"
+     << "  @export_symbol(" << s.y.name     << "_ptr, \"" << s.y.name     << "\");\n"
+     << "  @export_symbol(main);\n"
+     << "}\n";
+  os.flush();
+  r.peCsl = out;
+
+  std::string lyOut;
+  llvm::raw_string_ostream lOs(lyOut);
+  lOs << "// CerebrasHLO single-rect @gather layout — generated.\n\n"
+      << "const memcpy = @import_module(\"<memcpy/get_params>\", "
+         ".{ .width = 1, .height = 1 });\n\n"
+      << "layout {\n"
+      << "  @set_rectangle(1, 1);\n"
+      << "  @set_tile_code(0, 0, \"pe.csl\", .{\n"
+      << "    .memcpy_params = memcpy.get_params(0),\n"
+      << "  });\n\n"
+      << "  @export_name(\"" << s.table.name << "\", [*]f32, true);\n"
+      << "  @export_name(\"" << s.ids.name   << "\", [*]i32, true);\n"
+      << "  @export_name(\"" << s.y.name     << "\", [*]f32, true);\n"
+      << "  @export_name(\"main\", fn()void);\n"
+      << "}\n";
+  r.layoutCsl = lyOut;
+
+  std::string mOut;
+  llvm::raw_string_ostream mOs(mOut);
+  auto shapeJson = [&](ArrayRef<int64_t> sh) {
+    mOs << "[";
+    for (size_t i = 0; i < sh.size(); ++i) {
+      if (i) mOs << ", ";
+      mOs << sh[i];
+    }
+    mOs << "]";
+  };
+  mOs << "{\n"
+      << "  \"arch\": \"wse3\",\n"
+      << "  \"kernel\": \"gather\",\n"
+      << "  \"launch\": \"main\",\n"
+      << "  \"rectangle\": { \"shape\": [1, 1], \"origin\": [4, 1] },\n"
+      << "  \"fabric_dims\": [8, 3],\n"
+      << "  \"fabric_offsets\": [4, 1],\n"
+      << "  \"device_dtype\": \"f32\",\n"
+      << "  \"inputs\": [\n"
+      << "    { \"name\": \"" << s.table.name << "\", \"shape\": ";
+  shapeJson(s.tableShape);
+  mOs << ", \"dtype\": \"f32\" },\n"
+      << "    { \"name\": \"" << s.ids.name << "\", \"shape\": ";
+  shapeJson(s.idsShape);
+  mOs << ", \"dtype\": \"i32\" }\n  ],\n"
+      << "  \"outputs\": [\n    { \"name\": \"" << s.y.name
+      << "\", \"shape\": ";
+  shapeJson(s.outShape);
+  mOs << ", \"dtype\": \"f32\" }\n  ]\n}\n";
+  r.manifestJson = mOut;
+  r.sourcemapJson = buildSourcemap(smap);
+  return r;
+}
+
 FailureOr<EmitResult> emitPassthrough(ProgramOp program,
                                      const PassthroughSpec &spec) {
   EmitResult r;
@@ -9470,6 +9759,8 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
     return emitShapeOpSingle(program, *ss);
   if (auto cs = matchConcatSingle(program); succeeded(cs))
     return emitConcatSingle(program, *cs);
+  if (auto gs = matchGatherSingle(program); succeeded(gs))
+    return emitGatherSingle(program, *gs);
   kernel.emitOpError("CSL emitter: unsupported kernel template @") << callee;
   return failure();
 }
