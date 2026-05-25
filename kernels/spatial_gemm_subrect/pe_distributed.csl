@@ -32,6 +32,18 @@ param P: u16;
 // Number of sequential SUMMA + post-op stages (>= 1).
 param num_stages: u16 = 1;
 
+// chain_mode controls how state flows between stages:
+//   0 (chained, default) — C_tile is promoted to A_tile + zeroed before
+//      the next SUMMA, so stage k+1 consumes stage k's *output* as its
+//      A operand. This is the transformer FFN pattern
+//      (gemm₁ → op → gemm₂ → ...).
+//   1 (shared-input) — A_tile stays loaded; SUMMA's fmacs *accumulates*
+//      into C_tile across stages, giving C_tile = Σ_k A @ B_k. This is
+//      the Q+K+V-style pattern where multiple gemms share one host A
+//      and their outputs sum elementwise. The host loads A only once
+//      (one cliff-load instead of K replicated loads in slice 2 paths).
+param chain_mode: u16 = 0;
+
 // Per-stage post-op kind. For single-stage programs, only `post_op_0`
 // is read. For chained multi-stage, each stage picks its own kind from
 // `post_op_<stage>`. Cap is 8 stages today; bump N + add more slots
@@ -230,16 +242,22 @@ fn apply_post_op() void {
   // kind == 0: no-op. kind == 6 (rmsnorm): branched in f_exit, runs async.
 }
 
-// After this stage finishes: promote C_tile -> A_tile for the next stage,
-// zero C_tile, advance current_stage, and fire SUMMA for stage+1.
+// After this stage finishes: advance to the next SUMMA.
+//   chain_mode == 0 (chained): promote C_tile -> A_tile, zero C_tile,
+//     then fire SUMMA for stage+1 with the new A and a fresh C.
+//   chain_mode == 1 (shared-input): A_tile is unchanged (the shared
+//     host A stays loaded), C_tile is NOT reset (SUMMA's fmacs will
+//     accumulate stage k+1's gemm into the running sum). Effectively
+//     C += A @ B_<stage+1>.
 fn advance_stage() void {
-  // Copy C_tile -> A_tile (square chain: Mt*Nt == Mt*Kt).
-  const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = Mt * Kt });
-  const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
-  @fmovs(a, c);
-  // Reset C_tile to zero.
-  const z = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
-  @fmovs(z, 0.0);
+  if (chain_mode == 0) {
+    const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = Mt * Kt });
+    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+    @fmovs(a, c);
+    const z = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+    @fmovs(z, 0.0);
+  }
+  // chain_mode == 1: A_tile + C_tile both preserved across stages.
 
   current_stage += 1;
   step = 0;

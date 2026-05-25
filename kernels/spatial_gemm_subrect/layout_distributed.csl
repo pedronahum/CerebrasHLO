@@ -31,6 +31,9 @@ param post_op_7: u16 = 1;
 // Number of SUMMA + post-op stages run sequentially in place. Default 1
 // preserves the single-stage MVP behaviour.
 param num_stages: u16 = 1;
+// chain_mode: 0 = chained (C->A between stages); 1 = shared-input
+// (A_tile stays loaded, C accumulates Σ A @ B_k). See pe_distributed.csl.
+param chain_mode: u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -68,6 +71,7 @@ layout {
         .post_op_6 = post_op_6,
         .post_op_7 = post_op_7,
         .num_stages = num_stages,
+        .chain_mode = chain_mode,
       });
     }
   }

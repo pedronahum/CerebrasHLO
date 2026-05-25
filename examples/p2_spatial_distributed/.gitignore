@@ -14,3 +14,5 @@ csl_mixed/
 csl_rms_chain/
 csl_gelu_add_64/
 csl_rms_add_64/
+csl_shared/
+csl_shared_64/

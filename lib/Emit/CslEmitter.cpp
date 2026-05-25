@@ -2687,6 +2687,233 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   return result;
 }
 
+/// Slice-3 shared-input multi-gemm — matches the IR shape produced by
+/// a Xern program of the form `Y = (A @ B_0) + (A @ B_1) + ... + (A @ B_{N-1})`
+/// where N gemms share a single host input A. After --xern-to-fabric
+/// with --gemm-grid=P, that becomes (N+1) rects + N relayouts:
+///   rects[0..N-1] : [P,P] gemms each with dists ["g0", "g_k"]
+///                   (g0 is the shared A; g_k is gemm k's weights).
+///   rects[N]      : [1,1] @add of all N routed gemm outputs (no host dist).
+///
+/// Slice-3 lowers this to ONE PxP block running N stages of SUMMA where
+/// A_tile stays loaded across stages (chain_mode=1) so SUMMA's fmacs
+/// naturally accumulates into C_tile = Σ_k A @ B_k. The final IR @add
+/// is absorbed — no separate consumer cell.
+///
+/// Wins vs slice-2b.3-parallel (which places K independent PxP blocks +
+/// K consumers): one block instead of K (P*P*K → P*P tiles), and A is
+/// host-loaded once instead of K times. At P=4 K=2, that's 32 → 16
+/// tiles and 2 → 1 cliff h2ds of A.
+FailureOr<EmitResult> emitComposedSpatialDistributedSharedInput(ProgramOp program) {
+  SmallVector<RectOp> rects;
+  program.getBody().walk([&](RectOp r) { rects.push_back(r); });
+  SmallVector<RelayoutOp> relayouts;
+  program.walk([&](RelayoutOp r) { relayouts.push_back(r); });
+  // (N+1) rects + N relayouts; N gemms + 1 add.
+  if (rects.size() < 3 || relayouts.size() + 1 != rects.size()) {
+    program.emitOpError("composed spatial shared-input: expected N+1 rects "
+                        "+ N relayouts (N>=2 shared-input gemms + 1 add)");
+    return failure();
+  }
+  int N = static_cast<int>(rects.size() - 1);
+
+  static constexpr int kMaxChainStages = 8;
+  if (N > kMaxChainStages) {
+    program.emitOpError("composed spatial shared-input: chain length ")
+        << N << " exceeds the " << kMaxChainStages << "-stage cap";
+    return failure();
+  }
+
+  auto isSquarePxP = [](RectOp r, int *Pout) {
+    auto s = r.getShape();
+    if (s.size() != 2 || s[0] < 2 || s[0] != s[1]) return false;
+    if (Pout) *Pout = static_cast<int>(s[0]);
+    return true;
+  };
+  auto is11 = [](RectOp r) {
+    auto s = r.getShape();
+    return s.size() == 2 && s[0] == 1 && s[1] == 1;
+  };
+
+  // Validate shapes: all gemms PxP, terminal rect is 1x1.
+  int P = 0;
+  for (int i = 0; i < N; ++i) {
+    int Pi = 0;
+    if (!isSquarePxP(rects[i], &Pi)) {
+      rects[i].emitOpError("composed spatial shared-input: gemm rect ")
+          << i << " must be PxP";
+      return failure();
+    }
+    if (P == 0) P = Pi;
+    else if (Pi != P) {
+      rects[i].emitOpError("composed spatial shared-input: all gemm "
+                           "sub-blocks must share P (got ") << Pi
+          << " vs " << P << ")";
+      return failure();
+    }
+  }
+  if (!is11(rects[N])) {
+    rects[N].emitOpError("composed spatial shared-input: terminal rect "
+                         "must be [1,1]");
+    return failure();
+  }
+
+  // Extract gemm kernels + dists; require all to be @gemm with two dists,
+  // and the FIRST dist of every gemm must share the same name (= the
+  // shared input A).
+  struct GemmStage { KernelOp k; SmallVector<DistOp> dists; };
+  SmallVector<GemmStage, 4> gemms(N);
+  for (int i = 0; i < N; ++i) {
+    rects[i].walk([&](Operation *op) {
+      if (auto k = dyn_cast<KernelOp>(op)) gemms[i].k = k;
+      if (auto d = dyn_cast<DistOp>(op)) gemms[i].dists.push_back(d);
+    });
+    if (!gemms[i].k || gemms[i].k.getCallee() != "gemm" ||
+        gemms[i].dists.size() != 2) {
+      rects[i].emitOpError("composed spatial shared-input: gemm rect ")
+          << i << " must hold @gemm with 2 host dists";
+      return failure();
+    }
+  }
+  StringRef sharedName = gemms[0].dists[0].getName();
+  for (int i = 1; i < N; ++i) {
+    if (gemms[i].dists[0].getName() != sharedName) {
+      gemms[i].dists[0].emitOpError("composed spatial shared-input: gemm ")
+          << i << "'s first dist (" << gemms[i].dists[0].getName()
+          << ") does not match shared input (" << sharedName << ")";
+      return failure();
+    }
+  }
+
+  // Terminal @add: must have N routed inputs (one per gemm) and no host
+  // dists. Carries the program output via fabric.collect.
+  KernelOp addK;
+  CollectOp collectY;
+  unsigned addDists = 0;
+  rects[N].walk([&](Operation *op) {
+    if (auto k = dyn_cast<KernelOp>(op)) addK = k;
+    if (isa<DistOp>(op)) ++addDists;
+    if (auto c = dyn_cast<CollectOp>(op)) collectY = c;
+  });
+  if (!addK || addK.getCallee() != "add" || addDists != 0 || !collectY) {
+    rects[N].emitOpError("composed spatial shared-input MVP: terminal rect "
+                         "must be @add with N routed inputs + no host "
+                         "dists + a fabric.collect");
+    return failure();
+  }
+
+  // Validate shapes — square chain. All gemms are M x M; B_k is M x M;
+  // all outputs are M x M.
+  auto dtOf = [](Value v) { return dyn_cast<DTensorType>(v.getType()); };
+  DTensorType a0 = dtOf(gemms[0].k.getInputs()[0]);
+  if (!a0 || a0.getShape().size() != 2 || a0.getShape()[0] != a0.getShape()[1]) {
+    program.emitOpError("composed spatial shared-input: square shape "
+                        "required (M == K == N) for the shared chain");
+    return failure();
+  }
+  int64_t M = a0.getShape()[0];
+  for (int i = 0; i < N; ++i) {
+    DTensorType ai = dtOf(gemms[i].k.getInputs()[0]);
+    DTensorType bi = dtOf(gemms[i].k.getInputs()[1]);
+    DTensorType ci = dtOf(gemms[i].k.getOutputs()[0]);
+    for (DTensorType t : {ai, bi, ci}) {
+      if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
+          blockShardFactor(t) != P) {
+        gemms[i].k.emitOpError("composed spatial shared-input: f32 2-D "
+                               "shard[P,P] required");
+        return failure();
+      }
+    }
+    if (ai.getShape()[0] != M || ai.getShape()[1] != M ||
+        bi.getShape()[0] != M || bi.getShape()[1] != M ||
+        ci.getShape()[0] != M || ci.getShape()[1] != M) {
+      gemms[i].k.emitOpError("composed spatial shared-input MVP: every gemm "
+                             "must be MxMxM (got differing shape)");
+      return failure();
+    }
+  }
+  if (M % P) {
+    program.emitOpError("composed spatial shared-input: M must divide P");
+    return failure();
+  }
+  int64_t Mt = M / P, Kt = M / P, Nt = M / P;
+
+  std::string Aname = sharedName.str();
+  SmallVector<std::string, 4> Bnames(N);
+  for (int i = 0; i < N; ++i)
+    Bnames[i] = gemms[i].dists[1].getName().str();
+  std::string Yname = collectY.getName().str();
+
+  int Cb = 1, Rb = 0;
+  int W = Cb + P + 1;
+  int Hgrid = std::max(Rb + P, 1);
+
+  EmitResult result;
+  result.layoutCsl = kSpatialGemmSubrectLayoutDistributedCsl;
+  result.peCsl = kSpatialGemmSubrectPeDistributedCsl;
+  result.extraFiles = {
+      {"filler.csl", kSpatialGemmSubrectFillerCsl},
+      {"my_broadcast.csl", kSpatialGemmSubrectMyBroadcastCsl},
+      {"collectives_2d_subrect/params.csl",
+       kSpatialGemmSubrectC2dParamsCsl},
+      {"collectives_2d_subrect/pe.csl", kSpatialGemmSubrectC2dPeCsl},
+      {"collectives_2d_subrect/ctrl_wavelet.csl",
+       kSpatialGemmSubrectC2dCtrlCsl},
+  };
+  {
+    llvm::raw_string_ostream os(result.manifestJson);
+    os << "{\n"
+       << "  \"arch\": \"wse3\",\n"
+       << "  \"kernel\": \"spatial_distributed_shared_add_n" << N << "\",\n"
+       << "  \"launch\": \"main\",\n"
+       << "  \"P\": " << P << ",\n"
+       << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt << ",\n"
+       << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
+       << "  \"num_stages\": " << N << ",\n"
+       << "  \"chain_mode\": 1,\n"
+       << "  \"post_ops\": [";
+    for (int i = 0; i < N; ++i) os << (i ? ", " : "") << "0";  // accumulate-only
+    os << "],\n"
+       << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
+       << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
+       << ",Nt:" << Nt << ",num_stages:" << N << ",chain_mode:1";
+    for (int i = 0; i < kMaxChainStages; ++i)
+      os << ",post_op_" << i << ":0";
+    os << "\",\n"
+       << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
+       << "  \"fabric_offsets\": [4, 1],\n"
+       << "  \"device_dtype\": \"f32\",\n"
+       << "  \"inputs\": [\n"
+       << "    { \"name\": \"" << Aname << "\", \"shape\": [" << M << ", " << M
+       << "], \"dtype\": \"f32\", \"device_name\": \"A\", \"pe\": [" << Cb
+       << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
+       << "    { \"name\": \"B_all\", \"shape\": [" << N << ", " << M << ", "
+       << M << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
+       << Cb << ", " << Rb << "], \"tiling\": \"cliff_stacked\", "
+       << "\"slab_size\": " << (N * Kt * Nt) << ", \"stage_count\": " << N
+       << ", \"stage_names\": [";
+    for (int i = 0; i < N; ++i)
+      os << (i ? ", " : "") << "\"" << Bnames[i] << "\"";
+    os << "] }\n  ],\n"
+       << "  \"outputs\": [\n"
+       << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", " << M
+       << "], \"dtype\": \"f32\", \"device_name\": \"C\", \"pe\": [" << Cb
+       << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
+       << "  ]\n}\n";
+  }
+  {
+    llvm::raw_string_ostream os(result.sourcemapJson);
+    os << "{\n  \"entries\": [\n"
+       << "    { \"file\": \"pe.csl\", \"line\": 1, "
+       << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
+       << jsonEscape(locStr(gemms[0].k)) << "\", \"detail\": \""
+       << "spatial_distributed_shared_add_n" << N << " " << P << "x" << P
+       << " @ (" << Cb << "," << Rb
+       << ") (cliff in/out, A loaded once, SUMMA accumulates)\" }\n  ]\n}\n";
+  }
+  return result;
+}
+
 //===----------------------------------------------------------------------===//
 // @attention — single-PE fused attention (DESIGN.md §6, P3).
 //===----------------------------------------------------------------------===//
@@ -8065,6 +8292,57 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       }
     }
     // Slice 2b.3 multi-block (DESIGN.md §17.5): N parallel
+    // Slice-3 shared-input multi-gemm (Q/K/V-style): N gemms all
+    // sharing one host A, followed by a single [1,1] @add that fans the
+    // N gather outputs in. IR shape: (N+1) rects + N relayouts, the
+    // last rect is [1,1] @add with N routed inputs and no host dist,
+    // and every [P,P] gemm's FIRST dist carries the same name (the
+    // shared A). Lowered to one PxP block running N stages with
+    // chain_mode=1 (A stays loaded, SUMMA's fmacs accumulates).
+    if (PreferDistributed && rects.size() >= 3 &&
+        relayouts.size() + 1 == rects.size()) {
+      int nGemms = static_cast<int>(rects.size()) - 1;
+      auto isSquarePxP = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] > 1 && s[0] == s[1];
+      };
+      auto is11_si = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] == 1 && s[1] == 1;
+      };
+      bool sharedOk = true;
+      StringRef shared;
+      for (int i = 0; i < nGemms && sharedOk; ++i) {
+        if (!isSquarePxP(rects[i])) { sharedOk = false; break; }
+        KernelOp gK;
+        DistOp firstD;
+        unsigned distCount = 0;
+        rects[i].walk([&](Operation *op) {
+          if (auto k = dyn_cast<KernelOp>(op)) gK = k;
+          if (auto d = dyn_cast<DistOp>(op)) {
+            if (distCount++ == 0) firstD = d;
+          }
+        });
+        if (!gK || gK.getCallee() != "gemm" || distCount != 2 || !firstD) {
+          sharedOk = false; break;
+        }
+        if (i == 0) shared = firstD.getName();
+        else if (firstD.getName() != shared) sharedOk = false;
+      }
+      if (sharedOk && is11_si(rects[nGemms])) {
+        KernelOp addK;
+        unsigned addDists = 0;
+        rects[nGemms].walk([&](Operation *op) {
+          if (auto k = dyn_cast<KernelOp>(op)) addK = k;
+          if (isa<DistOp>(op)) ++addDists;
+        });
+        if (addK && addK.getCallee() == "add" && addDists == 0) {
+          auto r = emitComposedSpatialDistributedSharedInput(program);
+          if (succeeded(r)) return r;
+          // Fall through if the emitter declines (e.g., non-square).
+        }
+      }
+    }
     // `[P,P] gemm + relayout + [1,1] consumer` chains (N = 2..4) —
     // dispatch to emitComposedSpatialNGemmsParallel. Detection: even
     // count of rects between 4 and 8, half that many relayouts, rects

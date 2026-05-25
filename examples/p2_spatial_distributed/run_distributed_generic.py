@@ -123,6 +123,27 @@ def main() -> int:
             Y_ref = REF[kernel](A, B, gamma)
         else:
             Y_ref = REF[kernel](A, B, D)
+    elif m.get("chain_mode") == 1:
+        # Slice-3 shared-input multi-gemm (Q/K/V-style). The kernel name
+        # is "spatial_distributed_shared_add_n<N>". A is loaded once;
+        # each stage's B is stacked into B_all. Output = Σ_k A @ B_k.
+        A_full = rng.random((M, K), dtype=np.float32)
+        Bs = [rng.random((M, M), dtype=np.float32) for _ in range(num_stages)]
+        B_all = stack_per_stage([to_cliff(B, P, P) for B in Bs],
+                                P, P, Kt * Nt)
+        with CerebrasRuntime(args.artifact) as rt:
+            rt.h2d("A", to_cliff(A_full, P, P), P, P, Mt * Kt, x=Cb, y=Rb)
+            rt.h2d("B", B_all, P, P, num_stages * Kt * Nt, x=Cb, y=Rb)
+            rt.launch(m["launch"])
+            flat = rt.d2h("C", P, P, Mt * Nt, dtype=np.float32, x=Cb, y=Rb)
+        Y = from_cliff(flat, P, P, Mt * Nt, M, N)
+        Y_ref = sum((A_full @ Bs[k] for k in range(num_stages)),
+                    start=np.zeros((M, N), dtype=np.float32))
+        err = float(np.max(np.abs(Y - Y_ref)))
+        np.testing.assert_allclose(Y_ref, Y, rtol=1e-4, atol=1e-4)
+        print(f"[dist-gen] parity OK — max abs error {err:.3e}")
+        print(f"[dist-gen] SUCCESS — {kernel} (shared A, accumulating SUMMA)")
+        return 0
     else:
         # Multi-stage chained-distributed. Kernel name is
         # "spatial_distributed_chain_<k0>_<k1>_..." (per-stage kinds).
