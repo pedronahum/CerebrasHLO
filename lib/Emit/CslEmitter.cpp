@@ -2353,9 +2353,10 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
        << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt << ",\n"
        << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
        << "  \"num_stages\": 1,\n"
+       << "  \"post_ops\": [" << postOp << "],\n"
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
-       << ",Nt:" << Nt << ",post_op:" << postOp << ",num_stages:1\",\n"
+       << ",Nt:" << Nt << ",post_op_0:" << postOp << ",num_stages:1\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
@@ -2475,36 +2476,37 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     stages[i].consCallee = stages[i].consK.getCallee();
   }
 
-  // All stages must share the same supported post-op kind.
+  // Per-stage post-op kind. Supports the full 6-kind set (rmsnorm
+  // included) and mixed-kind chains. The chain length is capped at 4
+  // today by the post_op_<i> params in pe_distributed.csl + layout.
   auto postOpKindOf = [](StringRef c, unsigned ndists, unsigned &outKind) {
     if (c == "add" && ndists == 1) { outKind = 1; return true; }
     if (c == "gelu" && ndists == 0) { outKind = 2; return true; }
     if (c == "mul" && ndists == 1) { outKind = 3; return true; }
     if (c == "sub" && ndists == 1) { outKind = 4; return true; }
     if (c == "div" && ndists == 1) { outKind = 5; return true; }
-    return false;  // rmsnorm not yet wired in pe_distributed.csl
+    if (c == "rmsnorm" && ndists == 1) { outKind = 6; return true; }
+    return false;
   };
-  unsigned postOp;
-  if (!postOpKindOf(stages[0].consCallee, stages[0].consDists.size(),
-                    postOp)) {
-    stages[0].consK.emitOpError("composed spatial distributed-chain: "
-                                "consumer kind not wired in pe_distributed "
-                                "(got ")
-        << stages[0].consCallee
-        << ") — falls back to slice 2b.3 chained";
+  if (N > 4) {
+    program.emitOpError("composed spatial distributed-chain: chain length ")
+        << N << " exceeds the 4-stage cap (extend post_op_<i> params in "
+        << "pe_distributed.csl + layout to grow it)";
     return failure();
   }
-  for (int i = 1; i < N; ++i) {
-    unsigned k;
-    if (!postOpKindOf(stages[i].consCallee, stages[i].consDists.size(), k) ||
-        k != postOp) {
-      stages[i].consK.emitOpError("composed spatial distributed-chain MVP: "
-                                  "all stages must share the same consumer "
-                                  "kind (got ") << stages[i].consCallee
-          << " vs " << stages[0].consCallee << " — falls back to slice 2b.3)";
+  SmallVector<unsigned, 4> postOps(N);
+  for (int i = 0; i < N; ++i) {
+    if (!postOpKindOf(stages[i].consCallee, stages[i].consDists.size(),
+                      postOps[i])) {
+      stages[i].consK.emitOpError("composed spatial distributed-chain: "
+                                  "consumer kind not wired (got ")
+          << stages[i].consCallee
+          << ") — falls back to slice 2b.3 chained";
       return failure();
     }
   }
+  bool anyRms = false;
+  for (unsigned k : postOps) if (k == 6) anyRms = true;
 
   // Validate dist counts and square shape across the whole chain.
   if (stages[0].gemmDists.size() != 2) {
@@ -2591,22 +2593,34 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       {"collectives_2d_subrect/ctrl_wavelet.csl",
        kSpatialGemmSubrectC2dCtrlCsl},
   };
+  // Build the chain-name suffix from each stage's kind (e.g.
+  // "add_gelu_add"); descriptive in the kernel field + matches the
+  // host runner's per-stage dispatch.
+  std::string chainName;
+  for (int i = 0; i < N; ++i) {
+    if (i) chainName += "_";
+    chainName += stages[i].consCallee.str();
+  }
   {
     llvm::raw_string_ostream os(result.manifestJson);
     os << "{\n"
        << "  \"arch\": \"wse3\",\n"
-       << "  \"kernel\": \"spatial_distributed_chain_" << stages[0].consCallee.str()
-       << "\",\n"
+       << "  \"kernel\": \"spatial_distributed_chain_" << chainName << "\",\n"
        << "  \"launch\": \"main\",\n"
        << "  \"P\": " << P << ",\n"
        << "  \"Mt\": " << Mt << ", \"Kt\": " << Kt << ", \"Nt\": " << Nt << ",\n"
        << "  \"origin\": [" << Cb << ", " << Rb << "],\n"
        << "  \"num_stages\": " << N << ",\n"
-       << "  \"post_op\": " << postOp << ",\n"
+       << "  \"post_ops\": [";
+    for (int i = 0; i < N; ++i)
+      os << (i ? ", " : "") << postOps[i];
+    os << "],\n"
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
-       << ",Nt:" << Nt << ",post_op:" << postOp
-       << ",num_stages:" << N << "\",\n"
+       << ",Nt:" << Nt;
+    for (int i = 0; i < 4; ++i)
+      os << ",post_op_" << i << ":" << (i < N ? postOps[i] : 1u);
+    os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
@@ -2621,7 +2635,13 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
        << ", \"stage_names\": [";
     for (int i = 0; i < N; ++i) os << (i ? ", " : "") << "\"" << Bnames[i] << "\"";
     os << "] }";
-    if (postOp != 2) {  // gelu has no D
+    // D_all: emit if ANY stage takes a D operand (add/mul/sub/div).
+    // Stages that don't take D (gelu, rmsnorm) get a zero-filled slot
+    // — the device-side apply_post_op ignores it for those kinds.
+    bool anyD = false;
+    for (unsigned k : postOps)
+      if (k == 1 || k == 3 || k == 4 || k == 5) { anyD = true; break; }
+    if (anyD) {
       os << ",\n    { \"name\": \"D_all\", \"shape\": [" << N << ", " << M
          << ", " << M << "], \"dtype\": \"f32\", \"device_name\": \"D\", "
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
@@ -2630,6 +2650,17 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       for (int i = 0; i < N; ++i)
         os << (i ? ", " : "") << "\"" << Dnames[i] << "\"";
       os << "] }";
+    }
+    if (anyRms) {
+      // gamma_all: one length-N gamma slab per stage (each PE owns Nt
+      // slots per stage). Replicated across rows by the host runner so
+      // every PE in column px gets gamma[px*Nt:(px+1)*Nt] for stages
+      // whose post_op is rmsnorm. Non-rmsnorm stages get zero-filled.
+      os << ",\n    { \"name\": \"gamma_all\", \"shape\": [" << N << ", "
+         << M << "], \"dtype\": \"f32\", \"device_name\": \"gamma\", "
+         << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
+         << "\"cliff_gamma_stacked\", \"slab_size\": " << (N * Nt)
+         << ", \"stage_count\": " << N << " }";
     }
     os << "\n  ],\n"
        << "  \"outputs\": [\n"
@@ -2644,7 +2675,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
        << "    { \"file\": \"pe.csl\", \"line\": 1, "
        << "\"fabric_op\": \"fabric.kernel\", \"fabric_loc\": \""
        << jsonEscape(locStr(stages[0].gemmK)) << "\", \"detail\": \""
-       << "spatial_distributed_chain_" << stages[0].consCallee.str()
+       << "spatial_distributed_chain_" << chainName
        << " N=" << N << " " << P << "x" << P
        << " @ (" << Cb << "," << Rb
        << ") (cliff in/out, stays distributed across all stages)\" }\n  ]\n}\n";
@@ -8002,9 +8033,6 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
                c == "div" || c == "rmsnorm";
       };
       bool chainOk = true;
-      StringRef firstKind;
-      bool uniformKind = true;
-      bool distEligibleKinds = true;
       for (size_t i = 0; i + 1 < rects.size() && chainOk; i += 2) {
         if (!isSquarePxP(rects[i]) || !is11ch(rects[i + 1])) {
           chainOk = false;
@@ -8018,14 +8046,12 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
           chainOk = false;
           continue;
         }
-        StringRef ck = c.getCallee();
-        if (i == 0) firstKind = ck;
-        else if (ck != firstKind) uniformKind = false;
-        // rmsnorm not yet wired in pe_distributed.csl.
-        if (ck == "rmsnorm") distEligibleKinds = false;
       }
+      // Slice-3 chained emission supports the full 6-kind set (including
+      // rmsnorm) and mixed-kind chains as of the per-stage param work.
+      // It caps the chain at 4 stages today; longer chains fall through.
       if (chainOk) {
-        if (PreferDistributed && uniformKind && distEligibleKinds) {
+        if (PreferDistributed) {
           auto r = emitComposedSpatialDistributedChain(program);
           if (succeeded(r)) return r;
           // Fall through to slice 2b.3 chained if slice-3 chain

@@ -16,7 +16,13 @@ param P: u16;
 param Mt: u16;
 param Kt: u16;
 param Nt: u16;
-param post_op: u16 = 1;  // 1 = add, 3 = mul (others queued)
+// Per-stage post-op kinds (1=add, 2=gelu, 3=mul, 4=sub, 5=div, 6=rmsnorm).
+// The emitter passes one per stage; only the first `num_stages` of them
+// are read on the device side. Defaults preserve the single-stage MVP.
+param post_op_0: u16 = 1;
+param post_op_1: u16 = 1;
+param post_op_2: u16 = 1;
+param post_op_3: u16 = 1;
 // Number of SUMMA + post-op stages run sequentially in place. Default 1
 // preserves the single-stage MVP behaviour.
 param num_stages: u16 = 1;
@@ -48,7 +54,10 @@ layout {
         .memcpy_params = memcpy_params_summa,
         .c2d_params = c2d_params,
         .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,
-        .post_op = post_op,
+        .post_op_0 = post_op_0,
+        .post_op_1 = post_op_1,
+        .post_op_2 = post_op_2,
+        .post_op_3 = post_op_3,
         .num_stages = num_stages,
       });
     }

@@ -32,9 +32,20 @@ param P: u16;
 // Number of sequential SUMMA + post-op stages (>= 1).
 param num_stages: u16 = 1;
 
-// post_op kind applied at the end of EVERY stage. Per-stage distinct
-// kinds is a follow-up; the emitter ensures all stages share one kind.
-param post_op: u16 = 1;
+// Per-stage post-op kind. For single-stage programs, only `post_op_0`
+// is read. For chained multi-stage, each stage picks its own kind from
+// `post_op_<stage>`. The emitter caps the chain at <= 4 stages today;
+// adding post_op_4..post_op_N is trivial when N grows.
+//   1 = add (C += D)
+//   2 = gelu (no D, in-place)
+//   3 = mul (C *= D)
+//   4 = sub (C  = C - D)
+//   5 = div (C /= D)
+//   6 = rmsnorm (per-row, with host gamma)
+param post_op_0: u16 = 1;
+param post_op_1: u16 = 1;
+param post_op_2: u16 = 1;
+param post_op_3: u16 = 1;
 
 const EXIT:            local_task_id = @get_local_task_id(12);
 const compute_task_id: local_task_id = @get_local_task_id(13);
@@ -81,14 +92,15 @@ var D_all = @zeros([num_stages * D_LEN]f32);
 var A_buffer = @zeros([Mt*Kt]f32);
 var B_buffer = @zeros([Kt*Nt]f32);
 
-// Slice-3 rmsnorm (post_op == 6) workspace. Each PE owns Nt slots of the
-// length-N gamma (column-cliff slice: gamma_local[j] is gamma[px*Nt + j]).
-// my_partial holds Mt partial sum_sq per row; rms_bcast_buf is the
-// rotating broadcast slab (Mt f32 per step); full_sum accumulates the
-// P partials. N_VAL = P*Nt = total column count of the chain. rmsnorm is
-// only wired for num_stages == 1; multi-stage rmsnorm chains fall back
-// to slice 2b.3 via the emitter dispatch.
-var gamma_local   = @zeros([Nt]f32);
+// Slice-3 rmsnorm workspace. gamma is per-stage in cliff: stage k's
+// length-N gamma is sliced by column across the block, and each PE owns
+// num_stages*Nt slots (stage 0 first, then stage 1, ...). cur_gamma_ptr()
+// returns the pointer for the current stage; for stages where the kind
+// is not rmsnorm those slots are unused (small waste — Nt*4 bytes per
+// stage at M=64). my_partial / rms_bcast_buf / full_sum are reused
+// across stages — they're transient buffers for the in-block reduction.
+const GAMMA_LEN: u16 = @as(u16, Nt);
+var gamma_all     = @zeros([num_stages * GAMMA_LEN]f32);
 var my_partial    = @zeros([Mt]f32);
 var rms_bcast_buf = @zeros([Mt]f32);
 var full_sum      = @zeros([Mt]f32);
@@ -99,7 +111,7 @@ var ptr_A     : [*]f32 = &A_tile;
 var ptr_C     : [*]f32 = &C_tile;
 var ptr_B     : [*]f32 = &B_all;
 var ptr_D     : [*]f32 = &D_all;
-var ptr_gamma : [*]f32 = &gamma_local;
+var ptr_gamma : [*]f32 = &gamma_all;
 
 var px: u16;
 var py: u16;
@@ -116,6 +128,17 @@ fn cur_B_ptr() [*]f32 {
 }
 fn cur_D_ptr() [*]f32 {
   return @ptrcast([*]f32, &D_all[current_stage * D_LEN]);
+}
+fn cur_gamma_ptr() [*]f32 {
+  return @ptrcast([*]f32, &gamma_all[current_stage * GAMMA_LEN]);
+}
+// Current stage's post-op kind. CSL doesn't take array params here, so
+// we keep 4 scalar slots and switch by stage. Caps the chain at <=4.
+fn current_post_op() u16 {
+  if (current_stage == @as(u16, 0)) return post_op_0;
+  if (current_stage == @as(u16, 1)) return post_op_1;
+  if (current_stage == @as(u16, 2)) return post_op_2;
+  return post_op_3;
 }
 
 fn summa_main() void {
@@ -162,41 +185,41 @@ task compute() void {
   }
 }
 
-// Apply this stage's post-op on C_tile (in place).
-// Kinds (match the slice-2d consumer set):
-//   0 = passthrough, 1 = add (C += D), 2 = gelu (no D),
-//   3 = mul (C *= D), 4 = sub (C = C - D), 5 = div (C /= D).
-// 6 = rmsnorm is queued (needs an in-block per-row reduction).
+// Apply the current stage's post-op on C_tile (in place).
+// Kinds dispatched via current_post_op() (per-stage parameterised).
+//   0 = passthrough, 1 = add, 2 = gelu, 3 = mul, 4 = sub, 5 = div.
+// 6 = rmsnorm is handled by the async rmsnorm_start path — not here.
 fn apply_post_op() void {
-  if (post_op == 1) {
+  const kind: u16 = current_post_op();
+  if (kind == 1) {
     const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
     const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = Mt * Nt });
     @fadds(c, c, d);
-  } else if (post_op == 3) {
+  } else if (kind == 3) {
     const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
     const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = Mt * Nt });
     @fmuls(c, c, d);
-  } else if (post_op == 2) {
+  } else if (kind == 2) {
     // gelu (SiLU-approx): C[i] = C[i] * sig(1.702 * C[i]). CSL <math>
     // has scalar sig; loop per element on the local slab.
     for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
       const x: f32 = C_tile[i];
       C_tile[i] = x * math.sig(1.702 * x);
     }
-  } else if (post_op == 4) {
+  } else if (kind == 4) {
     // sub: C[i] = C[i] - D[i]. CSL lacks @fsubs DSD; scalar loop.
     const d_ptr = cur_D_ptr();
     for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
       C_tile[i] = C_tile[i] - d_ptr[i];
     }
-  } else if (post_op == 5) {
+  } else if (kind == 5) {
     // div: C[i] = C[i] / D[i]. No DSD; scalar loop.
     const d_ptr = cur_D_ptr();
     for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
       C_tile[i] = C_tile[i] / d_ptr[i];
     }
   }
-  // post_op == 0: no-op. post_op == 6 (rmsnorm): queued.
+  // kind == 0: no-op. kind == 6 (rmsnorm): branched in f_exit, runs async.
 }
 
 // After this stage finishes: promote C_tile -> A_tile for the next stage,
@@ -225,16 +248,21 @@ fn advance_stage() void {
 fn finish_rmsnorm() void {
   const N_VAL: u16 = @as(u16, P) * @as(u16, Nt);
   const N_f:   f32 = @as(f32, N_VAL);
+  const gamma_ptr = cur_gamma_ptr();
   for (@range(u16, @as(u16, Mt))) |r| {
     const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
     for (@range(u16, @as(u16, Nt))) |j| {
       const idx: u16 = j * @as(u16, Mt) + r;
-      C_tile[idx] = C_tile[idx] * inv_rms * gamma_local[j];
+      C_tile[idx] = C_tile[idx] * inv_rms * gamma_ptr[j];
     }
   }
-  // rmsnorm is single-stage-only in slice 3 today (the emitter falls
-  // back to slice 2b.3 for multi-stage rmsnorm chains), so just unblock.
-  sys_mod.unblock_cmd_stream();
+  // Multi-stage: if more stages follow, promote and fire the next SUMMA.
+  // Single-stage / terminal: unblock the host.
+  if (current_stage < num_stages - @as(u16, 1)) {
+    advance_stage();
+  } else {
+    sys_mod.unblock_cmd_stream();
+  }
 }
 
 fn rms_advance() void {
@@ -282,8 +310,11 @@ fn rmsnorm_start() void {
 }
 
 task f_exit() void {
-  if (post_op == 6) {
-    rmsnorm_start();  // async — finish_rmsnorm() unblocks the host
+  if (current_post_op() == @as(u16, 6)) {
+    // Async rmsnorm chain — finish_rmsnorm() either advances to the
+    // next stage or unblocks the host once the per-row reduction +
+    // scale lands.
+    rmsnorm_start();
     return;
   }
   apply_post_op();

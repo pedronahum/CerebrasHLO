@@ -125,31 +125,67 @@ def main() -> int:
             Y_ref = REF[kernel](A, B, D)
     else:
         # Multi-stage chained-distributed. Kernel name is
-        # "spatial_distributed_chain_<kind>"; all stages share <kind>.
-        prefix = "spatial_distributed_chain_"
-        assert kernel.startswith(prefix), kernel
-        op_kind = kernel[len(prefix):]
-        has_D = op_kind != "gelu"
+        # "spatial_distributed_chain_<k0>_<k1>_..." (per-stage kinds).
+        # Stages are decoded from "post_ops" in the manifest (1=add,
+        # 2=gelu, 3=mul, 4=sub, 5=div, 6=rmsnorm). D_all + gamma_all
+        # are emitted in the manifest's inputs when ANY stage uses
+        # them; stages without a host operand get a zero-filled slot.
+        post_ops = m["post_ops"]
+        assert len(post_ops) == num_stages, (post_ops, num_stages)
+        KIND_NAMES = {1: "add", 2: "gelu", 3: "mul", 4: "sub", 5: "div", 6: "rmsnorm"}
+        op_names = [KIND_NAMES[k] for k in post_ops]
+        print(f"[dist-gen] stages: {' -> '.join(op_names)}")
+        any_D = any(k in (1, 3, 4, 5) for k in post_ops)
+        any_gamma = any(k == 6 for k in post_ops)
+
         A = rng.random((M, K), dtype=np.float32)
         Bs = [rng.random((M, M), dtype=np.float32) for _ in range(num_stages)]
-        Ds = ([rng.random((M, M), dtype=np.float32) for _ in range(num_stages)]
-              if has_D else [None] * num_stages)
+        # D per stage if the kind takes one, else a zero slab (the
+        # device-side apply_post_op ignores it anyway).
+        Ds = [(rng.random((M, M), dtype=np.float32)
+               if k in (1, 3, 4, 5) else np.zeros((M, M), dtype=np.float32))
+              for k in post_ops]
+        # Gamma per stage (length N) for rmsnorm stages; zeros for the rest.
+        gammas = [(rng.random((M,), dtype=np.float32)
+                   if k == 6 else np.zeros((M,), dtype=np.float32))
+                  for k in post_ops]
+
         B_all = stack_per_stage([to_cliff(B, P, P) for B in Bs],
                                 P, P, Kt * Nt)
-        if has_D:
+        if any_D:
             D_all = stack_per_stage([to_cliff(D, P, P) for D in Ds],
                                     P, P, Mt * Nt)
+        if any_gamma:
+            # Per-stage gamma: each stage builds a (P, P, Nt) slab as in
+            # the 1-stage rmsnorm path, then we stack N of those along
+            # the per-PE axis. Each PE ends up with num_stages*Nt slots.
+            per_stage_g = []
+            for g in gammas:
+                g_blocks = np.zeros((P, P, Nt), dtype=np.float32)
+                for px in range(P):
+                    for py in range(P):
+                        g_blocks[py, px] = g[px * Nt:(px + 1) * Nt]
+                per_stage_g.append(g_blocks)
+            gamma_all = np.concatenate(per_stage_g, axis=2)
+
         with CerebrasRuntime(args.artifact) as rt:
             rt.h2d("A", to_cliff(A, P, P), P, P, Mt * Kt, x=Cb, y=Rb)
             rt.h2d("B", B_all, P, P, num_stages * Kt * Nt, x=Cb, y=Rb)
-            if has_D:
+            if any_D:
                 rt.h2d("D", D_all, P, P, num_stages * Mt * Nt, x=Cb, y=Rb)
+            if any_gamma:
+                rt.h2d("gamma", gamma_all, P, P, num_stages * Nt, x=Cb, y=Rb)
             rt.launch(m["launch"])
             flat = rt.d2h("C", P, P, Mt * Nt, dtype=np.float32, x=Cb, y=Rb)
         Y = from_cliff(flat, P, P, Mt * Nt, M, N)
         Y_ref = A
         for k in range(num_stages):
-            Y_ref = apply_op(op_kind, Y_ref @ Bs[k], Ds[k])
+            kind = op_names[k]
+            C_stage = Y_ref @ Bs[k]
+            if kind == "rmsnorm":
+                Y_ref = rmsnorm_ref(C_stage, gammas[k])
+            else:
+                Y_ref = apply_op(kind, C_stage, Ds[k])
 
     err = float(np.max(np.abs(Y - Y_ref)))
     np.testing.assert_allclose(Y_ref, Y, rtol=1e-4, atol=1e-4)

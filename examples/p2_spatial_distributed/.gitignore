@@ -10,3 +10,5 @@ from_emitter_*.fabric.mlir
 from_chained.fabric.mlir
 csl_emitter_chained/
 csl_chain_64/
+csl_mixed/
+csl_rms_chain/
