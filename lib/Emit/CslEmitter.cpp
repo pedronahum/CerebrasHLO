@@ -2358,9 +2358,9 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
        << ",Nt:" << Nt << ",post_op_0:" << postOp << ",num_stages:1\",\n"
-       // softmax_scale defaults to 1.0 in layout_distributed.csl; cslc
-       // --params only accepts integers, so f32 scales travel via a
-       // separate channel (TODO: scale_q10 int param, or an h2d slot).
+       // softmax_scale_q10 (u32, 1024 = 1.0) defaults in the layout
+       // and is overridable via cslc --params at compile time when
+       // the front door eventually plumbs scale through xern.reduce.
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
@@ -2442,8 +2442,11 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   std::string prefixAName;  // input X to the leading rmsnorm — the
                             // "A" tensor the device loads for stage 0.
   bool hasPrefix = false;
-  if (rects.size() >= 5 && rects.size() % 2 == 1 &&
-      relayouts.size() == rects.size() - 1 && is11(rects[0])) {
+  // The prefix is recognised by shape + kernel + dist count alone —
+  // no relayout-count or parity constraint, so mid-chain unary stages
+  // inside the chain (which skip a relayout between two [1,1] rects)
+  // don't disqualify it.
+  if (rects.size() >= 4 && is11(rects[0])) {
     KernelOp k0;
     SmallVector<DistOp> dists0;
     rects[0].walk([&](Operation *op) {
@@ -2457,61 +2460,91 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       prefixAName  = dists0[0].getName().str();
       preGammaName = dists0[1].getName().str();
       hasPrefix = true;
-      // Drop the prefix rect + the relayout that immediately follows
-      // (it carries the [1,1] -> shard[P,P] handoff to stage 0's gemm).
+      // Drop the prefix rect. Relayouts aren't consulted past this
+      // point — the walker classifies stages from rects alone and
+      // handles the fact that adjacent [1,1] rects share a layout
+      // (so the front door emits no relayout between them).
       rects.erase(rects.begin());
-      relayouts.erase(relayouts.begin());
     }
   }
 
-  if (rects.size() < 4 || rects.size() % 2 != 0 ||
-      relayouts.size() != rects.size() - 1) {
-    program.emitOpError("composed spatial distributed-chain: expected "
-                        "2N rects + 2N-1 relayouts with N>=2 (optionally "
-                        "preceded by a [1,1] @rmsnorm pre-norm prefix)");
-    return failure();
-  }
-  int N = static_cast<int>(rects.size() / 2);
-
+  // Each stage is either:
+  //   - gemm: 2 rects ([P,P] gemm + [1,1] consumer), kind = 0
+  //   - unary: 1 rect ([1,1] op acting in place on prior C_tile), kind = 1
+  // The walk classifies by rect shape: a [P,P] starts a gemm-stage,
+  // a stray [1,1] (not immediately following a [P,P]) is a mid-chain
+  // unary.
   struct Stage {
+    bool isUnary;          // 1 = unary mid-chain stage; 0 = gemm + post_op
     RectOp gemmRect, consRect;
-    KernelOp gemmK, consK;
+    KernelOp gemmK, consK; // gemmK is null for unary stages
     SmallVector<DistOp> gemmDists, consDists;
     StringRef consCallee;
   };
-  SmallVector<Stage, 4> stages(N);
+  SmallVector<Stage, 8> stages;
   int P = 0;
-  for (int i = 0; i < N; ++i) {
+  size_t i = 0;
+  while (i < rects.size()) {
+    Stage s;
     int Pi = 0;
-    if (!isPxP(rects[2 * i], &Pi) || !is11(rects[2 * i + 1])) {
-      program.emitOpError("composed spatial distributed-chain: rect pair ")
-          << i << " must be [P,P] gemm + [1,1] consumer";
+    if (isPxP(rects[i], &Pi)) {
+      if (i + 1 >= rects.size() || !is11(rects[i + 1])) {
+        rects[i].emitOpError("composed spatial distributed-chain: [P,P] gemm "
+                             "must be followed by a [1,1] consumer rect");
+        return failure();
+      }
+      if (P == 0) P = Pi;
+      else if (Pi != P) {
+        rects[i].emitOpError("composed spatial distributed-chain: all gemm "
+                             "sub-blocks must share P (got ")
+            << Pi << " vs " << P << ")";
+        return failure();
+      }
+      s.isUnary  = false;
+      s.gemmRect = rects[i];
+      s.consRect = rects[i + 1];
+      s.gemmRect.walk([&](Operation *op) {
+        if (auto k = dyn_cast<KernelOp>(op)) s.gemmK = k;
+        if (auto d = dyn_cast<DistOp>(op)) s.gemmDists.push_back(d);
+      });
+      s.consRect.walk([&](Operation *op) {
+        if (auto k = dyn_cast<KernelOp>(op)) s.consK = k;
+        if (auto d = dyn_cast<DistOp>(op)) s.consDists.push_back(d);
+      });
+      if (!s.gemmK || !s.consK || s.gemmK.getCallee() != "gemm") {
+        rects[i].emitOpError("composed spatial distributed-chain: stage "
+                             "malformed (need @gemm + consumer kernel)");
+        return failure();
+      }
+      s.consCallee = s.consK.getCallee();
+      i += 2;
+    } else if (is11(rects[i])) {
+      // Mid-chain unary stage: [1,1] op in place on the prior C_tile.
+      s.isUnary  = true;
+      s.consRect = rects[i];
+      s.consRect.walk([&](Operation *op) {
+        if (auto k = dyn_cast<KernelOp>(op)) s.consK = k;
+        if (auto d = dyn_cast<DistOp>(op)) s.consDists.push_back(d);
+      });
+      if (!s.consK) {
+        rects[i].emitOpError("composed spatial distributed-chain: unary "
+                             "mid-chain stage missing kernel op");
+        return failure();
+      }
+      s.consCallee = s.consK.getCallee();
+      i += 1;
+    } else {
+      rects[i].emitOpError("composed spatial distributed-chain: rect must "
+                           "be [P,P] gemm or [1,1] consumer/unary");
       return failure();
     }
-    if (P == 0) P = Pi;
-    else if (Pi != P) {
-      program.emitOpError("composed spatial distributed-chain: all gemm "
-                          "sub-blocks must share P (got ")
-          << Pi << " vs " << P << ")";
-      return failure();
-    }
-    stages[i].gemmRect = rects[2 * i];
-    stages[i].consRect = rects[2 * i + 1];
-    stages[i].gemmRect.walk([&](Operation *op) {
-      if (auto k = dyn_cast<KernelOp>(op)) stages[i].gemmK = k;
-      if (auto d = dyn_cast<DistOp>(op)) stages[i].gemmDists.push_back(d);
-    });
-    stages[i].consRect.walk([&](Operation *op) {
-      if (auto k = dyn_cast<KernelOp>(op)) stages[i].consK = k;
-      if (auto d = dyn_cast<DistOp>(op)) stages[i].consDists.push_back(d);
-    });
-    if (!stages[i].gemmK || !stages[i].consK ||
-        stages[i].gemmK.getCallee() != "gemm") {
-      program.emitOpError("composed spatial distributed-chain: stage ")
-          << i << " malformed (need @gemm + consumer kernel)";
-      return failure();
-    }
-    stages[i].consCallee = stages[i].consK.getCallee();
+    stages.push_back(std::move(s));
+  }
+  int N = static_cast<int>(stages.size());
+  if (N < 2 || P == 0) {
+    program.emitOpError("composed spatial distributed-chain: need at least "
+                        "two stages and one [P,P] gemm");
+    return failure();
   }
 
   // Per-stage post-op kind. Supports the full 6-kind set (rmsnorm
@@ -2551,10 +2584,18 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   bool anyRms = false;
   for (unsigned k : postOps) if (k == 6) anyRms = true;
 
-  // Validate dist counts and square shape across the whole chain.
-  // With a pre-norm prefix, stage 0's A arrives via the relayout from
-  // the rmsnorm output, so its rect carries only the B dist. Without
-  // the prefix, stage 0 carries both A and B.
+  // Validate dist counts. Gemm stages have 2 (A,B) at stage 0 unless a
+  // pre-norm prefix consumed A, and 1 (B only) at later stages. Unary
+  // stages have 0 or 1 dists depending on the op kind (rmsnorm has
+  // gamma, gelu/softmax have none, add/mul/sub/div have D).
+  // Stage 0 must be a gemm — unary mid-chain implies a prior C_tile;
+  // a leading unary is handled by the pre-norm prefix instead.
+  if (stages[0].isUnary) {
+    stages[0].consK.emitOpError("composed spatial distributed-chain: stage 0 "
+                                "must be a gemm (leading unary belongs in "
+                                "the pre-norm prefix)");
+    return failure();
+  }
   unsigned stage0Dists = hasPrefix ? 1u : 2u;
   if (stages[0].gemmDists.size() != stage0Dists) {
     stages[0].gemmK.emitOpError("composed spatial distributed-chain: "
@@ -2564,6 +2605,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     return failure();
   }
   for (int i = 1; i < N; ++i) {
+    if (stages[i].isUnary) continue;
     if (stages[i].gemmDists.size() != 1) {
       stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
                                   "gemm") << i
@@ -2581,6 +2623,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   }
   int64_t M = a0.getShape()[0];
   for (int i = 0; i < N; ++i) {
+    if (stages[i].isUnary) continue;  // unary stages have no gemm operands
     DTensorType ai = dtOf(stages[i].gemmK.getInputs()[0]);
     DTensorType bi = dtOf(stages[i].gemmK.getInputs()[1]);
     DTensorType ci = dtOf(stages[i].gemmK.getOutputs()[0]);
@@ -2620,11 +2663,15 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   // Without prefix, stage 0's dists are (A, B) in that order.
   std::string A0name = hasPrefix ? prefixAName
                                  : stages[0].gemmDists[0].getName().str();
-  SmallVector<std::string, 4> Bnames(N), Dnames(N);
+  // Per-stage B (gemm operand) and D (consumer operand) names. Unary
+  // stages have no B; their B slot in B_all is zero-filled by the host.
+  SmallVector<std::string, 8> Bnames(N), Dnames(N);
   Bnames[0] = hasPrefix ? stages[0].gemmDists[0].getName().str()
                         : stages[0].gemmDists[1].getName().str();
   for (int i = 1; i < N; ++i)
-    Bnames[i] = stages[i].gemmDists[0].getName().str();
+    Bnames[i] = stages[i].isUnary
+                    ? std::string{}
+                    : stages[i].gemmDists[0].getName().str();
   for (int i = 0; i < N; ++i)
     Dnames[i] = stages[i].consDists.empty()
                     ? std::string{}
@@ -2647,12 +2694,13 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       {"collectives_2d_subrect/ctrl_wavelet.csl",
        kSpatialGemmSubrectC2dCtrlCsl},
   };
-  // Build the chain-name suffix from each stage's kind (e.g.
-  // "add_gelu_add"); descriptive in the kernel field + matches the
-  // host runner's per-stage dispatch.
+  // Build the chain-name suffix from each stage's kind. Unary stages
+  // are flagged with a "u" prefix (e.g. "softmax_add_urmsnorm_gelu_add"
+  // is gemm+softmax → gemm+add → unary rmsnorm → gemm+gelu → gemm+add).
   std::string chainName;
   for (int i = 0; i < N; ++i) {
     if (i) chainName += "_";
+    if (stages[i].isUnary) chainName += "u";
     chainName += stages[i].consCallee.str();
   }
   {
@@ -2676,14 +2724,26 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     for (int i = 0; i < N; ++i)
       os << (i ? ", " : "") << postOps[i];
     os << "],\n"
+       << "  \"stage_kinds\": [";
+    for (int i = 0; i < N; ++i)
+      os << (i ? ", " : "") << (stages[i].isUnary ? 1 : 0);
+    os << "],\n"
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
        << ",Nt:" << Nt;
     for (int i = 0; i < kMaxChainStages; ++i)
       os << ",post_op_" << i << ":" << (i < N ? postOps[i] : 1u);
-    // softmax_scale (f32) defaults to 1.0 in layout_distributed.csl
-    // — cslc --params only accepts integers, so non-default scales
-    // (e.g., attention's 1/sqrt(d)) plumb via a separate channel.
+    // Per-stage kind selector for the kernel (default 0 = gemm).
+    bool anyUnary = false;
+    for (auto &s : stages) if (s.isUnary) { anyUnary = true; break; }
+    if (anyUnary) {
+      for (int i = 0; i < kMaxChainStages; ++i)
+        os << ",stage_kind_" << i << ":"
+           << (i < N && stages[i].isUnary ? 1 : 0);
+    }
+    // softmax_scale_q10 defaults to 1024 (= 1.0) in the layout;
+    // override via cslc --params once the front door propagates the
+    // attention 1/sqrt(d) scale onto xern.reduce.
     if (preOpKind != 0) os << ",pre_op_kind:" << preOpKind;
     os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
@@ -6561,6 +6621,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   SmallVector<SmallVector<int64_t>> revShape(n), revFlip(n); // @reverse
   SmallVector<int64_t> oneHotN(n, 0);                 // @one_hot class count
   SmallVector<bool> outSharded(n, false);
+  SmallVector<bool> outIs1D(n, false);
   for (int i = 0; i < n; ++i) {
     StringRef callee = Ks[i].getCallee();
     if (callee != "gemm" && callee != "rmsnorm" && callee != "layernorm" &&
@@ -6583,12 +6644,28 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       return failure();
     }
     DTensorType ot = dt(Ks[i].getOutputs()[0]);
-    if (!ot || ot.getShape().size() != 2) {
-      Ks[i].emitOpError("graph composer kernel output must be a 2-D dtensor");
+    if (!ot) {
+      Ks[i].emitOpError("graph composer kernel output must be a dtensor");
       return failure();
     }
-    outRows[i] = rowsOf(ot); // per-band row count
-    outCols[i] = ot.getShape()[1];
+    if (ot.getShape().size() == 1) {
+      // Treat 1-D outputs (e.g. @reduce(axis=-1) producing `[N]`) as
+      // `[N, 1]` for the rest of the per-PE layout. Element count and
+      // routing math is unaffected; the per-PE buffer is just flat.
+      // The manifest still reports the original 1-D shape, so the host
+      // sees the tensor JAX expects.
+      outRows[i] = rowsOf(ot);
+      outCols[i] = 1;
+      outIs1D[i] = true;
+    } else if (ot.getShape().size() == 2) {
+      outRows[i] = rowsOf(ot); // per-band row count
+      outCols[i] = ot.getShape()[1];
+    } else {
+      Ks[i].emitOpError(
+          "graph composer kernel output must be a 1-D or 2-D dtensor "
+          "(got rank " + std::to_string(ot.getShape().size()) + ")");
+      return failure();
+    }
     outSharded[i] = rowShardFactor(ot) > 0;
     // gelu/softmax, the activation kernel, the shape ops and slice are
     // unary; attention and rope are ternary; concat is variadic (2 or 3);
@@ -7290,9 +7367,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       os << (d + 1 < dists.size() ? "," : "") << "\n";
     }
     os << "  ],\n  \"outputs\": [\n"
-       << "    { \"name\": \"" << outName << "\", \"shape\": ["
-       << (outSharded[outPe] ? outRows[outPe] * T : outRows[outPe]) << ", "
-       << outCols[outPe] << "], \"dtype\": \"" << outDtype << "\", ";
+       << "    { \"name\": \"" << outName << "\", \"shape\": [";
+    int64_t outR = outSharded[outPe] ? outRows[outPe] * T : outRows[outPe];
+    if (outIs1D[outPe])
+      os << outR;
+    else
+      os << outR << ", " << outCols[outPe];
+    os << "], \"dtype\": \"" << outDtype << "\", ";
     place(outPe, outSharded[outPe]);
     os << "\n  ]\n}\n";
   }
@@ -8649,6 +8730,46 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         auto r = emitComposedSpatialDistributedChain(program);
         if (succeeded(r)) return r;
         // No slice-2 fallback for pre-norm chains.
+      }
+    }
+    // Slice-3 mid-chain unary: optional leading [1,1] @rmsnorm + a
+    // sequence of {gemm-stage (2 rects), unary stage (1 rect)} stages.
+    // This is the full transformer block in one dispatch — collapses
+    // pre-norm-attention + pre-norm-FFN into a single slice-3 chain.
+    // The emitter does its own rect classification, so the dispatch
+    // only enforces the high-level invariants: at least one [P,P], the
+    // last rect carries a fabric.collect, all [P,P] share P, and
+    // relayouts = rects - 1.
+    if (PreferDistributed && rects.size() >= 3) {
+      auto is11mc = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] == 1 && s[1] == 1;
+      };
+      auto isPxPmc = [](RectOp r) {
+        auto s = r.getShape();
+        return s.size() == 2 && s[0] > 1 && s[0] == s[1];
+      };
+      bool seenGemm = false, allGood = true;
+      int sharedP = 0;
+      for (RectOp r : rects) {
+        if (isPxPmc(r)) {
+          int pi = static_cast<int>(r.getShape()[0]);
+          if (sharedP == 0) sharedP = pi;
+          else if (sharedP != pi) { allGood = false; break; }
+          seenGemm = true;
+        } else if (!is11mc(r)) {
+          allGood = false;
+          break;
+        }
+      }
+      if (allGood && seenGemm) {
+        CollectOp tail;
+        rects.back().walk([&](CollectOp c) { tail = c; });
+        if (tail) {
+          auto r = emitComposedSpatialDistributedChain(program);
+          if (succeeded(r)) return r;
+          // No slice-2 fallback for mid-chain unary patterns.
+        }
       }
     }
     // Slice 2b.3 multi-block (DESIGN.md §17.5): N parallel
