@@ -16,6 +16,31 @@ param P: u16;
 param Mt: u16;
 param Kt: u16;
 param Nt: u16;
+
+// Per-stage Kt_<i> / Nt_<i> — for multi-stage non-square chains.
+// Default to global Kt / Nt so square chains stay bit-identical.
+param Kt_0: u16 = Kt; param Nt_0: u16 = Nt;
+param Kt_1: u16 = Kt; param Nt_1: u16 = Nt;
+param Kt_2: u16 = Kt; param Nt_2: u16 = Nt;
+param Kt_3: u16 = Kt; param Nt_3: u16 = Nt;
+param Kt_4: u16 = Kt; param Nt_4: u16 = Nt;
+param Kt_5: u16 = Kt; param Nt_5: u16 = Nt;
+param Kt_6: u16 = Kt; param Nt_6: u16 = Nt;
+param Kt_7: u16 = Kt; param Nt_7: u16 = Nt;
+param Kt_8: u16 = Kt; param Nt_8: u16 = Nt;
+param Kt_9: u16 = Kt; param Nt_9: u16 = Nt;
+param Kt_10: u16 = Kt; param Nt_10: u16 = Nt;
+param Kt_11: u16 = Kt; param Nt_11: u16 = Nt;
+param Kt_12: u16 = Kt; param Nt_12: u16 = Nt;
+param Kt_13: u16 = Kt; param Nt_13: u16 = Nt;
+param Kt_14: u16 = Kt; param Nt_14: u16 = Nt;
+param Kt_15: u16 = Kt; param Nt_15: u16 = Nt;
+param Kt_max: u16 = Kt;
+param Nt_max: u16 = Nt;
+// Largest per-stage Kt_<i> * Nt_<i> — drives B_curr / B_buffer
+// sizing. Defaults to Kt * Nt (square chains). The emitter sets it
+// to max(Kt_<i> * Nt_<i>) for non-square multi-stage chains.
+param B_CURR_LEN: u16 = Kt * Nt;
 // Per-stage post-op kinds (1=add, 2=gelu, 3=mul, 4=sub, 5=div, 6=rmsnorm).
 // The emitter passes one per stage; only the first `num_stages` of them
 // are read on the device side. Defaults preserve the single-stage MVP.
@@ -56,6 +81,11 @@ param stage_kind_15: u16 = 0;
 // Number of SUMMA + post-op stages run sequentially in place. Default 1
 // preserves the single-stage MVP behaviour.
 param num_stages: u16 = 1;
+// Total B_all / D_all length in f32 slots — for square chains defaults
+// to num_stages * Kt * Nt (resp. Mt * Nt); the emitter overrides for
+// non-square multi-stage chains with the sum of per-stage sizes.
+param B_ALL_LEN: u16 = num_stages * Kt * Nt;
+param D_ALL_LEN: u16 = num_stages * Mt * Nt;
 // chain_mode: 0 = chained (C->A between stages); 1 = shared-input
 // (A_tile stays loaded, C accumulates Σ A @ B_k). See pe_distributed.csl.
 param chain_mode: u16 = 0;
@@ -100,6 +130,25 @@ layout {
         .memcpy_params = memcpy_params_summa,
         .c2d_params = c2d_params,
         .P = P, .Mt = Mt, .Kt = Kt, .Nt = Nt,
+        .Kt_0 = Kt_0, .Nt_0 = Nt_0,
+        .Kt_1 = Kt_1, .Nt_1 = Nt_1,
+        .Kt_2 = Kt_2, .Nt_2 = Nt_2,
+        .Kt_3 = Kt_3, .Nt_3 = Nt_3,
+        .Kt_4 = Kt_4, .Nt_4 = Nt_4,
+        .Kt_5 = Kt_5, .Nt_5 = Nt_5,
+        .Kt_6 = Kt_6, .Nt_6 = Nt_6,
+        .Kt_7 = Kt_7, .Nt_7 = Nt_7,
+        .Kt_8 = Kt_8, .Nt_8 = Nt_8,
+        .Kt_9 = Kt_9, .Nt_9 = Nt_9,
+        .Kt_10 = Kt_10, .Nt_10 = Nt_10,
+        .Kt_11 = Kt_11, .Nt_11 = Nt_11,
+        .Kt_12 = Kt_12, .Nt_12 = Nt_12,
+        .Kt_13 = Kt_13, .Nt_13 = Nt_13,
+        .Kt_14 = Kt_14, .Nt_14 = Nt_14,
+        .Kt_15 = Kt_15, .Nt_15 = Nt_15,
+        .Kt_max = Kt_max, .Nt_max = Nt_max,
+        .B_CURR_LEN = B_CURR_LEN,
+        .B_ALL_LEN = B_ALL_LEN, .D_ALL_LEN = D_ALL_LEN,
         .post_op_0 = post_op_0,
         .post_op_1 = post_op_1,
         .post_op_2 = post_op_2,

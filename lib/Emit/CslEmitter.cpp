@@ -2781,22 +2781,25 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   }
   // Per-stage per-PE tile dims.
   SmallVector<int64_t, 16> stageKt(N, 0), stageNt(N, 0);
-  int64_t Kt_max = 0, Nt_max = 0;
+  int64_t Kt_max = 0, Nt_max = 0, B_CURR_LEN = 0;
   int64_t B_ALL_LEN = 0, D_ALL_LEN = 0;
   for (int i = 0; i < N; ++i) {
     stageKt[i] = stageK[i] / P;
     stageNt[i] = stageN[i] / P;
     if (stageKt[i] > Kt_max) Kt_max = stageKt[i];
     if (stageNt[i] > Nt_max) Nt_max = stageNt[i];
-    // B_all only allocates real slabs for gemm stages — unary stages
-    // skip SUMMA and don't read a B slab.
-    if (!stages[i].isUnary) {
-      B_ALL_LEN += stageKt[i] * stageNt[i];
-    }
-    // D_all carries any stage with a host operand (add/mul/sub/div).
-    // gelu / softmax / rmsnorm have none — they contribute zero slots.
-    bool hasD = !stages[i].consDists.empty();
-    if (hasD) D_ALL_LEN += static_cast<int64_t>(M / P) * stageNt[i];
+    int64_t prod = stageKt[i] * stageNt[i];
+    if (prod > B_CURR_LEN) B_CURR_LEN = prod;
+    // The kernel's B_off / D_off advance every stage by cur_B_LEN_packed
+    // (= Kt_<i> * Nt_<i>) / cur_D_LEN_packed (= Mt * Nt_<i>), so the
+    // host must pack a same-sized slab at every stage even when the
+    // stage doesn't actually use B (unary) or D (gelu/rmsnorm/softmax).
+    // The unused slabs are zero-filled by the runner — the kernel just
+    // doesn't read them. This matches the pre-extension single-Kt/Nt
+    // layout (slab_size = num_stages * Kt * Nt) bit-identical for
+    // square chains.
+    B_ALL_LEN += stageKt[i] * stageNt[i];
+    D_ALL_LEN += static_cast<int64_t>(M / P) * stageNt[i];
   }
   // For the manifest's legacy Kt/Nt fields (which the host runner used
   // to size square chains), use stage 0's values — that's what
@@ -2954,6 +2957,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
            << ",Nt_" << i << ":" << stageNt[i];
       }
       os << ",Kt_max:" << Kt_max << ",Nt_max:" << Nt_max
+         << ",B_CURR_LEN:" << B_CURR_LEN
          << ",B_ALL_LEN:" << B_ALL_LEN << ",D_ALL_LEN:" << D_ALL_LEN;
     }
     // softmax_scale_q10: round-trip the precomputed scale into the
@@ -2986,8 +2990,12 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
        << Cb << ", " << Rb << "], \"tiling\": \"cliff_stacked\", "
        << "\"slab_size\": " << B_ALL_LEN << ", \"stage_count\": " << N
        << ", \"stage_slab_sizes\": [";
+    // Slab sizes always include the stage's full Kt_<i> * Nt_<i> —
+    // the host fills unary slabs with zeros so the device's per-stage
+    // B_off advance lands on the same offsets the prior single-Kt/Nt
+    // path used. The kernel never reads unary slabs.
     for (int i = 0; i < N; ++i)
-      os << (i ? ", " : "") << (stages[i].isUnary ? 0 : (stageKt[i] * stageNt[i]));
+      os << (i ? ", " : "") << (stageKt[i] * stageNt[i]);
     os << "], \"stage_Kts\": [";
     for (int i = 0; i < N; ++i) os << (i ? ", " : "") << stageKt[i];
     os << "], \"stage_Nts\": [";
@@ -3009,12 +3017,12 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
          << "\"cliff_stacked\", \"slab_size\": " << D_ALL_LEN
          << ", \"stage_count\": " << N << ", \"stage_slab_sizes\": [";
-      for (int i = 0; i < N; ++i) {
-        bool hasD = !stages[i].consDists.empty();
-        unsigned k = (i < (int)postOps.size()) ? postOps[i] : 0u;
-        bool needsD = hasD && (k == 1 || k == 3 || k == 4 || k == 5);
-        os << (i ? ", " : "") << (needsD ? (Mt * stageNt[i]) : 0);
-      }
+      // D_all always includes Mt * Nt_<i> per stage — zero-filled by
+      // the runner for stages without a host D (gelu / softmax /
+      // rmsnorm / unary). The device's D_off advance is uniform per
+      // stage so the offsets land correctly.
+      for (int i = 0; i < N; ++i)
+        os << (i ? ", " : "") << (Mt * stageNt[i]);
       os << "], \"stage_Nts\": [";
       for (int i = 0; i < N; ++i) os << (i ? ", " : "") << stageNt[i];
       os << "], \"stage_names\": [";

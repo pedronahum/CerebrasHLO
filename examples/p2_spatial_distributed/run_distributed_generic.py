@@ -121,6 +121,35 @@ def stack_per_stage(per_stage, P, Q, slab_size):
     return out
 
 
+def stack_per_stage_var(per_stage, slab_sizes, P, Q):
+    """Like stack_per_stage but with VARIABLE per-stage slab sizes —
+    each `per_stage[k]` is a (P, Q, slab_sizes[k]) cliff (or None for
+    zero-fill slots). Returns (P, Q, sum(slab_sizes)) packed back-to-
+    back. Stages with slab_sizes[k] == 0 contribute nothing."""
+    total = int(sum(slab_sizes))
+    if total == 0:
+        return np.zeros((P, Q, 0), dtype=np.float32)
+    dtype = np.float32
+    for s in per_stage:
+        if s is not None:
+            dtype = s.dtype
+            break
+    out = np.zeros((P, Q, total), dtype=dtype)
+    off = 0
+    for k, sz in enumerate(slab_sizes):
+        if sz == 0:
+            continue
+        cliff = per_stage[k]
+        if cliff is None:
+            off += sz
+            continue
+        for r in range(P):
+            for c in range(Q):
+                out[r, c, off : off + sz] = cliff[r, c]
+        off += sz
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--artifact", required=True)
@@ -234,6 +263,19 @@ def main() -> int:
         # manifests without stage_kinds default to all-gemm.
         stage_kinds = m.get("stage_kinds", [0] * num_stages)
         assert len(stage_kinds) == num_stages
+        # Per-stage shapes — falls back to (Kt, Nt) for square chains
+        # (matches the pre-extension behavior). stage_Kts / stage_Nts
+        # are emitted by the emitter from the actual per-stage gemm
+        # operand shapes.
+        stage_Kts = m.get("stage_Kts", [Kt] * num_stages)
+        stage_Nts = m.get("stage_Nts", [Nt] * num_stages)
+        assert len(stage_Kts) == num_stages
+        assert len(stage_Nts) == num_stages
+        # Per-stage K / N in elements. K_0 from manifest's A input shape.
+        Ks = [stage_Kts[i] * P for i in range(num_stages)]
+        Ns = [stage_Nts[i] * P for i in range(num_stages)]
+        K_in = Ks[0]  # chain input K = stage 0's K
+        N_out = Ns[-1]  # chain output N = last stage's N
         # softmax_scale: pre-scale baked into softmax post-op stages
         # (e.g., 1/sqrt(d) for scaled-dot-product attention). 1.0 is
         # plain softmax. The host runner threads this into softmax_ref.
@@ -245,44 +287,60 @@ def main() -> int:
         labels = [("u" if sk == 1 else "") + n
                   for sk, n in zip(stage_kinds, op_names)]
         print(f"[dist-gen] stages: {prefix}{' -> '.join(labels)}")
+        print(f"[dist-gen] per-stage K: {Ks}, N: {Ns}")
         any_D = any(k in (1, 3, 4, 5) for k in post_ops)
         any_gamma = any(k == 6 for k in post_ops)
 
         # bf16 mode (DESIGN.md §5.4): host rounds inputs to bf16 precision
         # before h2d; output is narrowed back to bf16 for parity check.
         host_dtype = m.get("host_dtype", "f32")
-        A = cast_host(rng.random((M, K), dtype=np.float32), host_dtype)
-        Bs = [(np.zeros((M, M), dtype=np.float32) if stage_kinds[k] == 1
-               else cast_host(rng.random((M, M), dtype=np.float32), host_dtype))
+        A = cast_host(rng.random((M, K_in), dtype=np.float32), host_dtype)
+        # Per-stage B has shape (K_<i>, N_<i>); unary stages have no B.
+        Bs = [(np.zeros((Ks[k], Ns[k]), dtype=np.float32) if stage_kinds[k] == 1
+               else cast_host(rng.random((Ks[k], Ns[k]), dtype=np.float32),
+                              host_dtype))
               for k in range(num_stages)]
-        # Pre-norm gamma (length N), used only if pre_op == 6.
-        pre_gamma = (cast_host(rng.random((M,), dtype=np.float32), host_dtype)
+        # Pre-norm gamma — length-K_0 vector (normalizes along the K dim
+        # of A_0). Used only if pre_op == 6.
+        pre_gamma = (cast_host(rng.random((K_in,), dtype=np.float32), host_dtype)
                      if pre_op == 6 else None)
-        # D per stage if the kind takes one, else a zero slab (the
-        # device-side apply_post_op ignores it anyway).
-        Ds = [(cast_host(rng.random((M, M), dtype=np.float32), host_dtype)
-               if k in (1, 3, 4, 5) else np.zeros((M, M), dtype=np.float32))
-              for k in post_ops]
-        # Gamma per stage (length N) for rmsnorm stages; zeros for the rest.
-        gammas = [(cast_host(rng.random((M,), dtype=np.float32), host_dtype)
-                   if k == 6 else np.zeros((M,), dtype=np.float32))
-                  for k in post_ops]
+        # D per stage (shape (M, N_<i>)) if the kind takes one, else a
+        # zero slab (the device-side apply_post_op ignores it anyway).
+        Ds = [(cast_host(rng.random((M, Ns[k]), dtype=np.float32), host_dtype)
+               if pk in (1, 3, 4, 5) else np.zeros((M, Ns[k]), dtype=np.float32))
+              for k, pk in enumerate(post_ops)]
+        # Gamma per stage (length-N_<k>) for rmsnorm stages; zeros for the rest.
+        gammas = [(cast_host(rng.random((Ns[k],), dtype=np.float32), host_dtype)
+                   if pk == 6 else np.zeros((Ns[k],), dtype=np.float32))
+                  for k, pk in enumerate(post_ops)]
 
-        B_all = stack_per_stage([to_cliff(B, P, P) for B in Bs],
-                                P, P, Kt * Nt)
+        # Per-stage cliff-distributed slabs. Each PE owns Kt_<i>*Nt_<i>
+        # elements per stage; we lay them back-to-back via the variable
+        # stacker. Every stage carries a slab (unary / D-less stages
+        # get zero-filled slots) so the device's per-stage B_off /
+        # D_off advance lands on the right offsets.
+        b_slab_sizes = [stage_Kts[k] * stage_Nts[k] for k in range(num_stages)]
+        b_cliffs = [None if stage_kinds[k] == 1 else to_cliff(Bs[k], P, P)
+                    for k in range(num_stages)]
+        B_all = stack_per_stage_var(b_cliffs, b_slab_sizes, P, P)
+        # D slab is Mt * Nt_<i> per stage. Stages that don't actually
+        # use D (gelu / softmax / rmsnorm / unary) still allocate the
+        # slot — zero-filled — to keep the per-stage offset model.
+        d_slab_sizes = [Mt * stage_Nts[k] for k in range(num_stages)]
         if any_D:
-            D_all = stack_per_stage([to_cliff(D, P, P) for D in Ds],
-                                    P, P, Mt * Nt)
+            d_cliffs = [(to_cliff(Ds[k], P, P) if pk in (1, 3, 4, 5) else None)
+                        for k, pk in enumerate(post_ops)]
+            D_all = stack_per_stage_var(d_cliffs, d_slab_sizes, P, P)
         if any_gamma:
-            # Per-stage gamma: each stage builds a (P, P, Nt) slab as in
+            # Per-stage gamma: each stage builds a (P, P, Nt_<k>) slab as in
             # the 1-stage rmsnorm path, then we stack N of those along
-            # the per-PE axis. Each PE ends up with num_stages*Nt slots.
+            # the per-PE axis. Each PE ends up with sum(Nt_<k>) slots.
             per_stage_g = []
-            for g in gammas:
-                g_blocks = np.zeros((P, P, Nt), dtype=np.float32)
+            for k, g in enumerate(gammas):
+                g_blocks = np.zeros((P, P, stage_Nts[k]), dtype=np.float32)
                 for px in range(P):
                     for py in range(P):
-                        g_blocks[py, px] = g[px * Nt:(px + 1) * Nt]
+                        g_blocks[py, px] = g[px * stage_Nts[k]:(px + 1) * stage_Nts[k]]
                 per_stage_g.append(g_blocks)
             gamma_all = np.concatenate(per_stage_g, axis=2)
 
@@ -296,37 +354,40 @@ def main() -> int:
             B_all = pack_bf16_pairs(B_all)
             if any_D:
                 D_all = pack_bf16_pairs(D_all)
-        a_elems = Mt * Kt // 2 if host_dtype == "bf16" else Mt * Kt
-        b_elems = num_stages * Kt * Nt // 2 if host_dtype == "bf16" \
-                                            else num_stages * Kt * Nt
-        d_elems = num_stages * Mt * Nt // 2 if host_dtype == "bf16" \
-                                            else num_stages * Mt * Nt
+        Kt_in = stage_Kts[0]
+        a_elems = Mt * Kt_in // 2 if host_dtype == "bf16" else Mt * Kt_in
+        b_total = int(sum(b_slab_sizes))
+        b_elems = b_total // 2 if host_dtype == "bf16" else b_total
+        d_total = int(sum(d_slab_sizes)) if any_D else 0
+        d_elems = d_total // 2 if host_dtype == "bf16" else d_total
+        Nt_out = stage_Nts[-1]
         with CerebrasRuntime(args.artifact) as rt:
             rt.h2d("A", A_cliff, P, P, a_elems, x=Cb, y=Rb)
             rt.h2d("B", B_all, P, P, b_elems, x=Cb, y=Rb)
             if any_D:
                 rt.h2d("D", D_all, P, P, d_elems, x=Cb, y=Rb)
             if any_gamma:
-                rt.h2d("gamma", gamma_all, P, P, num_stages * Nt, x=Cb, y=Rb)
+                gamma_total = int(sum(stage_Nts))
+                rt.h2d("gamma", gamma_all, P, P, gamma_total, x=Cb, y=Rb)
             if pre_op == 6:
-                # Pre-norm gamma — length-N vector sliced by column
-                # across the block (same layout as a single-stage rmsnorm
-                # gamma; cf. the one-stage path above).
-                g_blocks = np.zeros((P, P, Nt), dtype=np.float32)
+                # Pre-norm gamma — length-K_0 vector sliced by column
+                # across the block; per-PE owns Kt_0 = stage 0's Kt.
+                g_blocks = np.zeros((P, P, Kt_in), dtype=np.float32)
                 for px in range(P):
                     for py in range(P):
-                        g_blocks[py, px] = pre_gamma[px * Nt:(px + 1) * Nt]
-                rt.h2d("pre_gamma", g_blocks, P, P, Nt, x=Cb, y=Rb)
+                        g_blocks[py, px] = pre_gamma[px * Kt_in:(px + 1) * Kt_in]
+                rt.h2d("pre_gamma", g_blocks, P, P, Kt_in, x=Cb, y=Rb)
             rt.launch(m["launch"])
-            # Storage-bf16 narrows C_tile → C_out (Mt*Nt/2 packed slots)
+            # Storage-bf16 narrows C_tile → C_out (Mt*Nt_out/2 packed slots)
             # on device; read half the count and unpack back to f32.
-            c_elems = Mt * Nt // 2 if host_dtype == "bf16" else Mt * Nt
+            c_per_pe = Mt * Nt_out
+            c_elems = c_per_pe // 2 if host_dtype == "bf16" else c_per_pe
             flat = rt.d2h("C", P, P, c_elems, dtype=np.float32, x=Cb, y=Rb)
             if host_dtype == "bf16":
                 # Reshape per-PE then unpack each PE's slab.
                 packed = flat.reshape(P, P, c_elems)
-                flat = unpack_bf16_pairs(packed, Mt * Nt).reshape(-1)
-        Y = from_cliff(flat, P, P, Mt * Nt, M, N)
+                flat = unpack_bf16_pairs(packed, c_per_pe).reshape(-1)
+        Y = from_cliff(flat, P, P, c_per_pe, M, N_out)
         if pre_op == 6:
             Y_ref = rmsnorm_ref(A, pre_gamma)
         else:

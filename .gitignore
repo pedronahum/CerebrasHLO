@@ -266,3 +266,7 @@ examples/p2_prenorm_ffn/csl_bf16/
 # non-square gemm demo: generated CSL and fabric MLIR
 examples/p2_nonsq_gemm/csl*/
 examples/p2_nonsq_gemm/*.fabric.mlir
+
+# non-square multi-stage FFN demo: generated CSL and fabric MLIR
+examples/p2_ffn_nonsq/csl*/
+examples/p2_ffn_nonsq/*.fabric.mlir

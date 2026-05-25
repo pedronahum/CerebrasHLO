@@ -209,13 +209,34 @@ all post-ops work:
 | `nonsq_gemm_rmsnorm` | 64, 64, 128 | 272,356 | non-square + rmsnorm |
 | `nonsq_gemm_add_bf16` | 64, 64, 256 | 495,271 | + full bf16+A+C+Bbuf |
 
-Multi-stage non-square chains (e.g., a single dispatch holding a
-(D, D, 4D) FFN expand then (D, 4D, D) project) still need per-stage
-Kt_<i> / Nt_<i> params plus running B/D offsets in the kernel — the
-remaining work for the full FFN sub-block. The single-stage MVP is
-the platform: every per-stage kind that works square works
-non-square (add, gelu, rmsnorm, softmax, mul, sub, div), and bf16
-storage carries through end-to-end.
+Multi-stage non-square chains land too — see below.
+
+### Multi-stage non-square chains (FFN-shape fusion)
+
+The slice-3 substrate now fuses **real-shape FFN** in one dispatch.
+Stage 0 expands `(M, D) @ (D, 4D) → (M, 4D)` with gelu; stage 1
+projects `(M, 4D) @ (4D, D) → (M, D)` and adds the residual — both
+in a single P×P sub-rect with the intermediate staying cliff-sharded
+through the inter-stage boundary. The kernel threads per-stage
+`Kt_<i>` / `Nt_<i>` params through SUMMA / compute / post-op, with
+running `B_off` / `D_off` offsets advancing by `cur_B_LEN_packed()`
+/ `cur_D_LEN_packed()` at every `finish_current_stage`. `B_curr` /
+`B_buffer` are sized to the largest per-stage `Kt_<i> * Nt_<i>`
+(not `Kt_max * Nt_max`) so the FFN footprint stays bounded.
+
+| Case | Shape | Cycles | Storage |
+|---|---|---:|---|
+| `ffn_nonsq` | M=64 D=64 4D=256 (gelu+add) | 746,477 | f32 |
+| `ffn_nonsq_bf16` | same | 904,031 | bf16+A+C+Bbuf |
+
+At M=64 with D=64 the expand is 4× compute vs the square case — so
+the fused FFN is naturally heavier than the square `prenorm_ffn`
+(244k cycles) which only ran (16, 16, 16) gemms. The real win is
+the cross-stage boundary: the 4D-wide intermediate stays distributed
+across all P×P PEs without a gather/route/scatter to redistribute
+it. f32 transformer_block stays at 467,996 cycles (the cur_Kt /
+cur_Nt function-call overhead vs the prior 468,603 baseline is
+~0.13% — square chains still constant-fold through the helper).
 
 ## Honest caveats
 

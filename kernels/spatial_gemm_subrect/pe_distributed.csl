@@ -21,7 +21,11 @@
 param c2d_params;
 param memcpy_params;
 
-// Matrix size params (square chain — Mt = Kt = Nt enforced by emitter).
+// Matrix size params. Mt is constant across the chain (M dim doesn't
+// change between stages). Kt and Nt are the GLOBAL defaults — for a
+// single-stage program, or for multi-stage chains where every stage
+// shares the same (Kt, Nt). Multi-stage non-square chains override
+// the per-stage Kt_<i> / Nt_<i> below.
 param Mt: i16;
 param Kt: i16;
 param Nt: i16;
@@ -31,6 +35,50 @@ param P: u16;
 
 // Number of sequential SUMMA + post-op stages (>= 1).
 param num_stages: u16 = 1;
+
+// Per-stage Kt and Nt — let a chain interleave (Mt, Kt_i, Nt_i)
+// shapes. Defaults to the global Kt / Nt so square chains (and the
+// pre-existing tests) stay bit-identical. The chain rule is enforced
+// at emit time: Kt_<i> = Nt_<i-1> for i > 0. The kernel uses cur_Kt()
+// / cur_Nt() to dispatch on current_stage; for the default case those
+// reduce to constant Kt / Nt and the existing fast paths are unchanged.
+param Kt_0: i16 = Kt; param Nt_0: i16 = Nt;
+param Kt_1: i16 = Kt; param Nt_1: i16 = Nt;
+param Kt_2: i16 = Kt; param Nt_2: i16 = Nt;
+param Kt_3: i16 = Kt; param Nt_3: i16 = Nt;
+param Kt_4: i16 = Kt; param Nt_4: i16 = Nt;
+param Kt_5: i16 = Kt; param Nt_5: i16 = Nt;
+param Kt_6: i16 = Kt; param Nt_6: i16 = Nt;
+param Kt_7: i16 = Kt; param Nt_7: i16 = Nt;
+param Kt_8: i16 = Kt; param Nt_8: i16 = Nt;
+param Kt_9: i16 = Kt; param Nt_9: i16 = Nt;
+param Kt_10: i16 = Kt; param Nt_10: i16 = Nt;
+param Kt_11: i16 = Kt; param Nt_11: i16 = Nt;
+param Kt_12: i16 = Kt; param Nt_12: i16 = Nt;
+param Kt_13: i16 = Kt; param Nt_13: i16 = Nt;
+param Kt_14: i16 = Kt; param Nt_14: i16 = Nt;
+param Kt_15: i16 = Kt; param Nt_15: i16 = Nt;
+
+// Compile-time upper bounds for buffer sizing. Default to Kt/Nt for
+// square chains (no buffer growth). For non-square multi-stage the
+// emitter sets these to max(Kt_<i>) / max(Nt_<i>) — the wide-axis
+// stage drives the A/C/D-tile footprint.
+param Kt_max: i16 = Kt;
+param Nt_max: i16 = Nt;
+
+// Per-PE B_curr / B_buffer footprint. Sized to max(Kt_<i> * Nt_<i>) —
+// the LARGEST per-stage B slab — instead of Kt_max * Nt_max so the
+// FFN expand-project chain (Kt_max = 4Mt, Nt_max = 4Mt, but each
+// stage's actual product is Mt * 4Mt = 4 Mt^2, not 16 Mt^2) doesn't
+// blow the SRAM budget. Defaults to Kt * Nt for square chains.
+param B_CURR_LEN: i16 = Kt * Nt;
+
+// Total sizes of B_all / D_all in f32 slots (post-bf16-packing if
+// applicable). Default to num_stages * Kt * Nt (square uniform); the
+// emitter overrides this to the sum of per-stage (Kt_<i> * Nt_<i>)
+// when non-square stages are present.
+param B_ALL_LEN: u16 = num_stages * @as(u16, Kt) * @as(u16, Nt);
+param D_ALL_LEN: u16 = num_stages * @as(u16, Mt) * @as(u16, Nt);
 
 // chain_mode controls how state flows between stages:
 //   0 (chained, default) — C_tile is promoted to A_tile + zeroed before
@@ -153,58 +201,69 @@ param bf16_storage: u16 = 0;
 
 // Local A_tile holds the current stage's A. Stage 0: host-loaded.
 // Stage k>0: narrowed from C_tile by narrow_c_to_a_packed() (bf16
-// mode) or copied by @fmovs (f32 mode) in start_stage().
-const A_LEN: u16 = @as(u16, Mt) * @as(u16, Kt);
+// mode) or copied by @fmovs (f32 mode) in start_stage(). Size by
+// Kt_max — the widest stage drives the per-PE A footprint; smaller
+// stages just use a leading prefix of the same buffer.
+const A_LEN_MAX: u16 = @as(u16, Mt) * @as(u16, Kt_max);
 const A_BACKED_LEN: u16 = if (bf16_storage == 1)
-    A_LEN / @as(u16, 2)
+    A_LEN_MAX / @as(u16, 2)
   else
-    A_LEN;
+    A_LEN_MAX;
 var A_tile = @zeros([A_BACKED_LEN]f32);
 var A_buffer = @zeros([A_BACKED_LEN]f32);
 // Per-column widened scratch for the SUMMA inner loop in bf16 mode
 // (Mt f32 = 128 bytes at Mt=32). Populated once per outer-k by
 // unpacking Mt/2 u32 slots from A_tile/A_buffer.
 var A_col = @zeros([Mt]f32);
-var C_tile = @zeros([Mt*Nt]f32);
+// C_tile sized by Nt_max (the widest stage's output). For non-square
+// chains the actual per-stage extent is Mt * cur_Nt().
+const C_LEN_MAX: u16 = @as(u16, Mt) * @as(u16, Nt_max);
+var C_tile = @zeros([C_LEN_MAX]f32);
 // Output bf16-packed mirror of C_tile, populated by
 // narrow_c_to_c_out_packed() at every unblock point in bf16 mode.
 // Halved size — each f32 slot holds 2 packed bf16 (the same wire
 // format we use for A/B/D). f32 mode allocates a single placeholder
 // slot to avoid type complications; the kernel never touches it.
 const C_OUT_LEN: u16 = if (bf16_storage == 1)
-    (@as(u16, Mt) * @as(u16, Nt)) / @as(u16, 2)
+    C_LEN_MAX / @as(u16, 2)
   else
     @as(u16, 1);
 var C_out = @zeros([C_OUT_LEN]f32);
 
-// Per-stage host operands. Stage k's B lives at B_all[k*B_LEN..],
-// stage k's D at D_all[k*D_LEN..]. In bf16 mode these are half-sized
-// f32 with packed bf16 — see widen_b/d_into_curr().
-const B_LEN: u16 = @as(u16, Kt) * @as(u16, Nt);
-const D_LEN: u16 = @as(u16, Mt) * @as(u16, Nt);
+// Per-stage host operands. Stage k's B lives at B_all[B_off..],
+// stage k's D at D_all[D_off..]. B_off / D_off are running offsets
+// updated in advance_stage by cur_B_LEN_packed() / cur_D_LEN_packed()
+// (= Kt_<k> * Nt_<k> / packing in bf16). In bf16 mode these are
+// half-sized f32 with packed bf16 — see widen_b/d_into_curr().
 const B_BACKED_LEN: u16 = if (bf16_storage == 1)
-    num_stages * B_LEN / @as(u16, 2)
+    B_ALL_LEN / @as(u16, 2)
   else
-    num_stages * B_LEN;
+    B_ALL_LEN;
 const D_BACKED_LEN: u16 = if (bf16_storage == 1)
-    num_stages * D_LEN / @as(u16, 2)
+    D_ALL_LEN / @as(u16, 2)
   else
-    num_stages * D_LEN;
+    D_ALL_LEN;
 var B_all = @zeros([B_BACKED_LEN]f32);
 var D_all = @zeros([D_BACKED_LEN]f32);
-var B_curr = @zeros([B_LEN]f32);
-var D_curr = @zeros([D_LEN]f32);
+// Per-PE widened scratches. B_curr is sized by B_CURR_LEN (the
+// LARGEST per-stage Kt_<i> * Nt_<i>, emitter-provided) — see the
+// rationale above. D_curr is Mt * Nt_max — D's K dim is always M so
+// Mt * widest Nt covers any per-stage D.
+const D_CURR_LEN: u16 = @as(u16, Mt) * @as(u16, Nt_max);
+var B_curr = @zeros([B_CURR_LEN]f32);
+var D_curr = @zeros([D_CURR_LEN]f32);
 
 // In-flight B broadcast staging buffer (reused across stages). In
 // bf16 mode this is bf16-packed (half size) — the broadcast sender
 // uses B_all directly (already packed) as its source, the receiver
 // writes packed bytes into B_buffer, and y_done widens into B_curr
 // before compute. A_buffer (declared above) follows the same packed
-// pattern. f32 mode keeps the full f32 buffer.
+// pattern. f32 mode keeps the full f32 buffer. Sized to the largest
+// per-stage Kt_<i>*Nt_<i> so the receiver can land any stage's B.
 const B_BUF_LEN: u16 = if (bf16_storage == 1)
-    (@as(u16, Kt) * @as(u16, Nt)) / @as(u16, 2)
+    @as(u16, B_CURR_LEN) / @as(u16, 2)
   else
-    @as(u16, Kt) * @as(u16, Nt);
+    @as(u16, B_CURR_LEN);
 var B_buffer = @zeros([B_BUF_LEN]f32);
 
 // Slice-3 rmsnorm workspace. gamma is per-stage in cliff: stage k's
@@ -289,14 +348,79 @@ fn bf16_to_f32_scalar(b: u16) f32 {
   return @bitcast(f32, u);
 }
 
+// Per-stage Kt and Nt — dispatch on current_stage. For the default
+// square-chain case all per-stage params equal Kt/Nt, so the constant-
+// folded path through these helpers is identical to reading Kt / Nt
+// directly. Multi-stage non-square chains thread the actual per-stage
+// shapes via the emitter setting Kt_<i> / Nt_<i> in cslc params.
+fn cur_Kt() i16 {
+  if (current_stage == @as(u16, 0))  return Kt_0;
+  if (current_stage == @as(u16, 1))  return Kt_1;
+  if (current_stage == @as(u16, 2))  return Kt_2;
+  if (current_stage == @as(u16, 3))  return Kt_3;
+  if (current_stage == @as(u16, 4))  return Kt_4;
+  if (current_stage == @as(u16, 5))  return Kt_5;
+  if (current_stage == @as(u16, 6))  return Kt_6;
+  if (current_stage == @as(u16, 7))  return Kt_7;
+  if (current_stage == @as(u16, 8))  return Kt_8;
+  if (current_stage == @as(u16, 9))  return Kt_9;
+  if (current_stage == @as(u16, 10)) return Kt_10;
+  if (current_stage == @as(u16, 11)) return Kt_11;
+  if (current_stage == @as(u16, 12)) return Kt_12;
+  if (current_stage == @as(u16, 13)) return Kt_13;
+  if (current_stage == @as(u16, 14)) return Kt_14;
+  return Kt_15;
+}
+fn cur_Nt() i16 {
+  if (current_stage == @as(u16, 0))  return Nt_0;
+  if (current_stage == @as(u16, 1))  return Nt_1;
+  if (current_stage == @as(u16, 2))  return Nt_2;
+  if (current_stage == @as(u16, 3))  return Nt_3;
+  if (current_stage == @as(u16, 4))  return Nt_4;
+  if (current_stage == @as(u16, 5))  return Nt_5;
+  if (current_stage == @as(u16, 6))  return Nt_6;
+  if (current_stage == @as(u16, 7))  return Nt_7;
+  if (current_stage == @as(u16, 8))  return Nt_8;
+  if (current_stage == @as(u16, 9))  return Nt_9;
+  if (current_stage == @as(u16, 10)) return Nt_10;
+  if (current_stage == @as(u16, 11)) return Nt_11;
+  if (current_stage == @as(u16, 12)) return Nt_12;
+  if (current_stage == @as(u16, 13)) return Nt_13;
+  if (current_stage == @as(u16, 14)) return Nt_14;
+  return Nt_15;
+}
+
+// Per-stage B / D extents in f32 slots (bf16 mode they're the packed
+// half-slot counts since B_all is f32-typed but bf16-packed). Used
+// for SUMMA b_words / a_words and the per-step widen iteration count.
+fn cur_B_LEN_packed() u16 {
+  const len: u16 = @as(u16, cur_Kt()) * @as(u16, cur_Nt());
+  if (bf16_storage == @as(u16, 1)) return len / @as(u16, 2);
+  return len;
+}
+fn cur_D_LEN_packed() u16 {
+  const len: u16 = @as(u16, Mt) * @as(u16, cur_Nt());
+  if (bf16_storage == @as(u16, 1)) return len / @as(u16, 2);
+  return len;
+}
+
+// Running offsets into B_all / D_all (in f32 slots — same as bf16-
+// packed slot indices since the buffers are f32-typed in either
+// mode). Advanced by cur_B_LEN_packed / cur_D_LEN_packed at every
+// finish_current_stage. Square chains keep B_off = current_stage *
+// B_LEN bit-identical.
+var B_off: u16 = 0;
+var D_off: u16 = 0;
+
 // Widen the current stage's bf16-packed slab into B_curr / D_curr.
 // Each B_all f32 slot holds 2 packed bf16 (low 16b = even index,
-// high 16b = odd). Called once per stage_start in bf16_storage mode.
+// high 16b = odd). Iterates cur_B_LEN_packed() slots starting at
+// B_off — for square chains that's the (current_stage * B_LEN / 2)
+// the prior code computed inline.
 fn widen_b_into_curr() void {
-  const half: u16 = B_LEN / @as(u16, 2);
-  const off: u16 = current_stage * half;
+  const half: u16 = cur_B_LEN_packed();
   for (@range(u16, half)) |k| {
-    const word: u32 = @bitcast(u32, B_all[off + k]);
+    const word: u32 = @bitcast(u32, B_all[B_off + k]);
     const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
     const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
     B_curr[@as(u16, 2) * k]                  = bf16_to_f32_scalar(lo_bits);
@@ -304,10 +428,9 @@ fn widen_b_into_curr() void {
   }
 }
 fn widen_d_into_curr() void {
-  const half: u16 = D_LEN / @as(u16, 2);
-  const off: u16 = current_stage * half;
+  const half: u16 = cur_D_LEN_packed();
   for (@range(u16, half)) |k| {
-    const word: u32 = @bitcast(u32, D_all[off + k]);
+    const word: u32 = @bitcast(u32, D_all[D_off + k]);
     const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
     const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
     D_curr[@as(u16, 2) * k]                  = bf16_to_f32_scalar(lo_bits);
@@ -319,7 +442,7 @@ fn widen_d_into_curr() void {
 // B_curr (f32). Called from y_done on non-root steps so compute can
 // read a full-precision B regardless of root/non-root.
 fn widen_b_buffer_into_b_curr() void {
-  const half: u16 = B_LEN / @as(u16, 2);
+  const half: u16 = cur_B_LEN_packed();
   for (@range(u16, half)) |k| {
     const word: u32 = @bitcast(u32, B_buffer[k]);
     const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
@@ -363,12 +486,12 @@ fn unblock_host() void {
   sys_mod.unblock_cmd_stream();
 }
 
-// Narrow C_tile (f32, Mt*Nt) into A_tile (bf16-packed, A_BACKED_LEN
-// = A_LEN/2 u32 slots). Square chain → Mt*Nt == Mt*Kt == A_LEN, so we
-// just pair-pack consecutive elements. Used as the chain's C → A
-// promote in bf16 mode.
+// Narrow C_tile (f32, prior stage's Mt*Nt_prev) into A_tile (bf16-
+// packed, Mt*cur_Kt()/2 u32 slots). Chain rule: cur_Kt(stage k+1) ==
+// cur_Nt(stage k), so the narrow walks exactly the C_tile region the
+// prior stage wrote. Used as the chain's C → A promote in bf16 mode.
 fn narrow_c_to_a_packed() void {
-  const half: u16 = A_LEN / @as(u16, 2);
+  const half: u16 = (@as(u16, Mt) * @as(u16, cur_Kt())) / @as(u16, 2);
   for (@range(u16, half)) |k| {
     const f0: f32 = C_tile[@as(u16, 2) * k];
     const f1: f32 = C_tile[@as(u16, 2) * k + @as(u16, 1)];
@@ -406,18 +529,19 @@ fn write_a_packed(i: u16, new_f32: f32) void {
 
 // Pointer to the start of the current stage's B / D within the flat
 // per-stage buffers. In bf16 mode this is the widened f32 scratch;
-// in f32 mode it indexes into the host-loaded B_all/D_all directly.
+// in f32 mode it indexes into the host-loaded B_all/D_all directly
+// via the running B_off / D_off offsets.
 fn cur_B_ptr() [*]f32 {
   if (bf16_storage == @as(u16, 1)) {
     return @ptrcast([*]f32, &B_curr);
   }
-  return @ptrcast([*]f32, &B_all[current_stage * B_LEN]);
+  return @ptrcast([*]f32, &B_all[B_off]);
 }
 fn cur_D_ptr() [*]f32 {
   if (bf16_storage == @as(u16, 1)) {
     return @ptrcast([*]f32, &D_curr);
   }
-  return @ptrcast([*]f32, &D_all[current_stage * D_LEN]);
+  return @ptrcast([*]f32, &D_all[D_off]);
 }
 fn cur_gamma_ptr() [*]f32 {
   return @ptrcast([*]f32, &gamma_all[current_stage * GAMMA_LEN]);
@@ -479,22 +603,27 @@ fn summa_main() void {
   // mode keeps the original source = cur_B_ptr() / B_buffer.
   const Bp = if (py == step)
       (if (bf16_storage == @as(u16, 1))
-          @ptrcast([*]f32, &B_all[current_stage * (B_LEN / @as(u16, 2))])
+          @ptrcast([*]f32, &B_all[B_off])
         else
           cur_B_ptr())
     else
       @ptrcast([*]f32, &B_buffer);
   // bf16 mode: A_tile/A_buffer are half-sized (2 bf16 packed per u32
   // slot), so the A broadcast carries half the words. B_buffer is
-  // also half-sized in bf16 mode — both broadcasts are halved.
-  const a_words: i16 = if (bf16_storage == @as(u16, 1))
-      Mt * Kt / @as(i16, 2)
+  // also half-sized in bf16 mode — both broadcasts are halved. Per-
+  // stage shape comes from cur_Kt() / cur_Nt() so non-square chains
+  // pick up the right wire counts.
+  const Kt_now: u16 = @as(u16, cur_Kt());
+  const Nt_now: u16 = @as(u16, cur_Nt());
+  const Mt_u:   u16 = @as(u16, Mt);
+  const a_words: u16 = if (bf16_storage == @as(u16, 1))
+      Mt_u * Kt_now / @as(u16, 2)
     else
-      Mt * Kt;
-  const b_words: i16 = if (bf16_storage == @as(u16, 1))
-      Kt * Nt / @as(i16, 2)
+      Mt_u * Kt_now;
+  const b_words: u16 = if (bf16_storage == @as(u16, 1))
+      Kt_now * Nt_now / @as(u16, 2)
     else
-      Kt * Nt;
+      Kt_now * Nt_now;
   mpi_x.broadcast(step, @ptrcast([*]u32, Ap), a_words, x_task_id);
   mpi_y.broadcast(step, @ptrcast([*]u32, Bp), b_words, y_task_id);
 }
@@ -538,13 +667,16 @@ task compute() void {
              else
                 @ptrcast([*]f32, &B_buffer);
 
+  // Per-stage shape — for square chains this is just Kt / Nt.
+  const Kt_now: i16 = cur_Kt();
+  const Nt_now: i16 = cur_Nt();
   if (bf16_storage == @as(u16, 1)) {
     // bf16 mode: widen one column of A at a time into A_col, then run
     // the inner Nt @fmacs loop with A_dsd pointing at A_col. Each
     // column is Mt bf16 = Mt/2 packed u32 slots; C_tile stays f32.
     const Ap_u = @ptrcast([*]f32, Ap);
     const half_Mt: u16 = @as(u16, Mt) / @as(u16, 2);
-    for (@range(i16, Kt)) |k| {
+    for (@range(i16, Kt_now)) |k| {
       const col_off: u16 = @as(u16, k) * half_Mt;
       for (@range(u16, half_Mt)) |i| {
         const word: u32 = @bitcast(u32, Ap_u[col_off + i]);
@@ -555,20 +687,22 @@ task compute() void {
       }
       const A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_col[i] });
       var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
-      for (@range(i16, Nt)) |j| {
-        const b = Bp[j * Kt + k];
+      for (@range(i16, Nt_now)) |j| {
+        const b = Bp[j * Kt_now + k];
         @fmacs(C_dsd, C_dsd, A_dsd, b);
         C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
       }
     }
   } else {
-    // f32 path (unchanged) — A_dsd walks A_tile / A_buffer directly.
+    // f32 path — A_dsd walks A_tile / A_buffer directly. Loop bounds
+    // use cur_Kt() / cur_Nt() so non-square per-stage shapes work
+    // (Kt_now / Nt_now constant-fold to Kt / Nt in square chains).
     var A_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_tile[i] });
     A_dsd = @set_dsd_base_addr(A_dsd, Ap);
-    for (@range(i16, Kt)) |k| {
+    for (@range(i16, Kt_now)) |k| {
       var C_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C_tile[i] });
-      for (@range(i16, Nt)) |j| {
-        const b = Bp[j*Kt + k];
+      for (@range(i16, Nt_now)) |j| {
+        const b = Bp[j * Kt_now + k];
         @fmacs(C_dsd, C_dsd, A_dsd, b);
         C_dsd = @increment_dsd_offset(C_dsd, Mt, f32);
       }
@@ -591,31 +725,34 @@ task compute() void {
 // 6 = rmsnorm is handled by the async rmsnorm_start path — not here.
 fn apply_post_op() void {
   const kind: u16 = current_post_op();
+  // Per-stage Nt — for square chains this is just Nt.
+  const ext_u: u16 = @as(u16, Mt) * @as(u16, cur_Nt());
+  const ext_i: i16 = @as(i16, ext_u);
   if (kind == 1) {
-    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
-    const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = Mt * Nt });
+    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = ext_u });
+    const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = ext_u });
     @fadds(c, c, d);
   } else if (kind == 3) {
-    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
-    const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = Mt * Nt });
+    const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = ext_u });
+    const d = @get_dsd(mem1d_dsd, .{ .base_address = cur_D_ptr(), .extent = ext_u });
     @fmuls(c, c, d);
   } else if (kind == 2) {
     // gelu (SiLU-approx): C[i] = C[i] * sig(1.702 * C[i]). CSL <math>
     // has scalar sig; loop per element on the local slab.
-    for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
+    for (@range(i16, ext_i)) |i| {
       const x: f32 = C_tile[i];
       C_tile[i] = x * math.sig(1.702 * x);
     }
   } else if (kind == 4) {
     // sub: C[i] = C[i] - D[i]. CSL lacks @fsubs DSD; scalar loop.
     const d_ptr = cur_D_ptr();
-    for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
+    for (@range(i16, ext_i)) |i| {
       C_tile[i] = C_tile[i] - d_ptr[i];
     }
   } else if (kind == 5) {
     // div: C[i] = C[i] / D[i]. No DSD; scalar loop.
     const d_ptr = cur_D_ptr();
-    for (@range(i16, @as(i16, Mt) * @as(i16, Nt))) |i| {
+    for (@range(i16, ext_i)) |i| {
       C_tile[i] = C_tile[i] / d_ptr[i];
     }
   }
@@ -668,25 +805,38 @@ fn start_stage() void {
   // loaded A; chain_mode == 1 (shared-input) keeps A_tile across all
   // stages and lets SUMMA's fmacs accumulate into C_tile.
   if (current_stage > @as(u16, 0) and chain_mode == @as(u16, 0)) {
+    // Chain rule: stage k's A = stage k-1's C (shape Mt * cur_Nt(prev)
+    // = Mt * cur_Kt(now)). Promote that exact extent — C_tile may
+    // hold more than that if a wider stage wrote it earlier, but only
+    // the first Mt * cur_Kt() elements matter for stage k's SUMMA.
+    const promote_ext: u16 = @as(u16, Mt) * @as(u16, cur_Kt());
     if (bf16_storage == @as(u16, 1)) {
       // C_tile is f32; A_tile is bf16-packed (half size). Narrow and
       // pair-pack each pair of C elements into a u32 A_tile slot.
       narrow_c_to_a_packed();
     } else {
-      const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = Mt * Kt });
-      const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+      const a = @get_dsd(mem1d_dsd, .{ .base_address = &A_tile, .extent = promote_ext });
+      const c = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = promote_ext });
       @fmovs(a, c);
     }
-    const z = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile, .extent = Mt * Nt });
+    // Zero the new stage's C_tile region (Mt * cur_Nt()).
+    const zero_ext: u16 = @as(u16, Mt) * @as(u16, cur_Nt());
+    const z = @get_dsd(mem1d_dsd, .{ .base_address = &C_tile,
+                                       .extent = zero_ext });
     @fmovs(z, 0.0);
   }
   step = 0;
   summa_main();
 }
 
-// Stage k is done — either advance to k+1 or unblock the host.
+// Stage k is done — either advance to k+1 or unblock the host. The
+// running B_off / D_off offsets advance by the just-finished stage's
+// packed extent (cur_B_LEN_packed reads current_stage's Kt_<i> /
+// Nt_<i>) BEFORE the stage counter bumps.
 fn finish_current_stage() void {
   if (current_stage < num_stages - @as(u16, 1)) {
+    B_off += cur_B_LEN_packed();
+    D_off += cur_D_LEN_packed();
     current_stage += 1;
     start_stage();
   } else {
@@ -702,7 +852,10 @@ fn finish_current_stage() void {
 // holds the per-row sum_sq totals.
 
 fn finish_rmsnorm() void {
-  const N_VAL: u16 = @as(u16, P) * @as(u16, Nt);
+  // Pre-norm normalizes along K (per-PE owns cur_Kt() columns);
+  // post-op rmsnorm normalizes along N (per-PE owns cur_Nt() columns).
+  const cols: i16 = if (rms_target == @as(u16, 1)) cur_Kt() else cur_Nt();
+  const N_VAL: u16 = @as(u16, P) * @as(u16, cols);
   const N_f:   f32 = @as(f32, N_VAL);
   if (rms_target == @as(u16, 1)) {
     // Pre-norm: scale A_tile with pre_gamma, then begin stage 0.
@@ -713,13 +866,13 @@ fn finish_rmsnorm() void {
     for (@range(u16, @as(u16, Mt))) |r| {
       const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
       if (bf16_storage == @as(u16, 1)) {
-        for (@range(u16, @as(u16, Nt))) |j| {
+        for (@range(u16, @as(u16, cols))) |j| {
           const idx: u16 = j * @as(u16, Mt) + r;
           const x: f32 = read_a_packed_f32(idx);
           write_a_packed(idx, x * inv_rms * g_ptr[j]);
         }
       } else {
-        for (@range(u16, @as(u16, Nt))) |j| {
+        for (@range(u16, @as(u16, cols))) |j| {
           const idx: u16 = j * @as(u16, Mt) + r;
           A_tile[idx] = A_tile[idx] * inv_rms * g_ptr[j];
         }
@@ -732,7 +885,7 @@ fn finish_rmsnorm() void {
   const gamma_ptr = cur_gamma_ptr();
   for (@range(u16, @as(u16, Mt))) |r| {
     const inv_rms: f32 = 1.0 / math.sqrt(full_sum[r] / N_f + RMS_EPS);
-    for (@range(u16, @as(u16, Nt))) |j| {
+    for (@range(u16, @as(u16, cols))) |j| {
       const idx: u16 = j * @as(u16, Mt) + r;
       C_tile[idx] = C_tile[idx] * inv_rms * gamma_ptr[j];
     }
@@ -770,26 +923,27 @@ task rms_bcast_done() void {
 }
 
 fn rmsnorm_start() void {
-  // Local partial sum_sq per row (sum across this PE's Nt columns).
-  // Walks A_tile for pre-op (rms_target == 1) or C_tile for post-op.
-  // In bf16 mode the pre-op path widens each A_tile element via
+  // Local partial sum_sq per row. Pre-norm sums cur_Kt() A-tile columns
+  // (this PE's K-dim slab); post-op sums cur_Nt() C-tile columns. In
+  // bf16 mode the pre-op path widens each A_tile element via
   // read_a_packed_f32; C_tile is always f32.
+  const cols: i16 = if (rms_target == @as(u16, 1)) cur_Kt() else cur_Nt();
   for (@range(u16, @as(u16, Mt))) |r| {
     var s: f32 = 0.0;
     if (rms_target == @as(u16, 1)) {
       if (bf16_storage == @as(u16, 1)) {
-        for (@range(u16, @as(u16, Nt))) |j| {
+        for (@range(u16, @as(u16, cols))) |j| {
           const x: f32 = read_a_packed_f32(j * @as(u16, Mt) + r);
           s += x * x;
         }
       } else {
-        for (@range(u16, @as(u16, Nt))) |j| {
+        for (@range(u16, @as(u16, cols))) |j| {
           const x: f32 = A_tile[j * @as(u16, Mt) + r];
           s += x * x;
         }
       }
     } else {
-      for (@range(u16, @as(u16, Nt))) |j| {
+      for (@range(u16, @as(u16, cols))) |j| {
         const x: f32 = C_tile[j * @as(u16, Mt) + r];
         s += x * x;
       }
@@ -815,10 +969,11 @@ fn rmsnorm_start() void {
 // without doubling the work; passes default 1.0 for plain softmax.
 
 fn finish_softmax() void {
-  // Divide each C_tile entry by full_sum[r].
+  // Divide each C_tile entry by full_sum[r] (over cur_Nt() columns).
+  const cols: i16 = cur_Nt();
   for (@range(u16, @as(u16, Mt))) |r| {
     const inv_sum: f32 = 1.0 / full_sum[r];
-    for (@range(u16, @as(u16, Nt))) |j| {
+    for (@range(u16, @as(u16, cols))) |j| {
       const idx: u16 = j * @as(u16, Mt) + r;
       C_tile[idx] = C_tile[idx] * inv_sum;
     }
@@ -846,11 +1001,12 @@ fn smx_start_sum_phase() void {
   // Replace C_tile with exp(scale * (C_tile - full_max[r])), compute
   // local sum_exp per row → my_partial, and zero full_sum (the P-step
   // broadcast loop adds every PE's contribution, including self —
-  // mirrors the rmsnorm pattern).
+  // mirrors the rmsnorm pattern). cur_Nt() = per-PE N column count.
+  const cols: i16 = cur_Nt();
   for (@range(u16, @as(u16, Mt))) |r| {
     const mr: f32 = full_max[r];
     var s: f32 = 0.0;
-    for (@range(u16, @as(u16, Nt))) |j| {
+    for (@range(u16, @as(u16, cols))) |j| {
       const idx: u16 = j * @as(u16, Mt) + r;
       const e: f32 = math.exp_f32(softmax_scale * (C_tile[idx] - mr));
       C_tile[idx] = e;
@@ -889,10 +1045,11 @@ task smx_bcast_done() void {
 }
 
 fn softmax_start() void {
-  // Local max per row (over this PE's Nt columns).
+  // Local max per row (over this PE's cur_Nt() columns).
+  const cols: i16 = cur_Nt();
   for (@range(u16, @as(u16, Mt))) |r| {
     var m: f32 = C_tile[r];  // C_tile is column-major: row r col 0 is at index r
-    for (@range(u16, 1, @as(u16, Nt), 1)) |j| {
+    for (@range(u16, 1, @as(u16, cols), 1)) |j| {
       const v: f32 = C_tile[j * @as(u16, Mt) + r];
       if (v > m) m = v;
     }
