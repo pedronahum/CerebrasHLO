@@ -235,3 +235,10 @@ examples/p2_two_layer_block/*.fabric.mlir
 examples/p2_transformer_block/transformer_block_M*.xern.mlir
 examples/p2_transformer_block/transformer_block_M*.fabric.mlir
 examples/p2_transformer_block/csl_M*/
+
+# bf16 (precision-policy) slice-3 derived artifacts — xern.mlir
+# fixtures stay tracked; only generated fabric + csl dirs are ignored.
+examples/p2_transformer_block/transformer_block_bf16.fabric.mlir
+examples/p2_transformer_block/csl_bf16/
+examples/p2_two_layer_block/two_layer_bf16.fabric.mlir
+examples/p2_two_layer_block/csl_bf16/

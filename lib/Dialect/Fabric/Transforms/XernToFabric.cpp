@@ -2343,12 +2343,16 @@ struct XernToFabricPass : public impl::XernToFabricBase<XernToFabricPass> {
           dtensor(cast<xern::TensorType>(g->getOperand(0).getType()));
       DTensorType res =
           dtensor(cast<xern::TensorType>(g->getResult(0).getType()));
-      bool f32_2d = lhs.getShape().size() == 2 && res.getShape().size() == 2 &&
-                    lhs.getElementType().isF32();
-      if (!f32_2d) {
+      // bf16 is accepted as a host-boundary dtype (DESIGN.md §5.4) —
+      // the device widens it to f32 losslessly, so a spatial bf16 gemm
+      // shares the f32 spatial-gemm dispatch path.
+      bool ok_2d = lhs.getShape().size() == 2 && res.getShape().size() == 2 &&
+                   (lhs.getElementType().isF32() ||
+                    lhs.getElementType().isBF16());
+      if (!ok_2d) {
         if (gemmGrid > 1) {
-          g->emitError("P2 importer: --gemm-grid: a spatial GEMM is f32 2-D "
-                       "only");
+          g->emitError("P2 importer: --gemm-grid: a spatial GEMM is f32 or "
+                       "bf16 2-D only");
           return signalPassFailure();
         }
         continue;

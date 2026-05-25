@@ -16,6 +16,7 @@ sys.path.insert(0, str(REPO / "runtime"))
 import numpy as np  # noqa: E402
 from cerebrashlo.sdk_runtime import CerebrasRuntime  # noqa: E402
 from cerebrashlo.distribution import to_cliff  # noqa: E402
+from cerebrashlo.precision import cast_host, round_bf16, TOLERANCE  # noqa: E402
 
 
 def from_cliff(flat, P, Q, slab_size, M, N):
@@ -185,21 +186,23 @@ def main() -> int:
         any_D = any(k in (1, 3, 4, 5) for k in post_ops)
         any_gamma = any(k == 6 for k in post_ops)
 
-        A = rng.random((M, K), dtype=np.float32)
-        # Unary stages don't consume a B slab — fill their slot with
-        # zeros to keep the host stacking shape uniform.
+        # bf16 mode (DESIGN.md §5.4): host rounds inputs to bf16 precision
+        # before h2d; output is narrowed back to bf16 for parity check.
+        host_dtype = m.get("host_dtype", "f32")
+        A = cast_host(rng.random((M, K), dtype=np.float32), host_dtype)
         Bs = [(np.zeros((M, M), dtype=np.float32) if stage_kinds[k] == 1
-               else rng.random((M, M), dtype=np.float32))
+               else cast_host(rng.random((M, M), dtype=np.float32), host_dtype))
               for k in range(num_stages)]
         # Pre-norm gamma (length N), used only if pre_op == 6.
-        pre_gamma = rng.random((M,), dtype=np.float32) if pre_op == 6 else None
+        pre_gamma = (cast_host(rng.random((M,), dtype=np.float32), host_dtype)
+                     if pre_op == 6 else None)
         # D per stage if the kind takes one, else a zero slab (the
         # device-side apply_post_op ignores it anyway).
-        Ds = [(rng.random((M, M), dtype=np.float32)
+        Ds = [(cast_host(rng.random((M, M), dtype=np.float32), host_dtype)
                if k in (1, 3, 4, 5) else np.zeros((M, M), dtype=np.float32))
               for k in post_ops]
         # Gamma per stage (length N) for rmsnorm stages; zeros for the rest.
-        gammas = [(rng.random((M,), dtype=np.float32)
+        gammas = [(cast_host(rng.random((M,), dtype=np.float32), host_dtype)
                    if k == 6 else np.zeros((M,), dtype=np.float32))
                   for k in post_ops]
 
@@ -256,9 +259,15 @@ def main() -> int:
             else:
                 Y_ref = apply_op(kind, C_stage, Ds[k])
 
+    # bf16 narrows the output to bf16 precision before the parity check
+    # and uses the bf16 tolerance band (DESIGN.md §5.4).
+    host_dtype_out = m.get("host_dtype", "f32")
+    if host_dtype_out == "bf16":
+        Y, Y_ref = round_bf16(Y), round_bf16(Y_ref)
+    tol = TOLERANCE.get(host_dtype_out, dict(rtol=1e-4, atol=1e-4))
     err = float(np.max(np.abs(Y - Y_ref)))
-    np.testing.assert_allclose(Y_ref, Y, rtol=1e-4, atol=1e-4)
-    print(f"[dist-gen] parity OK — max abs error {err:.3e}")
+    np.testing.assert_allclose(Y_ref, Y, **tol)
+    print(f"[dist-gen] parity OK — {host_dtype_out} band, max abs error {err:.3e}")
     print(f"[dist-gen] SUCCESS — {kernel} (cliff in/out, no gather)")
     return 0
 

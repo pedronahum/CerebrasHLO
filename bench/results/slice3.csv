@@ -28,3 +28,5 @@ transformer_block_M32_P4,5,32,slice3,106114,48,6.10e-05,scaling — M=32 P=4
 transformer_block_M64_P4,5,64,slice3,469115,48,2.14e-04,scaling — M=64 P=4 (baseline)
 transformer_block_M64_P8,5,64,slice3,197750,160,2.44e-04,strong scaling — M=64 P=8 (2.37x speedup on 4x PEs)
 transformer_block_M128_P8,5,128,slice3,943880,160,5.74e-03,weak scaling — M=128 P=8 (4x compute on 4x PEs → 2x cycles)
+transformer_block_bf16,5,64,slice3,468602,48,0.00e+00,bf16 host-boundary policy (DESIGN §5.4) — inputs bf16-rounded; device computes f32
+two_layer_block_bf16,11,64,slice3,895775,48,0.00e+00,bf16 host-boundary policy on the 2-layer chain — same cycles as f32 (device unchanged)

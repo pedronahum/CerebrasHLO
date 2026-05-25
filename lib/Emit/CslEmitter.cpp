@@ -2636,10 +2636,12 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     DTensorType bi = dtOf(stages[i].gemmK.getInputs()[1]);
     DTensorType ci = dtOf(stages[i].gemmK.getOutputs()[0]);
     for (DTensorType t : {ai, bi, ci}) {
-      if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
-          blockShardFactor(t) != P) {
+      // f32 or bf16 — bf16 widens to f32 on the device per §5.4.
+      bool dtOk = t && t.getShape().size() == 2 &&
+                  (t.getElementType().isF32() || t.getElementType().isBF16());
+      if (!dtOk || blockShardFactor(t) != P) {
         stages[i].gemmK.emitOpError("composed spatial distributed-chain: "
-                                    "gemm operands must be f32 2-D "
+                                    "gemm operands must be f32 or bf16 2-D "
                                     "shard[P,P]");
         return failure();
       }
@@ -2711,6 +2713,25 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     if (stages[i].isUnary) chainName += "u";
     chainName += stages[i].consCallee.str();
   }
+  // Detect bf16 anywhere in the chain (gemm operands, consumer dists,
+  // collect output). bf16 is a host-boundary precision policy per
+  // DESIGN.md §5.4 — inputs are rounded to bf16, outputs narrowed
+  // back, device computes in f32 throughout. We just thread the host
+  // dtype through the manifest so the runner uses the bf16 band.
+  std::string hostDt = "f32";
+  auto sniffBf16 = [&](Type t) {
+    if (hostDtypeOf(t) == "bf16") hostDt = "bf16";
+  };
+  for (auto &s : stages) {
+    if (s.gemmK)
+      for (Value v : s.gemmK.getInputs())
+        if (auto dt = dyn_cast<DTensorType>(v.getType()))
+          sniffBf16(dt.getElementType());
+    if (s.consK)
+      for (Value v : s.consK.getInputs())
+        if (auto dt = dyn_cast<DTensorType>(v.getType()))
+          sniffBf16(dt.getElementType());
+  }
   // Compute the softmax pre-scale once so it can both go in the
   // manifest (for the host's numpy reference) and the cslc params.
   int softmaxScaleQ10Pre = 1024;
@@ -2774,13 +2795,16 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
+       // device_dtype is always f32 — bf16 is a host-boundary policy
+       // (DESIGN.md §5.4); the device widens bf16 to f32 losslessly.
        << "  \"device_dtype\": \"f32\",\n"
+       << "  \"host_dtype\": \"" << hostDt << "\",\n"
        << "  \"inputs\": [\n"
        << "    { \"name\": \"" << A0name << "\", \"shape\": [" << M << ", " << M
-       << "], \"dtype\": \"f32\", \"device_name\": \"A\", \"pe\": [" << Cb
+       << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"A\", \"pe\": [" << Cb
        << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
        << "    { \"name\": \"B_all\", \"shape\": [" << N << ", " << M << ", "
-       << M << "], \"dtype\": \"f32\", \"device_name\": \"B\", \"pe\": ["
+       << M << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"B\", \"pe\": ["
        << Cb << ", " << Rb << "], \"tiling\": \"cliff_stacked\", "
        << "\"slab_size\": " << (N * Kt * Nt) << ", \"stage_count\": " << N
        << ", \"stage_names\": [";
@@ -2794,7 +2818,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       if (k == 1 || k == 3 || k == 4 || k == 5) { anyD = true; break; }
     if (anyD) {
       os << ",\n    { \"name\": \"D_all\", \"shape\": [" << N << ", " << M
-         << ", " << M << "], \"dtype\": \"f32\", \"device_name\": \"D\", "
+         << ", " << M << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"D\", "
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
          << "\"cliff_stacked\", \"slab_size\": " << (N * Mt * Nt)
          << ", \"stage_count\": " << N << ", \"stage_names\": [";
@@ -2808,7 +2832,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       // every PE in column px gets gamma[px*Nt:(px+1)*Nt] for stages
       // whose post_op is rmsnorm. Non-rmsnorm stages get zero-filled.
       os << ",\n    { \"name\": \"gamma_all\", \"shape\": [" << N << ", "
-         << M << "], \"dtype\": \"f32\", \"device_name\": \"gamma\", "
+         << M << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"gamma\", "
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
          << "\"cliff_gamma_stacked\", \"slab_size\": " << (N * Nt)
          << ", \"stage_count\": " << N << " }";
@@ -2818,14 +2842,14 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
       // the block (cliff_gamma tiling) and h2d'd into the pre_gamma
       // device symbol. Used only when the chain has a leading rmsnorm.
       os << ",\n    { \"name\": \"" << preGammaName << "\", \"shape\": ["
-         << M << "], \"dtype\": \"f32\", \"device_name\": \"pre_gamma\", "
+         << M << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"pre_gamma\", "
          << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": "
          << "\"cliff_gamma\" }";
     }
     os << "\n  ],\n"
        << "  \"outputs\": [\n"
        << "    { \"name\": \"" << Yname << "\", \"shape\": [" << M << ", " << M
-       << "], \"dtype\": \"f32\", \"device_name\": \"C\", \"pe\": [" << Cb
+       << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"C\", \"pe\": [" << Cb
        << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
        << "  ]\n}\n";
   }
@@ -3468,6 +3492,7 @@ FailureOr<EmitResult> emitFlashAttention(ProgramOp program) {
 
 struct RmsNormSpec {
   int64_t rows = 0, d = 0;
+  SmallVector<int64_t> shape;   // rank ≥ 2; manifest reports this verbatim.
   std::string xName, gName, yName;
   std::string kernelLoc;
 };
@@ -3507,14 +3532,18 @@ FailureOr<RmsNormSpec> matchRmsNorm(ProgramOp program) {
     kernel.emitOpError("@rmsnorm operands must be f32 dtensors");
     return failure();
   }
-  if (x.getShape().size() != 2 || y.getShape().size() != 2 ||
+  // Accept rank ≥ 2 for X and Y. All leading dims are treated as
+  // "rows"; only the last dim is D. gamma stays rank-1 [D].
+  if (x.getShape().size() < 2 || y.getShape().size() < 2 ||
       g.getShape().size() != 1) {
-    kernel.emitOpError("@rmsnorm expects X[Rows,D], gamma[D] -> Y[Rows,D]");
+    kernel.emitOpError("@rmsnorm expects X[...,D], gamma[D] -> Y[...,D]");
     return failure();
   }
-  int64_t rows = x.getShape()[0], d = x.getShape()[1];
-  if (g.getShape()[0] != d || y.getShape()[0] != rows ||
-      y.getShape()[1] != d) {
+  int64_t d = x.getShape().back();
+  int64_t rows = 1;
+  for (size_t i = 0; i < x.getShape().size() - 1; ++i)
+    rows *= x.getShape()[i];
+  if (g.getShape()[0] != d || x.getShape() != y.getShape()) {
     kernel.emitOpError("@rmsnorm operand shapes are inconsistent");
     return failure();
   }
@@ -3535,6 +3564,7 @@ FailureOr<RmsNormSpec> matchRmsNorm(ProgramOp program) {
   RmsNormSpec s;
   s.rows = rows;
   s.d = d;
+  s.shape.assign(x.getShape().begin(), x.getShape().end());
   s.xName = distX.getName().str();
   s.gName = distG.getName().str();
   s.yName = collectY.getName().str();
@@ -3608,6 +3638,14 @@ std::string buildRmsNormLayoutCsl(const RmsNormSpec &s) {
 std::string buildRmsNormManifest(const RmsNormSpec &s) {
   std::string out;
   llvm::raw_string_ostream os(out);
+  auto shapeJson = [&](ArrayRef<int64_t> sh) {
+    os << "[";
+    for (size_t i = 0; i < sh.size(); ++i) {
+      if (i) os << ", ";
+      os << sh[i];
+    }
+    os << "]";
+  };
   os << "{\n"
      << "  \"arch\": \"wse3\",\n"
      << "  \"kernel\": \"rmsnorm\",\n"
@@ -3617,14 +3655,16 @@ std::string buildRmsNormManifest(const RmsNormSpec &s) {
      << "  \"fabric_offsets\": [4, 1],\n"
      << "  \"device_dtype\": \"f32\",\n"
      << "  \"inputs\": [\n"
-     << "    { \"name\": \"" << s.xName << "\", \"shape\": [" << s.rows << ", "
-     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.xName << "\", \"shape\": ";
+  shapeJson(s.shape);
+  os << ", \"dtype\": \"f32\" },\n"
      << "    { \"name\": \"" << s.gName << "\", \"shape\": [" << s.d
      << "], \"dtype\": \"f32\" }\n"
      << "  ],\n"
      << "  \"outputs\": [\n"
-     << "    { \"name\": \"" << s.yName << "\", \"shape\": [" << s.rows << ", "
-     << s.d << "], \"dtype\": \"f32\" }\n"
+     << "    { \"name\": \"" << s.yName << "\", \"shape\": ";
+  shapeJson(s.shape);
+  os << ", \"dtype\": \"f32\" }\n"
      << "  ]\n}\n";
   return out;
 }
@@ -3654,6 +3694,10 @@ FailureOr<EmitResult> emitRmsNorm(ProgramOp program) {
 
 struct LayerNormSpec {
   int64_t rows = 0, d = 0;
+  // Full input/output shape (rank ≥ 2). The PE compute body sees
+  // `rows × d` elements regardless of rank; the manifest reports the
+  // original rank so the host shapes match JAX's expectation.
+  SmallVector<int64_t> shape;
   double eps = 1.0e-5;
   std::string xName, gName, bName, yName;
   std::string kernelLoc;
@@ -3693,14 +3737,24 @@ FailureOr<LayerNormSpec> matchLayerNorm(ProgramOp program) {
       kernel.emitOpError("@layernorm operands must be f32 dtensors");
       return failure();
     }
-  if (x.getShape().size() != 2 || y.getShape().size() != 2 ||
+  // Accept rank ≥ 2 for X and Y. All leading dims are treated as
+  // "rows" (the per-row normalization independent dim); only the last
+  // dim is D. gamma and beta stay rank-1 [D].
+  if (x.getShape().size() < 2 || y.getShape().size() < 2 ||
       g.getShape().size() != 1 || b.getShape().size() != 1) {
-    kernel.emitOpError("@layernorm expects X[Rows,D], gamma[D], beta[D]");
+    kernel.emitOpError("@layernorm expects X[...,D], gamma[D], beta[D]");
     return failure();
   }
-  int64_t rows = x.getShape()[0], d = x.getShape()[1];
+  int64_t d = x.getShape().back();
+  int64_t rows = 1;
+  for (size_t i = 0; i < x.getShape().size() - 1; ++i)
+    rows *= x.getShape()[i];
+  int64_t yRows = 1;
+  for (size_t i = 0; i < y.getShape().size() - 1; ++i)
+    yRows *= y.getShape()[i];
   if (g.getShape()[0] != d || b.getShape()[0] != d ||
-      y.getShape()[0] != rows || y.getShape()[1] != d) {
+      yRows != rows || y.getShape().back() != d ||
+      x.getShape() != y.getShape()) {
     kernel.emitOpError("@layernorm operand shapes are inconsistent");
     return failure();
   }
@@ -3722,6 +3776,7 @@ FailureOr<LayerNormSpec> matchLayerNorm(ProgramOp program) {
   LayerNormSpec s;
   s.rows = rows;
   s.d = d;
+  s.shape.assign(x.getShape().begin(), x.getShape().end());
   s.xName = distX.getName().str();
   s.gName = distG.getName().str();
   s.bName = distB.getName().str();
@@ -3804,18 +3859,28 @@ std::string buildLayerNormLayoutCsl(const LayerNormSpec &s) {
 std::string buildLayerNormManifest(const LayerNormSpec &s) {
   std::string out;
   llvm::raw_string_ostream os(out);
+  auto shapeJson = [&](ArrayRef<int64_t> sh) {
+    os << "[";
+    for (size_t i = 0; i < sh.size(); ++i) {
+      if (i) os << ", ";
+      os << sh[i];
+    }
+    os << "]";
+  };
   os << "{\n  \"arch\": \"wse3\",\n  \"kernel\": \"layernorm\",\n"
      << "  \"launch\": \"main\",\n  \"grid\": [1, 1],\n"
      << "  \"fabric_dims\": [8, 3],\n  \"fabric_offsets\": [4, 1],\n"
      << "  \"device_dtype\": \"f32\",\n  \"inputs\": [\n"
-     << "    { \"name\": \"" << s.xName << "\", \"shape\": [" << s.rows << ", "
-     << s.d << "], \"dtype\": \"f32\" },\n"
+     << "    { \"name\": \"" << s.xName << "\", \"shape\": ";
+  shapeJson(s.shape);
+  os << ", \"dtype\": \"f32\" },\n"
      << "    { \"name\": \"" << s.gName << "\", \"shape\": [" << s.d
      << "], \"dtype\": \"f32\" },\n"
      << "    { \"name\": \"" << s.bName << "\", \"shape\": [" << s.d
      << "], \"dtype\": \"f32\" }\n  ],\n  \"outputs\": [\n"
-     << "    { \"name\": \"" << s.yName << "\", \"shape\": [" << s.rows << ", "
-     << s.d << "], \"dtype\": \"f32\" }\n  ]\n}\n";
+     << "    { \"name\": \"" << s.yName << "\", \"shape\": ";
+  shapeJson(s.shape);
+  os << ", \"dtype\": \"f32\" }\n  ]\n}\n";
   return out;
 }
 
