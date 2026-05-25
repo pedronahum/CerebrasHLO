@@ -45,3 +45,9 @@ two_layer_block_storage_bf16_A_C,11,64,slice3,1009385,48,4.00e+00,2-layer in bf1
 attention_fused_storage_bf16_A_C,2,64,slice3,254747,48,7.81e-03,attention_fused in bf16+A+C — only +2.3% vs f32 (d2h narrowing offsets widen overhead)
 attention_scaled_storage_bf16_A_C,2,64,slice3,255260,48,7.81e-03,attention_scaled in bf16+A+C — d2h halved
 prenorm_attention_storage_bf16_A_C,2,64,slice3,279185,48,7.81e-03,prenorm_attention in bf16+A+C — d2h halved
+transformer_block_storage_bf16_A_C_Bbuf,5,64,slice3,558660,48,4.00e+00,bf16+A+C+Bbuf — B_buffer halved (per-step y_done widen own/recv); +8.1% vs bf16+A+C
+two_layer_block_storage_bf16_A_C_Bbuf,11,64,slice3,1089509,48,4.00e+00,2-layer bf16+A+C+Bbuf
+attention_fused_storage_bf16_A_C_Bbuf,2,64,slice3,277854,48,7.81e-03,attention_fused bf16+A+C+Bbuf
+attention_scaled_storage_bf16_A_C_Bbuf,2,64,slice3,278366,48,7.81e-03,attention_scaled bf16+A+C+Bbuf
+prenorm_attention_storage_bf16_A_C_Bbuf,2,64,slice3,302786,48,7.81e-03,prenorm_attention bf16+A+C+Bbuf
+prenorm_ffn_storage_bf16_A_C_Bbuf,2,64,slice3,283337,48,4.00e+00,prenorm_ffn bf16+A+C+Bbuf

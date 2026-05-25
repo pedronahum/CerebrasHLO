@@ -195,13 +195,17 @@ var D_all = @zeros([D_BACKED_LEN]f32);
 var B_curr = @zeros([B_LEN]f32);
 var D_curr = @zeros([D_LEN]f32);
 
-// In-flight B broadcast staging buffer (reused across stages). Kept
-// f32 — its source is the already-widened B_curr (bf16 mode) or
-// B_all directly (f32 mode); both are f32 byte-views. Making it
-// bf16 would require per-step receiver widening, costing more
-// cycles than the bandwidth saved. A_buffer (declared above) IS
-// bf16-packed because both source (A_tile) and dest are halved.
-var B_buffer = @zeros([Kt*Nt]f32);
+// In-flight B broadcast staging buffer (reused across stages). In
+// bf16 mode this is bf16-packed (half size) — the broadcast sender
+// uses B_all directly (already packed) as its source, the receiver
+// writes packed bytes into B_buffer, and y_done widens into B_curr
+// before compute. A_buffer (declared above) follows the same packed
+// pattern. f32 mode keeps the full f32 buffer.
+const B_BUF_LEN: u16 = if (bf16_storage == 1)
+    (@as(u16, Kt) * @as(u16, Nt)) / @as(u16, 2)
+  else
+    @as(u16, Kt) * @as(u16, Nt);
+var B_buffer = @zeros([B_BUF_LEN]f32);
 
 // Slice-3 rmsnorm workspace. gamma is per-stage in cliff: stage k's
 // length-N gamma is sliced by column across the block, and each PE owns
@@ -263,7 +267,20 @@ var current_stage: u16 = 0;
 var mpi_inited: u16 = 0;
 
 task x_done() void { @activate(compute_task_id); }
-task y_done() void { @unblock(compute_task_id); }
+task y_done() void {
+  // bf16 mode: the y-broadcast carries bf16-packed B bytes. Widen the
+  // current step's B into B_curr before compute runs. Root step
+  // (py == step) widens own B from B_all; non-root widens from
+  // B_buffer (the broadcast receive scratch).
+  if (bf16_storage == @as(u16, 1)) {
+    if (py == step) {
+      widen_b_into_curr();
+    } else {
+      widen_b_buffer_into_b_curr();
+    }
+  }
+  @unblock(compute_task_id);
+}
 
 // Widen one bf16 (u16 bit pattern) to f32. Lossless: bf16's exponent
 // and sign match f32 exactly — only the truncated mantissa is zero.
@@ -295,6 +312,20 @@ fn widen_d_into_curr() void {
     const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
     D_curr[@as(u16, 2) * k]                  = bf16_to_f32_scalar(lo_bits);
     D_curr[@as(u16, 2) * k + @as(u16, 1)] = bf16_to_f32_scalar(hi_bits);
+  }
+}
+
+// Widen the y-broadcast receive scratch (bf16-packed B_buffer) into
+// B_curr (f32). Called from y_done on non-root steps so compute can
+// read a full-precision B regardless of root/non-root.
+fn widen_b_buffer_into_b_curr() void {
+  const half: u16 = B_LEN / @as(u16, 2);
+  for (@range(u16, half)) |k| {
+    const word: u32 = @bitcast(u32, B_buffer[k]);
+    const lo_bits: u16 = @as(u16, word & @as(u32, 0xFFFF));
+    const hi_bits: u16 = @as(u16, word >> @as(u32, 16));
+    B_curr[@as(u16, 2) * k]                  = bf16_to_f32_scalar(lo_bits);
+    B_curr[@as(u16, 2) * k + @as(u16, 1)] = bf16_to_f32_scalar(hi_bits);
   }
 }
 
@@ -442,16 +473,30 @@ fn summa_main() void {
     mpi_inited = 1;
   }
   const Ap = if (px == step) &A_tile else &A_buffer;
-  const Bp = if (py == step) cur_B_ptr() else @ptrcast([*]f32, &B_buffer);
+  // bf16 mode: sender broadcasts FROM B_all (bf16-packed, half size)
+  // directly — not from the widened B_curr scratch. y_done then
+  // re-widens the received bytes into B_curr before compute. f32
+  // mode keeps the original source = cur_B_ptr() / B_buffer.
+  const Bp = if (py == step)
+      (if (bf16_storage == @as(u16, 1))
+          @ptrcast([*]f32, &B_all[current_stage * (B_LEN / @as(u16, 2))])
+        else
+          cur_B_ptr())
+    else
+      @ptrcast([*]f32, &B_buffer);
   // bf16 mode: A_tile/A_buffer are half-sized (2 bf16 packed per u32
-  // slot), so the A broadcast carries half the words. B broadcast is
-  // unchanged — B_buffer stays f32.
+  // slot), so the A broadcast carries half the words. B_buffer is
+  // also half-sized in bf16 mode — both broadcasts are halved.
   const a_words: i16 = if (bf16_storage == @as(u16, 1))
       Mt * Kt / @as(i16, 2)
     else
       Mt * Kt;
+  const b_words: i16 = if (bf16_storage == @as(u16, 1))
+      Kt * Nt / @as(i16, 2)
+    else
+      Kt * Nt;
   mpi_x.broadcast(step, @ptrcast([*]u32, Ap), a_words, x_task_id);
-  mpi_y.broadcast(step, @ptrcast([*]u32, Bp), Kt * Nt, y_task_id);
+  mpi_y.broadcast(step, @ptrcast([*]u32, Bp), b_words, y_task_id);
 }
 
 fn main() void {
@@ -470,10 +515,10 @@ fn main() void {
     rmsnorm_start();
     return;
   }
-  // No pre-op: stage 0 starts directly via summa_main(). start_stage()
-  // is what widens B_curr/D_curr for later stages — do stage 0 here.
+  // No pre-op: stage 0 starts directly via summa_main(). D_curr is
+  // widened upfront because apply_post_op reads it after compute;
+  // B_curr is widened per-step in y_done, so no stage-start B widen.
   if (bf16_storage == @as(u16, 1)) {
-    widen_b_into_curr();
     widen_d_into_curr();
   }
   summa_main();
@@ -481,7 +526,17 @@ fn main() void {
 
 task compute() void {
   const Ap = if (px == step) &A_tile else &A_buffer;
-  const Bp = if (py == step) cur_B_ptr() else @ptrcast([*]f32, &B_buffer);
+  // bf16 mode: B_buffer is bf16-packed; y_done widens whichever B is
+  // live for this step (own at root, received at non-root) into
+  // B_curr, so compute always reads f32 from cur_B_ptr() = &B_curr.
+  // f32 mode keeps the original "root reads B_all directly, non-root
+  // reads B_buffer" pattern.
+  const Bp = if (bf16_storage == @as(u16, 1))
+                cur_B_ptr()
+             else if (py == step)
+                cur_B_ptr()
+             else
+                @ptrcast([*]f32, &B_buffer);
 
   if (bf16_storage == @as(u16, 1)) {
     // bf16 mode: widen one column of A at a time into A_col, then run
@@ -596,8 +651,10 @@ fn run_post_op() void {
 // post_op_<current_stage> on C_tile (no SUMMA, no promote) — the
 // mid-chain rmsnorm/softmax/etc. path.
 fn start_stage() void {
+  // bf16 mode: only widen D upfront (apply_post_op reads it after
+  // compute). B_curr is widened per-step in y_done so no stage-start
+  // B widen is needed.
   if (bf16_storage == @as(u16, 1)) {
-    widen_b_into_curr();
     widen_d_into_curr();
   }
   const sk: u16 = stage_kind_for(current_stage);

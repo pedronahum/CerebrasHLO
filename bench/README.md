@@ -160,10 +160,37 @@ SRAM savings still hold across the chain (the B/D/A halving stays);
 C_out adds Mt*Nt/2 f32 (~0.5 KB at M=64, 2 KB at M=128) — small
 overhead next to the multi-stage savings.
 
-**What's still NOT halved**: B_buffer (its source is the already-
-widened B_curr — would need per-step receiver widening), and the
-C_tile *internal* accumulator (the SRAM stays full f32 to keep the
-SUMMA accumulator precision; only the d2h export view is halved).
+### Storage-bf16 + B_buffer narrowing
+
+The y-broadcast receive buffer (`B_buffer`) now halves too: sender
+broadcasts FROM `B_all` (already bf16-packed) directly, receiver
+writes packed bytes into a half-size `B_buffer`, and `y_done`
+widens whichever B is live for this step (own from `B_all` if root,
+or received from `B_buffer` if not) into `B_curr` before compute.
+The per-step widen adds ~8% cycles but halves the B broadcast wire
+bandwidth and saves another 2 KB of per-PE SRAM (B_buffer: 4 KB →
+2 KB at M=64).
+
+| Case | f32 | bf16+A+C | bf16+A+C+Bbuf | Δ vs f32 |
+|---|---:|---:|---:|---:|
+| `attention_fused` | 249,089 | 254,747 | 277,854 | +11.5% |
+| `attention_scaled` | 249,600 | 255,260 | 278,366 | +11.5% |
+| `prenorm_attention` | 264,012 | 279,185 | 302,786 | +14.7% |
+| `prenorm_ffn` | 244,540 | — | 283,337 | +15.9% |
+| `transformer_block` | 468,603 | 516,553 | 558,660 | +19.2% |
+| `two_layer_block` | 895,775 | 1,009,385 | 1,089,509 | +21.6% |
+
+The cycle tax compounds as we keep halving SRAM, but every wire
+into and out of the PE block is now bf16 — B and D streamed inputs,
+A and its in-block broadcasts, and the C output streamed back. The
+M=128 P=4 ceiling did NOT lift (3 sections still overflow:
+.bss + task table + .data.hi) — it needs a separate task-table
+shrink to unlock.
+
+**Remaining f32**: C_tile (the SUMMA accumulator — kept f32 so every
+@fmacs accumulates in f32 throughout the chain), B_curr/D_curr (per-
+PE widened scratches — necessary to feed @fmacs without a per-fmacs
+unpack).
 
 ## Honest caveats
 
