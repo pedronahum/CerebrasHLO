@@ -137,19 +137,37 @@ def main() -> int:
     print(f"[dist-gen] kernel={kernel} P={P} M=K=N={M} N_stages={num_stages}")
 
     rng = np.random.default_rng(0)
+    host_dtype = m.get("host_dtype", "f32")
     if num_stages == 1:
         A = rng.random((M, K), dtype=np.float32)
         B = rng.random((K, N), dtype=np.float32)
         D = rng.random((M, N), dtype=np.float32)
         gamma = rng.random((N,), dtype=np.float32)
+        if host_dtype == "bf16":
+            # Round inputs to bf16 precision (host-boundary policy
+            # DESIGN.md §5.4). The kernel widens losslessly back to f32.
+            A = cast_host(A, "bf16")
+            B = cast_host(B, "bf16")
+            D = cast_host(D, "bf16")
+            gamma = cast_host(gamma, "bf16")
         by_dev = {ent["device_name"]: ent for ent in m["inputs"]}
         has_D = "D" in by_dev
         has_gamma = "gamma" in by_dev
+        A_cliff = to_cliff(A, P, P)
+        B_cliff = to_cliff(B, P, P)
+        D_cliff = to_cliff(D, P, P)
+        if host_dtype == "bf16":
+            A_cliff = pack_bf16_pairs(A_cliff)
+            B_cliff = pack_bf16_pairs(B_cliff)
+            D_cliff = pack_bf16_pairs(D_cliff)
+        a_elems = Mt * Kt // 2 if host_dtype == "bf16" else Mt * Kt
+        b_elems = Kt * Nt // 2 if host_dtype == "bf16" else Kt * Nt
+        d_elems = Mt * Nt // 2 if host_dtype == "bf16" else Mt * Nt
         with CerebrasRuntime(args.artifact) as rt:
-            rt.h2d("A", to_cliff(A, P, P), P, P, Mt * Kt, x=Cb, y=Rb)
-            rt.h2d("B", to_cliff(B, P, P), P, P, Kt * Nt, x=Cb, y=Rb)
+            rt.h2d("A", A_cliff, P, P, a_elems, x=Cb, y=Rb)
+            rt.h2d("B", B_cliff, P, P, b_elems, x=Cb, y=Rb)
             if has_D:
-                rt.h2d("D", to_cliff(D, P, P), P, P, Mt * Nt, x=Cb, y=Rb)
+                rt.h2d("D", D_cliff, P, P, d_elems, x=Cb, y=Rb)
             if has_gamma:
                 # Gamma is length N, sliced by column across the block.
                 # PE (px, py) needs gamma[px*Nt:(px+1)*Nt] in its Nt slot.
@@ -158,9 +176,17 @@ def main() -> int:
                 for px in range(P):
                     for py in range(P):
                         g_blocks[py, px] = gamma[px * Nt:(px + 1) * Nt]
+                if host_dtype == "bf16":
+                    # Gamma stays f32 — pre_gamma in the kernel is not
+                    # bf16-packed (small length-N vector replicated per row).
+                    pass
                 rt.h2d("gamma", g_blocks, P, P, Nt, x=Cb, y=Rb)
             rt.launch(m["launch"])
-            flat = rt.d2h("C", P, P, Mt * Nt, dtype=np.float32, x=Cb, y=Rb)
+            c_elems = Mt * Nt // 2 if host_dtype == "bf16" else Mt * Nt
+            flat = rt.d2h("C", P, P, c_elems, dtype=np.float32, x=Cb, y=Rb)
+            if host_dtype == "bf16":
+                packed = flat.reshape(P, P, c_elems)
+                flat = unpack_bf16_pairs(packed, Mt * Nt).reshape(-1)
         Y = from_cliff(flat, P, P, Mt * Nt, M, N)
         if kernel not in REF:
             print(f"[dist-gen] no reference for kernel {kernel}")

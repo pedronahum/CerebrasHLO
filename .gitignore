@@ -262,3 +262,7 @@ examples/p2_attention_scaled/csl_bf16/
 examples/p2_prenorm_ffn/prenorm_ffn_bf16.xern.mlir
 examples/p2_prenorm_ffn/prenorm_ffn_bf16.fabric.mlir
 examples/p2_prenorm_ffn/csl_bf16/
+
+# non-square gemm demo: generated CSL and fabric MLIR
+examples/p2_nonsq_gemm/csl*/
+examples/p2_nonsq_gemm/*.fabric.mlir

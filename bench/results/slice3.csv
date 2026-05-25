@@ -51,3 +51,8 @@ attention_fused_storage_bf16_A_C_Bbuf,2,64,slice3,277854,48,7.81e-03,attention_f
 attention_scaled_storage_bf16_A_C_Bbuf,2,64,slice3,278366,48,7.81e-03,attention_scaled bf16+A+C+Bbuf
 prenorm_attention_storage_bf16_A_C_Bbuf,2,64,slice3,302786,48,7.81e-03,prenorm_attention bf16+A+C+Bbuf
 prenorm_ffn_storage_bf16_A_C_Bbuf,2,64,slice3,283337,48,4.00e+00,prenorm_ffn bf16+A+C+Bbuf
+nonsq_gemm_add_expand,1,—,slice3,496128,48,3.82e-06,(M=64 K=64 N=256) gemm+add — non-square expand (FFN-shape)
+nonsq_gemm_gelu_expand,1,—,slice3,544378,48,3.82e-06,(M=64 K=64 N=256) gemm+gelu — non-square expand
+nonsq_gemm_add_proj,1,—,slice3,374301,48,1.53e-05,(M=64 K=256 N=64) gemm+add — non-square project (FFN-shape reverse)
+nonsq_gemm_rmsnorm,1,—,slice3,272356,48,2.98e-07,(M=64 K=64 N=128) gemm+rmsnorm — non-square
+nonsq_gemm_add_bf16,1,—,slice3,495271,48,0.00e+00,(M=64 K=64 N=256) gemm+add bf16+A+C+Bbuf — non-square with full storage-bf16

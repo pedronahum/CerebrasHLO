@@ -192,6 +192,31 @@ shrink to unlock.
 PE widened scratches — necessary to feed @fmacs without a per-fmacs
 unpack).
 
+### Non-square shapes (single-stage)
+
+Slice-3 now handles `M != K != N` for the single-stage emitter
+(`emitComposedSpatialDistributed`). The kernel's SUMMA / compute /
+post-op already uses `Kt` and `Nt` as independent params throughout
+(inner b read is `Bp[j*Kt + k]` — Kt-strided, no Kt==Nt assumption);
+the emitter just relaxes its shape validation. Both directions and
+all post-ops work:
+
+| Case | Shape (M, K, N) | Cycles | Note |
+|---|---|---:|---|
+| `nonsq_gemm_add_expand` | 64, 64, 256 | 496,128 | FFN expand (N > K) |
+| `nonsq_gemm_gelu_expand` | 64, 64, 256 | 544,378 | FFN expand + activation |
+| `nonsq_gemm_add_proj` | 64, 256, 64 | 374,301 | FFN project back (K > N) |
+| `nonsq_gemm_rmsnorm` | 64, 64, 128 | 272,356 | non-square + rmsnorm |
+| `nonsq_gemm_add_bf16` | 64, 64, 256 | 495,271 | + full bf16+A+C+Bbuf |
+
+Multi-stage non-square chains (e.g., a single dispatch holding a
+(D, D, 4D) FFN expand then (D, 4D, D) project) still need per-stage
+Kt_<i> / Nt_<i> params plus running B/D offsets in the kernel — the
+remaining work for the full FFN sub-block. The single-stage MVP is
+the platform: every per-stage kind that works square works
+non-square (add, gelu, rmsnorm, softmax, mul, sub, div), and bf16
+storage carries through end-to-end.
+
 ## Honest caveats
 
 - **`cycle_count` is the whole run** — host↔device `memcpy`, kernel launch,

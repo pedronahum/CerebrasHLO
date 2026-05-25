@@ -2364,22 +2364,35 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
               b = dtOf(gemmK.getInputs()[1]),
               c = dtOf(gemmK.getOutputs()[0]);
   for (DTensorType t : {a, b, c}) {
-    if (!t || !t.getElementType().isF32() || t.getShape().size() != 2 ||
-        blockShardFactor(t) != P) {
+    bool dtOk = t && t.getShape().size() == 2 &&
+                (t.getElementType().isF32() || t.getElementType().isBF16());
+    if (!dtOk || blockShardFactor(t) != P) {
       gemmK.emitOpError("composed spatial distributed: gemm operands must "
-                        "be f32 2-D dtensors with shard[P,P] layout");
+                        "be f32 or bf16 2-D dtensors with shard[P,P] layout");
       return failure();
     }
   }
-  int64_t M = a.getShape()[0], K_dim = a.getShape()[1], N = b.getShape()[1];
-  if (M != K_dim || K_dim != N) {
-    gemmK.emitOpError("composed spatial distributed: requires square chain "
-                      "(M == K == N) — got ")
-        << M << "x" << K_dim << "x" << N;
-    return failure();
+  // Sniff host dtype for storage-bf16 (DESIGN.md §5.4) — any bf16 in
+  // the gemm/consumer operands flips the kernel into bf16_storage mode.
+  std::string hostDt = "f32";
+  auto sniffBf16 = [&](Type t) {
+    if (hostDtypeOf(t) == "bf16") hostDt = "bf16";
+  };
+  for (DTensorType t : {a, b, c}) sniffBf16(t.getElementType());
+  for (DistOp d : opDists) {
+    if (auto dt = dyn_cast<DTensorType>(d.getResult().getType()))
+      sniffBf16(dt.getElementType());
   }
-  if (M % P) {
-    gemmK.emitOpError("composed spatial distributed: M must divide P");
+  int64_t M = a.getShape()[0], K_dim = a.getShape()[1], N = b.getShape()[1];
+  // Non-square allowed: M, K, N independently must be divisible by P
+  // (cliff sharding requires per-PE Mt/Kt/Nt to be integers). The kernel
+  // already uses Kt and Nt as separate params throughout the SUMMA /
+  // compute / post-op paths — see pe_distributed.csl § compute(): the
+  // inner b read `Bp[j*Kt + k]` doesn't assume Kt == Nt.
+  if (M % P || K_dim % P || N % P) {
+    gemmK.emitOpError("composed spatial distributed: M, K, N must all "
+                      "divide P — got ")
+        << M << "x" << K_dim << "x" << N << " / P=" << P;
     return failure();
   }
   int64_t Mt = M / P, Kt = K_dim / P, Nt = N / P;
@@ -2429,16 +2442,20 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
         if (q != 1024) os << ",softmax_scale_q10:" << q;
       }
     }
+    // Storage-bf16: when host dtype is bf16, opt the kernel into u32-
+    // packed B + D (and B_buffer, A, C — see pe_distributed.csl).
+    if (hostDt == "bf16") os << ",bf16_storage:1";
     os << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
+       << "  \"host_dtype\": \"" << hostDt << "\",\n"
        << "  \"inputs\": [\n"
        << "    { \"name\": \"" << gemmA << "\", \"shape\": [" << M << ", "
-       << K_dim << "], \"dtype\": \"f32\", \"device_name\": \"A\", "
+       << K_dim << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"A\", "
        << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" },\n"
        << "    { \"name\": \"" << gemmB << "\", \"shape\": [" << K_dim << ", "
-       << N << "], \"dtype\": \"f32\", \"device_name\": \"B\", "
+       << N << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"B\", "
        << "\"pe\": [" << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
     if (postOp == 6) {
       // rmsnorm: host operand is a length-N gamma, sliced by column
@@ -2446,17 +2463,17 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
       // a 1xN matrix into a P-column grid; "tiling": "cliff_gamma"
       // tells the host runner to send a length-N vector instead of M*N.
       os << ",\n    { \"name\": \"" << opD << "\", \"shape\": [" << N
-         << "], \"dtype\": \"f32\", \"device_name\": \"gamma\", \"pe\": ["
+         << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"gamma\", \"pe\": ["
          << Cb << ", " << Rb << "], \"tiling\": \"cliff_gamma\" }";
     } else if (postOp != 2 && postOp != 7) {  // add/mul/sub/div: M*N host D operand (gelu/softmax have none)
       os << ",\n    { \"name\": \"" << opD << "\", \"shape\": [" << M << ", "
-         << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
+         << N << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"D\", \"pe\": ["
          << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
     }
     os << "\n  ],\n"
        << "  \"outputs\": [\n"
        << "    { \"name\": \"" << outY << "\", \"shape\": [" << M << ", " << N
-       << "], \"dtype\": \"f32\", \"device_name\": \"C\", \"pe\": [" << Cb
+       << "], \"dtype\": \"" << hostDt << "\", \"device_name\": \"C\", \"pe\": [" << Cb
        << ", " << Rb << "], \"tiling\": \"cliff\" }\n"
        << "  ]\n}\n";
   }
@@ -4765,6 +4782,9 @@ void emitUnaryComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
     // JAX elu (alpha=1): x>0 ? x : exp(x)-1. exp(x) = 1/sig(-x) - 1,
     // so exp(x)-1 = 1/sig(-x) - 2.
     expr = "if (x > 0.0) x else 1.0 / math.sig(-x) - 2.0";
+  else if (kind == "leaky_relu")
+    // x >= 0 ? x : slope * x.
+    expr = "if (x >= 0.0) x else " + fmt(scalar) + " * x";
   else if (kind == "silu" || kind == "swish")
     expr = "x * math.sig(x)";
   else if (kind == "sigmoid" || kind == "logistic")
@@ -6973,7 +6993,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         return failure();
       }
       actKind[i] = k.getValue().str();
-      if (StringRef(actKind[i]).starts_with("scalar_")) {
+      if (StringRef(actKind[i]).starts_with("scalar_") ||
+          actKind[i] == "leaky_relu") {
         auto sv = Ks[i]->getAttrOfType<FloatAttr>("scalar_val");
         if (!sv) {
           Ks[i].emitOpError("@activation op_kind '" + actKind[i] +
@@ -8381,7 +8402,7 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
     }
     spec.actKind = k.getValue().str();
     static constexpr StringRef kSupported[] = {
-        "relu", "sigmoid", "tanh", "silu", "elu",
+        "relu", "sigmoid", "tanh", "silu", "elu", "leaky_relu",
         "exp", "neg", "sqrt", "rsqrt",
         "scalar_add", "scalar_mul", "scalar_max", "scalar_min",
         "scalar_sub_rhs", "scalar_sub_lhs",
@@ -8394,8 +8415,10 @@ FailureOr<UnarySpec> matchUnarySingle(ProgramOp program) {
           "in single-PE mode");
       return failure();
     }
-    // Scalar binops need the value baked in via `scalar_val`.
-    if (StringRef(spec.actKind).starts_with("scalar_")) {
+    // Scalar binops + leaky_relu need the value (slope, in leaky_relu's
+    // case) baked in via `scalar_val`.
+    if (StringRef(spec.actKind).starts_with("scalar_") ||
+        spec.actKind == "leaky_relu") {
       auto sv = kernel->getAttrOfType<FloatAttr>("scalar_val");
       if (!sv) {
         kernel.emitOpError(
