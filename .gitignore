@@ -209,3 +209,7 @@ examples/p2_attention_fused/*.fabric.mlir
 # pre-norm FFN (slice-3) example: generated CSL and lowered IR
 examples/p2_prenorm_ffn/csl/
 examples/p2_prenorm_ffn/*.fabric.mlir
+
+# pre-norm attention (slice-3) example: generated CSL and lowered IR
+examples/p2_prenorm_attention/csl/
+examples/p2_prenorm_attention/*.fabric.mlir
