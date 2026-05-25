@@ -2663,10 +2663,11 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
 
   // Per-stage post-op kind. Supports the full 6-kind set (rmsnorm
   // included) and mixed-kind chains. The chain length is capped at 8
-  // today by the post_op_<i> params (8 scalar slots) in
-  // pe_distributed.csl + layout; bump those + the N <= 8 check below
-  // to grow further.
-  static constexpr int kMaxChainStages = 16;
+  // today by the post_op_<i> params (24 scalar slots) in
+  // pe_distributed.csl + layout; bump those + the N <= cap check below
+  // to grow further. 24 covers up to ~4 transformer layers (each layer
+  // is ~5-6 chain stages — see examples/p2_three_layer_block).
+  static constexpr int kMaxChainStages = 24;
   auto postOpKindOf = [](StringRef c, unsigned ndists, unsigned &outKind) {
     if (c == "add" && ndists == 1) { outKind = 1; return true; }
     if (c == "gelu" && ndists == 0) { outKind = 2; return true; }
@@ -7327,24 +7328,38 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     }
   }
 
-  // ---- the single host output: the rectangle holding a fabric.collect ----
-  int outPe = -1;
-  std::string outName = "Y";
-  std::string outDtype = "f32";
+  // ---- host outputs: every rectangle holding a fabric.collect ----
+  // Multiple collects (one per JAX return value) are supported. Each PE
+  // exports every output name as an alias to its own Cout buffer; only
+  // the producing PE's Cout actually contains the right bytes, but the
+  // host reads each name from the right (col, row), so the aliasing is
+  // safe.
+  struct OutputInfo {
+    std::string name;
+    int pe;
+    std::string dtype;
+    SmallVector<int64_t> shape;
+    bool sharded;
+  };
+  SmallVector<OutputInfo> outputs;
   program.getBody().walk([&](CollectOp c) {
     int b = rectOf(c.getOperation());
-    if (b >= 0) {
-      outPe = b;
-      outName = c.getName().str();
-      if (DTensorType t = dt(c.getValue())) {
-        std::string dty = hostDtypeOf(t.getElementType());
-        if (!dty.empty())
-          outDtype = dty;
-      }
+    if (b < 0) return;
+    OutputInfo info;
+    info.name = c.getName().str();
+    info.pe = b;
+    info.dtype = "f32";
+    info.sharded = false;
+    if (DTensorType t = dt(c.getValue())) {
+      std::string dty = hostDtypeOf(t.getElementType());
+      if (!dty.empty()) info.dtype = dty;
+      info.shape.assign(t.getShape().begin(), t.getShape().end());
+      info.sharded = rowShardFactor(t) > 0;
     }
+    outputs.push_back(std::move(info));
   });
-  if (outPe < 0) {
-    program.emitOpError("graph composer needs a fabric.collect output");
+  if (outputs.empty()) {
+    program.emitOpError("graph composer needs at least one fabric.collect");
     return failure();
   }
 
@@ -7515,8 +7530,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       os << "  @export_name(\"" << d.name << "\", [*]" << distEltTy
          << ", true);\n";
     }
-    os << "  @export_name(\"" << outName << "\", [*]f32, true);\n"
-       << "  @export_name(\"main\", fn()void);\n"
+    for (const OutputInfo &o : outputs)
+      os << "  @export_name(\"" << o.name << "\", [*]f32, true);\n";
+    os << "  @export_name(\"main\", fn()void);\n"
        << "}\n";
   }
 
@@ -7855,8 +7871,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "  }\n";
     for (const DistInfo &d : uniqDists)
       os << "  @export_symbol(" << d.name << "_ptr, \"" << d.name << "\");\n";
-    os << "  @export_symbol(Cout_ptr, \"" << outName << "\");\n"
-       << "  @export_symbol(main);\n"
+    // Every PE exports its local Cout under every output's name. Only
+    // the producing PE's Cout has the right bytes for a given name; the
+    // host reads each output from the right (col, row) per the manifest.
+    for (const OutputInfo &o : outputs)
+      os << "  @export_symbol(Cout_ptr, \"" << o.name << "\");\n";
+    os << "  @export_symbol(main);\n"
        << "}\n";
   }
 
@@ -7905,21 +7925,27 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       place(di.pe, di.rowTiled);
       os << (d + 1 < dists.size() ? "," : "") << "\n";
     }
-    os << "  ],\n  \"outputs\": [\n"
-       << "    { \"name\": \"" << outName << "\", \"shape\": [";
-    // Report the original output rank verbatim. For tiled programs
-    // (T > 1), the row count gets the band-replication factor.
-    const auto &osh = outShape[outPe];
-    for (size_t i = 0; i < osh.size(); ++i) {
-      if (i) os << ", ";
-      int64_t dim = osh[i];
-      // Apply the per-band scaling to the first dim only (rows axis).
-      if (i == 0 && outSharded[outPe]) dim *= T;
-      os << dim;
+    os << "  ],\n  \"outputs\": [\n";
+    for (size_t oi = 0; oi < outputs.size(); ++oi) {
+      const OutputInfo &o = outputs[oi];
+      // Use the collect's recorded shape; outShape[o.pe] would only
+      // be correct if every output came from a different PE.
+      const auto &osh = !o.shape.empty()
+                            ? ArrayRef<int64_t>(o.shape)
+                            : ArrayRef<int64_t>(outShape[o.pe]);
+      os << "    { \"name\": \"" << o.name << "\", \"shape\": [";
+      for (size_t i = 0; i < osh.size(); ++i) {
+        if (i) os << ", ";
+        int64_t dim = osh[i];
+        // Apply per-band scaling to the first (rows) axis only.
+        if (i == 0 && o.sharded) dim *= T;
+        os << dim;
+      }
+      os << "], \"dtype\": \"" << o.dtype << "\", ";
+      place(o.pe, o.sharded);
+      os << (oi + 1 < outputs.size() ? "," : "") << "\n";
     }
-    os << "], \"dtype\": \"" << outDtype << "\", ";
-    place(outPe, outSharded[outPe]);
-    os << "\n  ]\n}\n";
+    os << "  ]\n}\n";
   }
 
   EmitResult result;
