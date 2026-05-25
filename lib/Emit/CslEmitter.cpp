@@ -432,6 +432,9 @@ void emitGemmComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef A,
 void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                           StringRef G, StringRef Y, StringRef rows,
                           StringRef dim);
+void emitLayerNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                            StringRef G, StringRef B, StringRef Y,
+                            StringRef rows, StringRef dim);
 void emitGeluComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                        StringRef Y, StringRef rows, StringRef cols);
 void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
@@ -4458,6 +4461,36 @@ void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// layernorm: Y[r,:] = (X[r,:] - mean) / sqrt(var + eps) * gamma + beta.
+/// Same per-row scalar reduction structure as rmsnorm but tracks mean and
+/// variance, then rescales using gamma and shifts by beta.
+void emitLayerNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
+                            StringRef G, StringRef B, StringRef Y,
+                            StringRef rows, StringRef dim) {
+  os << "// stage body: layernorm — " << Y << " = layernorm(" << X << ", "
+     << G << ", " << B << ")\n"
+     << "fn " << fn << "() void {\n"
+     << "  const invD: f32 = 1.0 / @as(f32, " << dim << ");\n"
+     << "  for (@range(i16, " << rows << ")) |r| {\n"
+     << "    var mean: f32 = 0.0;\n"
+     << "    for (@range(i16, " << dim << ")) |d| {\n"
+     << "      mean += " << X << "[r*" << dim << " + d];\n"
+     << "    }\n"
+     << "    mean *= invD;\n"
+     << "    var varr: f32 = 0.0;\n"
+     << "    for (@range(i16, " << dim << ")) |d| {\n"
+     << "      const c: f32 = " << X << "[r*" << dim << " + d] - mean;\n"
+     << "      varr += c * c;\n"
+     << "    }\n"
+     << "    const inv: f32 = math.invsqrt_f32(varr * invD + eps);\n"
+     << "    for (@range(i16, " << dim << ")) |d| {\n"
+     << "      " << Y << "[r*" << dim << " + d] = (" << X << "[r*" << dim
+     << " + d] - mean) * inv * " << G << "[d] + " << B << "[d];\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// attention: O[Tq,D] = softmax(Q Kᵀ / √D) V, with the dim bounds and the
 /// `[Tk]` softmax scratch passed by name. Per query row, the QKᵀ scores and
 /// the P·V product are whole-vector DSD fmac chains; the row max and the
@@ -7312,6 +7345,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitRmsNormComputeFn(os, fn, op0[i], op1[i], "Cout",
                              std::to_string(outRows[i]),
                              std::to_string(outCols[i]));
+      else if (callee == "layernorm")
+        emitLayerNormComputeFn(os, fn, op0[i], op1[i], op2[i], "Cout",
+                               std::to_string(outRows[i]),
+                               std::to_string(outCols[i]));
       else if (callee == "gelu")
         emitGeluComputeFn(os, fn, op0[i], "Cout",
                           std::to_string(outRows[i]),
