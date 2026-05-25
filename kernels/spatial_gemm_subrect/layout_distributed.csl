@@ -34,6 +34,9 @@ param num_stages: u16 = 1;
 // chain_mode: 0 = chained (C->A between stages); 1 = shared-input
 // (A_tile stays loaded, C accumulates Σ A @ B_k). See pe_distributed.csl.
 param chain_mode: u16 = 0;
+// Optional pre-scale folded into the softmax post-op (= 1 / sqrt(d) for
+// scaled-dot-product attention; default 1.0 for plain softmax).
+param softmax_scale: f32 = 1.0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -72,6 +75,7 @@ layout {
         .post_op_7 = post_op_7,
         .num_stages = num_stages,
         .chain_mode = chain_mode,
+        .softmax_scale = softmax_scale,
       });
     }
   }

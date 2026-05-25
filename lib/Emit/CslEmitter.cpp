@@ -2290,6 +2290,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
   else if (opCallee == "sub" && opDists.size() == 1) postOp = 4;
   else if (opCallee == "div" && opDists.size() == 1) postOp = 5;
   else if (opCallee == "rmsnorm" && opDists.size() == 1) postOp = 6;
+  else if (opCallee == "softmax" && opDists.size() == 0) postOp = 7;
   else {
     opK.emitOpError("composed spatial distributed: unsupported consumer "
                     "(got ") << opCallee << " with " << opDists.size()
@@ -2357,6 +2358,9 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
        << ",Nt:" << Nt << ",post_op_0:" << postOp << ",num_stages:1\",\n"
+       // softmax_scale defaults to 1.0 in layout_distributed.csl; cslc
+       // --params only accepts integers, so f32 scales travel via a
+       // separate channel (TODO: scale_q10 int param, or an h2d slot).
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
        << "  \"device_dtype\": \"f32\",\n"
@@ -2375,7 +2379,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributed(ProgramOp program) {
       os << ",\n    { \"name\": \"" << opD << "\", \"shape\": [" << N
          << "], \"dtype\": \"f32\", \"device_name\": \"gamma\", \"pe\": ["
          << Cb << ", " << Rb << "], \"tiling\": \"cliff_gamma\" }";
-    } else if (postOp != 2) {  // add/mul/sub/div: M*N host D operand
+    } else if (postOp != 2 && postOp != 7) {  // add/mul/sub/div: M*N host D operand (gelu/softmax have none)
       os << ",\n    { \"name\": \"" << opD << "\", \"shape\": [" << M << ", "
          << N << "], \"dtype\": \"f32\", \"device_name\": \"D\", \"pe\": ["
          << Cb << ", " << Rb << "], \"tiling\": \"cliff\" }";
@@ -2489,6 +2493,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     if (c == "sub" && ndists == 1) { outKind = 4; return true; }
     if (c == "div" && ndists == 1) { outKind = 5; return true; }
     if (c == "rmsnorm" && ndists == 1) { outKind = 6; return true; }
+    if (c == "softmax" && ndists == 0) { outKind = 7; return true; }
     return false;
   };
   if (N > kMaxChainStages) {
@@ -2624,6 +2629,9 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
        << ",Nt:" << Nt;
     for (int i = 0; i < kMaxChainStages; ++i)
       os << ",post_op_" << i << ":" << (i < N ? postOps[i] : 1u);
+    // softmax_scale (f32) defaults to 1.0 in layout_distributed.csl
+    // — cslc --params only accepts integers, so non-default scales
+    // (e.g., attention's 1/sqrt(d)) plumb via a separate channel.
     os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"
        << "  \"fabric_offsets\": [4, 1],\n"
@@ -8225,11 +8233,13 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
         if (PreferDistributed &&
             (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
              aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
-             aK.getCallee() == "div" || aK.getCallee() == "rmsnorm")) {
+             aK.getCallee() == "div" || aK.getCallee() == "rmsnorm" ||
+             aK.getCallee() == "softmax")) {
           auto r = emitComposedSpatialDistributed(program);
           if (succeeded(r)) return r;
           // Distributed emission failed (e.g., shape not square) — fall
-          // through to slice 2d.
+          // through to slice 2d. softmax has no slice 2d equivalent — if
+          // we ever lose the distributed path we'll need one.
         }
         if (aK.getCallee() == "add" || aK.getCallee() == "gelu" ||
             aK.getCallee() == "mul" || aK.getCallee() == "sub" ||
@@ -8261,7 +8271,7 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       };
       auto isSupportedConsumer = [](StringRef c) {
         return c == "add" || c == "gelu" || c == "mul" || c == "sub" ||
-               c == "div" || c == "rmsnorm";
+               c == "div" || c == "rmsnorm" || c == "softmax";
       };
       bool chainOk = true;
       for (size_t i = 0; i + 1 < rects.size() && chainOk; i += 2) {
@@ -8361,7 +8371,7 @@ FailureOr<EmitResult> cerebrashlo::emit::emitCsl(ProgramOp program) {
       };
       auto isSupportedConsumer = [](StringRef c) {
         return c == "add" || c == "gelu" || c == "mul" || c == "sub" ||
-               c == "div" || c == "rmsnorm";
+               c == "div" || c == "rmsnorm" || c == "softmax";
       };
       bool ok = true;
       for (size_t i = 0; i < rects.size() && ok; i += 2) {

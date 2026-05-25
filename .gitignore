@@ -201,3 +201,7 @@ examples/p2_dequant_matmul/*.fabric.mlir
 # fused-geglu P2 example: generated CSL and lowered IR
 examples/p2_fused_geglu/csl/
 examples/p2_fused_geglu/*.fabric.mlir
+
+# attention-fusion (slice-3) example: generated CSL and lowered IR
+examples/p2_attention_fused/csl/
+examples/p2_attention_fused/*.fabric.mlir

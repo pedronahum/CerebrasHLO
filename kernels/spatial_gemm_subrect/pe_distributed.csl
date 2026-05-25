@@ -72,6 +72,10 @@ const y_task_id:       local_task_id = @get_local_task_id(15);
 // P steps; the task body counts `rms_step` and either re-fires the
 // broadcast or moves on to the per-row scale.
 const rms_bcast_done_id: local_task_id = @get_local_task_id(16);
+// Slice-3 softmax (post_op == 7): two-phase per-row reduction (max,
+// then sum-of-exp). One task fires after each step of the P-step
+// broadcast; `smx_phase` distinguishes the two phases.
+const smx_bcast_done_id: local_task_id = @get_local_task_id(17);
 
 const mpi_x = @import_module("./my_broadcast.csl", .{
     .dim_params  = c2d_params.x,
@@ -122,6 +126,17 @@ var rms_bcast_buf = @zeros([Mt]f32);
 var full_sum      = @zeros([Mt]f32);
 var rms_step: u16 = 0;
 const RMS_EPS: f32 = 1.0e-5;
+
+// Slice-3 softmax workspace. full_max[Mt] holds the per-row max
+// accumulator during phase 0 of the two-phase reduction; my_partial /
+// rms_bcast_buf / full_sum are reused across phases. smx_phase: 0 =
+// max-reduce, 1 = sum-of-exp-reduce. smx_step counts the P broadcasts
+// per phase. Softmax pre-scales every input by `softmax_scale` (=
+// 1 / sqrt(d) for attention; default 1.0 for plain softmax).
+var full_max      = @zeros([Mt]f32);
+var smx_phase: u16 = 0;
+var smx_step:  u16 = 0;
+param softmax_scale: f32 = 1.0;
 
 var ptr_A     : [*]f32 = &A_tile;
 var ptr_C     : [*]f32 = &C_tile;
@@ -335,12 +350,126 @@ fn rmsnorm_start() void {
   rms_advance();
 }
 
+// ---- Slice-3 softmax (post_op == 7) ----------------------------------
+//
+// Numerically-stable row-wise softmax over a [P*Mt, P*Nt] slab. Steps:
+//   1. Local per-row MAX over this PE's Nt columns.
+//   2. P-step mpi_x.broadcast loop: pick the per-row global max.
+//   3. y = exp(softmax_scale * (C - max)) — applied in-place to C_tile.
+//   4. Local per-row SUM over y.
+//   5. P-step mpi_x.broadcast loop: pick the per-row global sum.
+//   6. y /= sum — per-row normalisation.
+//
+// softmax_scale folds the 1/sqrt(d) attention scaling into the exp
+// without doubling the work; passes default 1.0 for plain softmax.
+
+fn finish_softmax() void {
+  // Divide each C_tile entry by full_sum[r].
+  for (@range(u16, @as(u16, Mt))) |r| {
+    const inv_sum: f32 = 1.0 / full_sum[r];
+    for (@range(u16, @as(u16, Nt))) |j| {
+      const idx: u16 = j * @as(u16, Mt) + r;
+      C_tile[idx] = C_tile[idx] * inv_sum;
+    }
+  }
+  if (current_stage < num_stages - @as(u16, 1)) {
+    advance_stage();
+  } else {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+fn smx_advance() void {
+  // Both phases share the same broadcast plumbing: root for this step
+  // copies its my_partial into rms_bcast_buf, then mpi_x.broadcast
+  // delivers it to every PE.
+  if (mpi_x.pe_id == smx_step) {
+    const src = @get_dsd(mem1d_dsd, .{ .base_address = &my_partial,
+                                       .extent = @as(i16, Mt) });
+    const dst = @get_dsd(mem1d_dsd, .{ .base_address = &rms_bcast_buf,
+                                       .extent = @as(i16, Mt) });
+    @fmovs(dst, src);
+  }
+  mpi_x.broadcast(smx_step, @ptrcast([*]u32, &rms_bcast_buf),
+                  @as(u16, Mt), smx_bcast_done_id);
+}
+
+fn smx_start_sum_phase() void {
+  // Max phase done — every PE has the per-row global max in full_max.
+  // Replace C_tile with exp(scale * (C_tile - full_max[r])), compute
+  // local sum_exp per row → my_partial, and zero full_sum (the P-step
+  // broadcast loop adds every PE's contribution, including self —
+  // mirrors the rmsnorm pattern).
+  for (@range(u16, @as(u16, Mt))) |r| {
+    const mr: f32 = full_max[r];
+    var s: f32 = 0.0;
+    for (@range(u16, @as(u16, Nt))) |j| {
+      const idx: u16 = j * @as(u16, Mt) + r;
+      const e: f32 = math.exp_f32(softmax_scale * (C_tile[idx] - mr));
+      C_tile[idx] = e;
+      s += e;
+    }
+    my_partial[r] = s;
+    full_sum[r]   = 0.0;
+  }
+  smx_phase = 1;
+  smx_step = 0;
+  smx_advance();
+}
+
+task smx_bcast_done() void {
+  if (smx_phase == @as(u16, 0)) {
+    // Max-reduce: full_max[r] = max(full_max[r], rms_bcast_buf[r])
+    for (@range(u16, @as(u16, Mt))) |r| {
+      if (rms_bcast_buf[r] > full_max[r]) full_max[r] = rms_bcast_buf[r];
+    }
+  } else {
+    // Sum-reduce on rms_bcast_buf into full_sum.
+    const a = @get_dsd(mem1d_dsd, .{ .base_address = &full_sum,
+                                     .extent = @as(i16, Mt) });
+    const b = @get_dsd(mem1d_dsd, .{ .base_address = &rms_bcast_buf,
+                                     .extent = @as(i16, Mt) });
+    @fadds(a, a, b);
+  }
+  smx_step += 1;
+  if (smx_step < P) {
+    smx_advance();
+  } else if (smx_phase == @as(u16, 0)) {
+    smx_start_sum_phase();
+  } else {
+    finish_softmax();
+  }
+}
+
+fn softmax_start() void {
+  // Local max per row (over this PE's Nt columns).
+  for (@range(u16, @as(u16, Mt))) |r| {
+    var m: f32 = C_tile[r];  // C_tile is column-major: row r col 0 is at index r
+    for (@range(u16, 1, @as(u16, Nt), 1)) |j| {
+      const v: f32 = C_tile[j * @as(u16, Mt) + r];
+      if (v > m) m = v;
+    }
+    my_partial[r] = m;
+    full_max[r]   = m;
+  }
+  smx_phase = 0;
+  smx_step = 0;
+  smx_advance();
+}
+
 task f_exit() void {
-  if (current_post_op() == @as(u16, 6)) {
+  const kind: u16 = current_post_op();
+  if (kind == @as(u16, 6)) {
     // Async rmsnorm chain — finish_rmsnorm() either advances to the
     // next stage or unblocks the host once the per-row reduction +
     // scale lands.
     rmsnorm_start();
+    return;
+  }
+  if (kind == @as(u16, 7)) {
+    // Async softmax — two-phase in-row reduction; finish_softmax()
+    // handles the stage advance / unblock when both phases complete.
+    softmax_start();
     return;
   }
   apply_post_op();
@@ -357,6 +486,7 @@ comptime {
   @bind_local_task(x_done, x_task_id);
   @bind_local_task(y_done, y_task_id);
   @bind_local_task(rms_bcast_done, rms_bcast_done_id);
+  @bind_local_task(smx_bcast_done, smx_bcast_done_id);
   @block(compute_task_id);
   @export_symbol(ptr_A,     "A");
   @export_symbol(ptr_B,     "B");

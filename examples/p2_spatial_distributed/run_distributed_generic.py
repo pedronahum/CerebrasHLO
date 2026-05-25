@@ -51,6 +51,15 @@ def rmsnorm_ref(C, gamma, eps=1e-5):
     return C * inv_rms * gamma[None, :]
 
 
+def softmax_ref(C, scale=1.0):
+    """Row-wise numerically-stable softmax: y[r, j] = exp(s*(C[r,j]-max_r))
+    / sum_j exp(s*(C[r,j]-max_r)). `scale` folds the attention pre-scale
+    (1/sqrt(d)) into the exponent; default 1.0 = plain softmax."""
+    m = C.max(axis=1, keepdims=True)
+    e = np.exp(scale * (C - m))
+    return e / e.sum(axis=1, keepdims=True)
+
+
 # Single-stage references — kept for backward compat with the 1-stage runner.
 REF = {
     "spatial_distributed_add":      lambda A, B, D: apply_op("add", A @ B, D),
@@ -59,6 +68,7 @@ REF = {
     "spatial_distributed_sub":      lambda A, B, D: apply_op("sub", A @ B, D),
     "spatial_distributed_div":      lambda A, B, D: apply_op("div", A @ B, D),
     "spatial_distributed_rmsnorm":  lambda A, B, G: rmsnorm_ref(A @ B, G),
+    "spatial_distributed_softmax":  lambda A, B, _D: softmax_ref(A @ B),
 }
 
 
@@ -121,6 +131,8 @@ def main() -> int:
         # Select reference operand based on the kernel.
         if kernel == "spatial_distributed_rmsnorm":
             Y_ref = REF[kernel](A, B, gamma)
+        elif kernel == "spatial_distributed_softmax":
+            Y_ref = REF[kernel](A, B, None)
         else:
             Y_ref = REF[kernel](A, B, D)
     elif m.get("chain_mode") == 1:
@@ -153,7 +165,8 @@ def main() -> int:
         # them; stages without a host operand get a zero-filled slot.
         post_ops = m["post_ops"]
         assert len(post_ops) == num_stages, (post_ops, num_stages)
-        KIND_NAMES = {1: "add", 2: "gelu", 3: "mul", 4: "sub", 5: "div", 6: "rmsnorm"}
+        KIND_NAMES = {1: "add", 2: "gelu", 3: "mul", 4: "sub", 5: "div",
+                      6: "rmsnorm", 7: "softmax"}
         op_names = [KIND_NAMES[k] for k in post_ops]
         print(f"[dist-gen] stages: {' -> '.join(op_names)}")
         any_D = any(k in (1, 3, 4, 5) for k in post_ops)
@@ -205,6 +218,8 @@ def main() -> int:
             C_stage = Y_ref @ Bs[k]
             if kind == "rmsnorm":
                 Y_ref = rmsnorm_ref(C_stage, gammas[k])
+            elif kind == "softmax":
+                Y_ref = softmax_ref(C_stage)
             else:
                 Y_ref = apply_op(kind, C_stage, Ds[k])
 
