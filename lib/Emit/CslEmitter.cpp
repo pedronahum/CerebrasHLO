@@ -2477,8 +2477,11 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
   }
 
   // Per-stage post-op kind. Supports the full 6-kind set (rmsnorm
-  // included) and mixed-kind chains. The chain length is capped at 4
-  // today by the post_op_<i> params in pe_distributed.csl + layout.
+  // included) and mixed-kind chains. The chain length is capped at 8
+  // today by the post_op_<i> params (8 scalar slots) in
+  // pe_distributed.csl + layout; bump those + the N <= 8 check below
+  // to grow further.
+  static constexpr int kMaxChainStages = 8;
   auto postOpKindOf = [](StringRef c, unsigned ndists, unsigned &outKind) {
     if (c == "add" && ndists == 1) { outKind = 1; return true; }
     if (c == "gelu" && ndists == 0) { outKind = 2; return true; }
@@ -2488,10 +2491,11 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
     if (c == "rmsnorm" && ndists == 1) { outKind = 6; return true; }
     return false;
   };
-  if (N > 4) {
+  if (N > kMaxChainStages) {
     program.emitOpError("composed spatial distributed-chain: chain length ")
-        << N << " exceeds the 4-stage cap (extend post_op_<i> params in "
-        << "pe_distributed.csl + layout to grow it)";
+        << N << " exceeds the " << kMaxChainStages
+        << "-stage cap (extend post_op_<i> params in pe_distributed.csl + "
+        << "layout to grow it)";
     return failure();
   }
   SmallVector<unsigned, 4> postOps(N);
@@ -2618,7 +2622,7 @@ FailureOr<EmitResult> emitComposedSpatialDistributedChain(ProgramOp program) {
        << "  \"cslc_params\": \"W:" << W << ",H:" << Hgrid << ",Cb:" << Cb
        << ",Rb:" << Rb << ",P:" << P << ",Mt:" << Mt << ",Kt:" << Kt
        << ",Nt:" << Nt;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < kMaxChainStages; ++i)
       os << ",post_op_" << i << ":" << (i < N ? postOps[i] : 1u);
     os << ",num_stages:" << N << "\",\n"
        << "  \"fabric_dims\": [" << (W + 7) << ", " << (Hgrid + 2) << "],\n"

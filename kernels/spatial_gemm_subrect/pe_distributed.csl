@@ -34,8 +34,8 @@ param num_stages: u16 = 1;
 
 // Per-stage post-op kind. For single-stage programs, only `post_op_0`
 // is read. For chained multi-stage, each stage picks its own kind from
-// `post_op_<stage>`. The emitter caps the chain at <= 4 stages today;
-// adding post_op_4..post_op_N is trivial when N grows.
+// `post_op_<stage>`. Cap is 8 stages today; bump N + add more slots
+// (or move to a packed u32 encoding) to grow.
 //   1 = add (C += D)
 //   2 = gelu (no D, in-place)
 //   3 = mul (C *= D)
@@ -46,6 +46,10 @@ param post_op_0: u16 = 1;
 param post_op_1: u16 = 1;
 param post_op_2: u16 = 1;
 param post_op_3: u16 = 1;
+param post_op_4: u16 = 1;
+param post_op_5: u16 = 1;
+param post_op_6: u16 = 1;
+param post_op_7: u16 = 1;
 
 const EXIT:            local_task_id = @get_local_task_id(12);
 const compute_task_id: local_task_id = @get_local_task_id(13);
@@ -133,12 +137,16 @@ fn cur_gamma_ptr() [*]f32 {
   return @ptrcast([*]f32, &gamma_all[current_stage * GAMMA_LEN]);
 }
 // Current stage's post-op kind. CSL doesn't take array params here, so
-// we keep 4 scalar slots and switch by stage. Caps the chain at <=4.
+// we keep 8 scalar slots and switch by stage. Caps the chain at <=8.
 fn current_post_op() u16 {
   if (current_stage == @as(u16, 0)) return post_op_0;
   if (current_stage == @as(u16, 1)) return post_op_1;
   if (current_stage == @as(u16, 2)) return post_op_2;
-  return post_op_3;
+  if (current_stage == @as(u16, 3)) return post_op_3;
+  if (current_stage == @as(u16, 4)) return post_op_4;
+  if (current_stage == @as(u16, 5)) return post_op_5;
+  if (current_stage == @as(u16, 6)) return post_op_6;
+  return post_op_7;
 }
 
 fn summa_main() void {
