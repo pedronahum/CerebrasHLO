@@ -282,3 +282,7 @@ examples/p2_three_layer_block/*.fabric.mlir
 # Per-region timing derived artifacts (re-emitted per run)
 examples/p2_transformer_block/csl_timing*/
 examples/p2_transformer_block/*_timing.fabric.mlir
+
+# LLaMA-shape FFN ceiling probes: generated CSL + fabric MLIR
+examples/p2_llama_ffn/csl_*/
+examples/p2_llama_ffn/*.fabric.mlir
