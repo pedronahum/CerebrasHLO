@@ -212,6 +212,47 @@ const mpi_y = @import_module("./my_broadcast.csl", .{
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const math    = @import_module("<math>");
+const timestamp = @import_module("<time>");
+
+// Per-region timing (default off — kernel is bit-identical when 0). At
+// enable_timing == 1 the kernel records cycle stamps at four points
+// per stage (stage_start, summa_done, postop_done) plus two globals
+// (main_start, unblock). Host-side: read timer_buf back from PE
+// (Cb, Rb) and compute deltas — see bench/slice3_timing.py for the
+// decomposition.
+param enable_timing: u16 = 0;
+
+// Each timestamp is 3 u16 words (= 48-bit cycle counter). We pack
+// them into 2 u32 slots per stamp (low+mid in u32[0], high in u32[1])
+// so the buffer is memcpy-32-bit compatible — the SDK rejects u16
+// memcpy. Total stamps: 3 (per-stage) * 24 (max chain) + 2 (globals)
+// = 74; 74 * 2 = 148 u32 = 592 bytes per PE. The buffer is
+// allocated unconditionally so the export type is stable; enable_
+// timing == 0 short-circuits the writes (stays @zeros).
+const TIMER_STAMP_COUNT: u16 = 3 * 24 + 2;
+const TIMER_U32_SLOTS: u16 = TIMER_STAMP_COUNT * @as(u16, 2);
+var timer_buf = @zeros([TIMER_U32_SLOTS]u32);
+var tsc_tmp   = @zeros([3]u16);
+
+// Stamp slot indices (in stamp units, not u32-slot units).
+const STAGE_BASE: u16  = 0;
+const MAIN_START: u16  = 3 * 24;
+const UNBLOCK_AT: u16  = 3 * 24 + 1;
+
+// Record the current cycle counter into timer_buf at `stamp_idx`.
+// Snapshots into tsc_tmp first (the API wants a pointer to a fixed
+// [3]u16) then packs the 3 u16 words into 2 u32 slots: u32[2*idx+0]
+// = w0 | (w1 << 16), u32[2*idx+1] = w2. enable_timing == 0 short-
+// circuits the whole thing.
+fn snap(stamp_idx: u16) void {
+  if (enable_timing == @as(u16, 0)) return;
+  timestamp.get_timestamp(&tsc_tmp);
+  const base: u16 = stamp_idx * @as(u16, 2);
+  const lo: u32 = @as(u32, tsc_tmp[0]) | (@as(u32, tsc_tmp[1]) << @as(u32, 16));
+  const hi: u32 = @as(u32, tsc_tmp[2]);
+  timer_buf[base + @as(u16, 0)] = lo;
+  timer_buf[base + @as(u16, 1)] = hi;
+}
 
 // Storage-bf16 (DESIGN.md §5.4) — declared up here so A_tile sizing
 // can branch on it. When bf16_storage == 1, every multi-stage and
@@ -340,6 +381,11 @@ var ptr_B         : [*]f32 = &B_all;
 var ptr_D         : [*]f32 = &D_all;
 var ptr_gamma     : [*]f32 = &gamma_all;
 var ptr_pre_gamma : [*]f32 = &pre_gamma;
+// Timer export — host reads 32-bit words and decodes 48-bit stamps:
+// each stamp is 2 u32 slots (low 32 bits + high 16 in lo word of
+// second slot). Only meaningful when enable_timing == 1; otherwise
+// the buffer stays @zeros.
+var ptr_timer     : [*]u32 = &timer_buf;
 
 var px: u16;
 var py: u16;
@@ -520,6 +566,10 @@ fn narrow_c_to_c_out_packed() void {
 // routes through finish_current_stage which calls this on the last
 // stage.
 fn unblock_host() void {
+  snap(UNBLOCK_AT);
+  if (enable_timing == @as(u16, 1)) {
+    timestamp.disable_tsc();
+  }
   if (bf16_storage == @as(u16, 1)) {
     narrow_c_to_c_out_packed();
   }
@@ -685,6 +735,10 @@ fn summa_main() void {
 }
 
 fn main() void {
+  if (enable_timing == @as(u16, 1)) {
+    timestamp.enable_tsc();
+  }
+  snap(MAIN_START);
   // Pre-op (optional, applied to A_tile once before stage 0). Only
   // rmsnorm (kind 6) is wired today — transformer pre-norm. For
   // pre-norm, mpi_x.init() must run before the broadcast chain; the
@@ -844,6 +898,7 @@ fn run_post_op() void {
 // post_op_<current_stage> on C_tile (no SUMMA, no promote) — the
 // mid-chain rmsnorm/softmax/etc. path.
 fn start_stage() void {
+  snap(STAGE_BASE + @as(u16, 3) * current_stage);
   // bf16 mode: only widen D upfront (apply_post_op reads it after
   // compute). B_curr is widened per-step in y_done so no stage-start
   // B widen is needed.
@@ -852,6 +907,10 @@ fn start_stage() void {
   }
   const sk: u16 = stage_kind_for(current_stage);
   if (sk == @as(u16, 1)) {
+    // Unary mid-chain stage — no SUMMA, no f_exit. Snap SUMMA_DONE
+    // equal to STAGE_START so the per-region decomposition reports
+    // the unary work entirely under "Post-op" and shows zero SUMMA.
+    snap(STAGE_BASE + @as(u16, 3) * current_stage + @as(u16, 1));
     run_post_op();
     return;
   }
@@ -890,6 +949,7 @@ fn start_stage() void {
 // packed extent (cur_B_LEN_packed reads current_stage's Kt_<i> /
 // Nt_<i>) BEFORE the stage counter bumps.
 fn finish_current_stage() void {
+  snap(STAGE_BASE + @as(u16, 3) * current_stage + @as(u16, 2));
   if (current_stage < num_stages - @as(u16, 1)) {
     B_off += cur_B_LEN_packed();
     D_off += cur_D_LEN_packed();
@@ -1121,6 +1181,7 @@ task f_exit() void {
   // SUMMA done — dispatch this stage's post-op. The post-op (sync or
   // async) eventually calls finish_current_stage(), which advances to
   // the next stage or unblocks the host.
+  snap(STAGE_BASE + @as(u16, 3) * current_stage + @as(u16, 1));
   run_post_op();
 }
 
@@ -1145,5 +1206,6 @@ comptime {
   @export_symbol(ptr_D,         "D");
   @export_symbol(ptr_gamma,     "gamma");
   @export_symbol(ptr_pre_gamma, "pre_gamma");
+  @export_symbol(ptr_timer,     "timer");
   @export_symbol(main);
 }

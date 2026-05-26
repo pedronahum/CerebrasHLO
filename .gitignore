@@ -278,3 +278,7 @@ examples/p2_megatron/csl_slice3/
 # 3-layer transformer (slice-3 24-stage cap demo) generated artifacts
 examples/p2_three_layer_block/csl*/
 examples/p2_three_layer_block/*.fabric.mlir
+
+# Per-region timing derived artifacts (re-emitted per run)
+examples/p2_transformer_block/csl_timing*/
+examples/p2_transformer_block/*_timing.fabric.mlir

@@ -18,6 +18,77 @@ from cerebrashlo.sdk_runtime import CerebrasRuntime  # noqa: E402
 from cerebrashlo.distribution import to_cliff  # noqa: E402
 from cerebrashlo.precision import cast_host, round_bf16, TOLERANCE  # noqa: E402
 
+# Per-region timing slot layout (pe_distributed.csl). 74 stamps total
+# (3 per stage × 24 max stages + 2 globals), 2 u32 per stamp.
+TIMER_STAMP_COUNT = 3 * 24 + 2
+TIMER_U32_SLOTS = TIMER_STAMP_COUNT * 2
+TIMER_STAGE_BASE = 0
+TIMER_MAIN_START = 3 * 24
+TIMER_UNBLOCK_AT = 3 * 24 + 1
+
+
+def decode_timer(words_u32: np.ndarray) -> np.ndarray:
+    """Decode the packed u32 timer buffer into one u64 stamp per index.
+
+    Each stamp occupies 2 u32 slots: u32[2i] = lo|(mid<<16) (low 32
+    bits), u32[2i+1] = hi (top 16 bits). Combine into a u64."""
+    assert words_u32.dtype == np.uint32 and words_u32.size == TIMER_U32_SLOTS
+    lo = words_u32[0::2].astype(np.uint64)
+    hi = words_u32[1::2].astype(np.uint64)
+    return lo | (hi << np.uint64(32))
+
+
+def print_timing(timer_u32: np.ndarray, P: int, Cb: int, Rb: int,
+                 num_stages: int) -> None:
+    """Pick PE (Cb, Rb)'s timer slab and print per-region decomposition."""
+    # timer_u32 is shape (P, P, TIMER_U32_SLOTS); PE (Cb, Rb) lives in
+    # the local block. The 1-rt frame returned by d2h is per-PE; we
+    # pulled it only from (Cb, Rb), so it's already the right slab.
+    stamps = decode_timer(timer_u32)
+    main_start = int(stamps[TIMER_MAIN_START])
+    unblock = int(stamps[TIMER_UNBLOCK_AT])
+    total = unblock - main_start
+    if total <= 0:
+        print(f"[timing] timer is empty (enable_timing=0?) — skipping decomposition")
+        return
+
+    rows = []
+    first_ss = int(stamps[TIMER_STAGE_BASE + 0])
+    rows.append(("Setup -> stage 0", first_ss - main_start))
+    last_pd = main_start
+    summa_total = postop_total = promote_total = 0
+    for k in range(num_stages):
+        ss = int(stamps[TIMER_STAGE_BASE + 3 * k + 0])
+        sd = int(stamps[TIMER_STAGE_BASE + 3 * k + 1])
+        pd = int(stamps[TIMER_STAGE_BASE + 3 * k + 2])
+        if k > 0:
+            promote = ss - last_pd
+            rows.append((f"Promote -> stage {k}", promote))
+            promote_total += promote
+        rows.append((f"SUMMA stage {k}", sd - ss))
+        rows.append((f"Post-op stage {k}", pd - sd))
+        summa_total += sd - ss
+        postop_total += pd - sd
+        last_pd = pd
+    final = unblock - last_pd
+    rows.append(("Final narrow + unblock", final))
+    rows.append(("TOTAL", total))
+
+    print()
+    print(f"[timing] per-region (PE ({Cb}, {Rb}), N={num_stages} stages)")
+    print(f"  {'Region':<28} {'Cycles':>10}  {'% of total':>10}")
+    print(f"  {'-'*28} {'-'*10}  {'-'*10}")
+    for name, cyc in rows:
+        pct = (100.0 * cyc / total) if total > 0 else 0
+        marker = "  <==" if name == "TOTAL" else ""
+        print(f"  {name:<28} {cyc:>10}  {pct:>9.1f}%{marker}")
+    setup = first_ss - main_start
+    print()
+    print(f"[timing] rollup  SUMMA={summa_total} ({100*summa_total/total:.1f}%)  "
+          f"Post-op={postop_total} ({100*postop_total/total:.1f}%)  "
+          f"Promote={promote_total} ({100*promote_total/total:.1f}%)  "
+          f"Setup={setup}  Final={final}")
+
 
 def pack_bf16_pairs(arr_f32: np.ndarray) -> np.ndarray:
     """Pack a (..., 2N) f32 array into (..., N) f32 view where each
@@ -388,7 +459,16 @@ def main() -> int:
                 # Reshape per-PE then unpack each PE's slab.
                 packed = flat.reshape(P, P, c_elems)
                 flat = unpack_bf16_pairs(packed, c_per_pe).reshape(-1)
+            # Per-region timing: d2h the timer buffer from PE (Cb, Rb)
+            # if the kernel was compiled with enable_timing:1.
+            timing_on = ("enable_timing:1" in m.get("cslc_params", ""))
+            if timing_on:
+                timer_raw = rt.d2h("timer", 1, 1, TIMER_U32_SLOTS,
+                                   dtype=np.uint32, x=Cb, y=Rb)
+                _timer_pe = timer_raw.reshape(TIMER_U32_SLOTS)
         Y = from_cliff(flat, P, P, c_per_pe, M, N_out)
+        if 'timing_on' in locals() and timing_on:
+            print_timing(_timer_pe, P, Cb, Rb, num_stages)
         if pre_op == 6:
             Y_ref = rmsnorm_ref(A, pre_gamma)
         else:

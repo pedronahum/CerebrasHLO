@@ -126,6 +126,11 @@ param pre_op_kind: u16 = 0;
 // modelling): 0 = f32 (default — existing tests bit-identical), 1 =
 // bf16-packed storage for B_all + D_all (halved SRAM + wire bandwidth).
 param bf16_storage: u16 = 0;
+// Per-region timing (DESIGN.md §12): when 1, each PE writes cycle
+// stamps at four phase boundaries per stage into a 222-u16 buffer.
+// Default 0 keeps cycle counts bit-identical to the un-instrumented
+// kernel for the existing regression suite.
+param enable_timing: u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -234,6 +239,7 @@ layout {
         .softmax_scale_q10 = softmax_scale_q10,
         .pre_op_kind = pre_op_kind,
         .bf16_storage = bf16_storage,
+        .enable_timing = enable_timing,
       });
     }
   }
@@ -264,5 +270,8 @@ layout {
   // Pre-norm gamma — length-N vector, sliced by column across the
   // block. Only used when pre_op_kind == 6 (rmsnorm).
   @export_name("pre_gamma", [*]f32, true);
+  // Per-PE timer buffer — 148 u32 (= 74 stamps * 2 u32). Each stamp
+  // packs 3 u16 into 2 u32: u32[2i] = lo|(mid<<16), u32[2i+1] = hi.
+  @export_name("timer", [*]u32, true);
   @export_name("main", fn()void);
 }

@@ -275,6 +275,55 @@ it. f32 transformer_block stays at 467,996 cycles (the cur_Kt /
 cur_Nt function-call overhead vs the prior 468,603 baseline is
 ~0.13% — square chains still constant-fold through the helper).
 
+### Per-region timing — where cycles go
+
+`pe_distributed.csl` now has SDK `<time>`-based instrumentation
+gated by `enable_timing` (default off — bit-identical to before
+when 0). At each stage boundary the kernel writes a 48-bit cycle
+stamp to a per-PE `timer_buf` (74 stamps × 2 u32 = 148 u32 = 592 B);
+the runner reads PE(Cb, Rb)'s slab back and decomposes:
+
+  `bash bench/timing_run.sh <csl_dir>`  or  `bash examples/p2_transformer_block/run_timing.sh [bf16]`
+
+**1-layer transformer_block (5 stages + prefix), f32:**
+
+| Region | Cycles | % of total |
+|---|---:|---:|
+| Setup (pre-norm rmsnorm)    | 13,645  | 3.6% |
+| SUMMA × 4 gemms (~74k each) | 296,159 | 78.6% |
+| Post-op softmax             |  36,834 | 9.8% |
+| Post-op urmsnorm (mid-chain)|  13,635 | 3.6% |
+| Post-op gelu                |  15,994 | 4.2% |
+| Post-op add × 2             |     510 | 0.1% |
+| Promote C->A + widen × 4    |     190 | 0.1% |
+| Final narrow + unblock      |      33 | 0.0% |
+| **TOTAL (kernel)**          | 377,000 |   |
+
+vs sim's 479,033 — the gap is h2d + kernel-launch RPC + d2h.
+
+**3-layer transformer (17 stages + prefix), bf16+A+C+Bbuf:**
+
+| Region | Cycles | % |
+|---|---:|---:|
+| SUMMA × 12 gemms (~104k each)        | 1,264,764 | 83.2% |
+| Post-op softmax × 3 (37k each)       |   112,002 | 7.4% |
+| Post-op urmsnorm × 5 (14k each)      |    69,040 | 4.5% |
+| Post-op gelu × 3 (16k each)          |    48,003 | 3.2% |
+| Post-op add × 6 (~258 each)          |     1,549 | 0.1% |
+| Setup (pre-norm rmsnorm)             |    23,196 | 1.5% |
+| Promote × 16 (~50 each) + final      |       834 | 0.1% |
+| **TOTAL (kernel)**                   | 1,519,401 |   |
+
+**Concrete insight**: the compute IS the bottleneck (83% SUMMA). The
+per-gemm SUMMA cost jumps from ~74k cycles (f32) to ~104k cycles
+(bf16) — that's the per-step `y_done` widen + per-outer-k A-column
+widen + chain-stage `narrow_c_to_a_packed`. Halving the bf16 widen
+overhead would save ~36% × ½ = 6% off TOTAL across the 3-layer
+chain. The promote/zero work between stages is essentially free
+(~50 cycles per transition).
+
+---
+
 ## Honest caveats
 
 - **`cycle_count` is the whole run** — host↔device `memcpy`, kernel launch,
