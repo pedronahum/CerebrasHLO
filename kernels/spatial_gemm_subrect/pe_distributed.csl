@@ -314,6 +314,27 @@ const D_BACKED_LEN: u16 = if (bf16_storage == 1)
     D_ALL_LEN;
 var B_all = @zeros([B_BACKED_LEN]f32);
 var D_all = @zeros([D_BACKED_LEN]f32);
+
+// Per-stage weight streaming (DESIGN.md §17.5 perf-next): when
+// streaming == 1, B_all is replaced by a small per-stage receive
+// buffer (B_stream, sized to the largest per-stage Kt_i*Nt_i). The
+// host h2ds stage k's B into B_stream JUST BEFORE the k-th launch.
+// Each launch runs one stage and returns control to the host via
+// sys_mod.unblock_cmd_stream() — CSL globals (current_stage, B_off,
+// D_off, etc.) persist across launches so the chain resumes from
+// where it left off. Per-stage B SRAM drops from sum(Kt_i*Nt_i)
+// (= num_stages * max in the worst case) to max(Kt_i*Nt_i): for the
+// 3-layer transformer that's a 17× shrink. f32 / bf16 packing
+// follows the same convention as B_all (half-size in bf16 mode).
+// Default 0 keeps the kernel bit-identical to the resident-weights
+// path — every existing test stays unchanged.
+param streaming: u16 = 0;
+const B_STREAM_PACKED_LEN: u16 = if (bf16_storage == 1)
+    @as(u16, B_CURR_LEN) / @as(u16, 2)
+  else
+    @as(u16, B_CURR_LEN);
+const B_STREAM_LEN: u16 = if (streaming == 1) B_STREAM_PACKED_LEN else @as(u16, 1);
+var B_stream = @zeros([B_STREAM_LEN]f32);
 // Per-PE widened scratches. B_curr is sized by B_CURR_LEN (the
 // LARGEST per-stage Kt_<i> * Nt_<i>, emitter-provided) — see the
 // rationale above. D_curr is Mt * Nt_max — D's K dim is always M so
@@ -382,6 +403,11 @@ var ptr_C         : [*]f32 = &C_tile;
 // host's d2h reads half the wire bytes. f32 mode never exports it.
 var ptr_C_out     : [*]f32 = &C_out;
 var ptr_B         : [*]f32 = &B_all;
+// Streaming mode export — host h2ds one stage's B per launch into
+// this buffer. The kernel reads it as the SUMMA source instead of
+// indexing into a resident B_all. Only meaningful when streaming
+// == 1; the @export_symbol below is gated on the same flag.
+var ptr_B_stream  : [*]f32 = &B_stream;
 var ptr_D         : [*]f32 = &D_all;
 var ptr_gamma     : [*]f32 = &gamma_all;
 var ptr_pre_gamma : [*]f32 = &pre_gamma;
@@ -500,19 +526,22 @@ var D_off: u16 = 0;
 // Each B_all f32 slot holds 2 packed bf16 (low 16b = even index,
 // high 16b = odd). Iterates cur_B_LEN_packed() slots starting at
 // B_off — for square chains that's the (current_stage * B_LEN / 2)
-// the prior code computed inline.
+// the prior code computed inline. In streaming mode the per-stage
+// slab is at B_stream[0..] (host h2ds afresh each launch), so the
+// source offset collapses to 0 — same iteration count, different base.
 // bf16 → f32 widen: f32_bits = bf16_bits << 16. For a packed u32 word
 // holding (high_bf16 << 16) | low_bf16:
 //   low f32  = @bitcast(f32, (word & 0xFFFF) << 16)
 //   high f32 = @bitcast(f32, word & 0xFFFF0000)
-// The high half is ALREADY in f32-position — no shift needed. Saves
-// one SHR per packed word vs the obvious `bf16_to_f32_scalar(hi)`
-// pattern. ~25-30% faster widen loops; bf16 SUMMA stage cost drops
-// from ~104k to ~95k cycles at M=64 P=4 (per-region timing).
+// The high half is ALREADY in f32-position — no shift needed.
 fn widen_b_into_curr() void {
   const half: u16 = cur_B_LEN_packed();
+  const src: [*]f32 = if (streaming == @as(u16, 1))
+                          @ptrcast([*]f32, &B_stream)
+                       else
+                          @ptrcast([*]f32, &B_all[B_off]);
   for (@range(u16, half)) |k| {
-    const word: u32 = @bitcast(u32, B_all[B_off + k]);
+    const word: u32 = @bitcast(u32, src[k]);
     B_curr[@as(u16, 2) * k]                  = @bitcast(f32, (word & @as(u32, 0xFFFF)) << @as(u32, 16));
     B_curr[@as(u16, 2) * k + @as(u16, 1)] = @bitcast(f32, word & @as(u32, 0xFFFF0000));
   }
@@ -620,10 +649,15 @@ fn write_a_packed(i: u16, new_f32: f32) void {
 // Pointer to the start of the current stage's B / D within the flat
 // per-stage buffers. In bf16 mode this is the widened f32 scratch;
 // in f32 mode it indexes into the host-loaded B_all/D_all directly
-// via the running B_off / D_off offsets.
+// via the running B_off / D_off offsets. Streaming mode (B_all
+// replaced by B_stream — host h2ds one stage at a time) collapses
+// the f32 case to &B_stream[0] (per-launch slab is at offset 0).
 fn cur_B_ptr() [*]f32 {
   if (bf16_storage == @as(u16, 1)) {
     return @ptrcast([*]f32, &B_curr);
+  }
+  if (streaming == @as(u16, 1)) {
+    return @ptrcast([*]f32, &B_stream);
   }
   return @ptrcast([*]f32, &B_all[B_off]);
 }
@@ -715,14 +749,17 @@ fn summa_main() void {
   // bf16 mode: sender broadcasts FROM B_all (bf16-packed, half size)
   // directly — not from the widened B_curr scratch. y_done then
   // re-widens the received bytes into B_curr before compute. f32
-  // mode keeps the original source = cur_B_ptr() / B_buffer.
-  const Bp = if (py == step)
-      (if (bf16_storage == @as(u16, 1))
-          @ptrcast([*]f32, &B_all[B_off])
+  // mode keeps the original source = cur_B_ptr() / B_buffer. In
+  // streaming mode the sender source is B_stream[0..] (one stage's
+  // slab, host-h2d'd this launch); the packing is the same as B_all.
+  const Bp_send: [*]f32 = if (bf16_storage == @as(u16, 1))
+      (if (streaming == @as(u16, 1))
+          @ptrcast([*]f32, &B_stream)
         else
-          cur_B_ptr())
+          @ptrcast([*]f32, &B_all[B_off]))
     else
-      @ptrcast([*]f32, &B_buffer);
+      cur_B_ptr();
+  const Bp = if (py == step) Bp_send else @ptrcast([*]f32, &B_buffer);
   // bf16 mode: A_tile/A_buffer are half-sized (2 bf16 packed per u32
   // slot), so the A broadcast carries half the words. B_buffer is
   // also half-sized in bf16 mode — both broadcasts are halved. Per-
@@ -748,6 +785,15 @@ fn main() void {
     timestamp.enable_tsc();
   }
   snap(MAIN_START);
+  // Streaming mode: this function is the entry for EVERY per-stage
+  // launch. CSL globals (current_stage, B_off, D_off, mpi_inited,
+  // etc.) persist across launches, so we resume from wherever the
+  // prior launch left off. Stage 0 runs the same setup as the
+  // resident-weights path; stages > 0 just go to start_stage().
+  if (streaming == @as(u16, 1) and current_stage > @as(u16, 0)) {
+    start_stage();
+    return;
+  }
   // Pre-op (optional, applied to A_tile once before stage 0). Only
   // rmsnorm (kind 6) is wired today — transformer pre-norm. For
   // pre-norm, mpi_x.init() must run before the broadcast chain; the
@@ -984,6 +1030,19 @@ fn finish_current_stage() void {
     B_off += cur_B_LEN_packed();
     D_off += cur_D_LEN_packed();
     current_stage += 1;
+    if (streaming == @as(u16, 1)) {
+      // Per-stage streaming: return control to the host. CSL globals
+      // (current_stage, B_off, D_off, etc.) persist across launches,
+      // so the host will h2d stage `current_stage`'s B and then
+      // launch main() again — that re-entry routes through main()'s
+      // streaming branch into start_stage(). The cmd_stream is the
+      // SDK's RPC barrier; unblocking it ends this dispatch.
+      if (enable_timing == @as(u16, 1)) {
+        timestamp.disable_tsc();
+      }
+      sys_mod.unblock_cmd_stream();
+      return;
+    }
     start_stage();
   } else {
     unblock_host();
@@ -1224,7 +1283,14 @@ comptime {
   @bind_local_task(smx_bcast_done, smx_bcast_done_id);
   @block(compute_task_id);
   @export_symbol(ptr_A,         "A");
-  @export_symbol(ptr_B,         "B");
+  // "B" aliases B_all (resident) or B_stream (streaming) depending on
+  // the `streaming` param. The host runner uses the same device name
+  // in both modes — streaming just does N smaller h2ds.
+  if (streaming == @as(u16, 1)) {
+    @export_symbol(ptr_B_stream, "B");
+  } else {
+    @export_symbol(ptr_B,         "B");
+  }
   // "C" aliases C_tile (f32) or C_out (bf16-packed) depending on
   // storage mode. The host runner reads "C" either way; the manifest
   // tells it how many elements to expect (Mt*Nt vs Mt*Nt/2).

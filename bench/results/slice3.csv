@@ -63,3 +63,8 @@ three_layer_block_bf16,17,64,slice3,1622318,48,4.00e+00,3-layer pre-norm transfo
 transformer_block_bf16_widenopt,5,64,slice3,545027,48,4.00e+00,bf16+A+C+Bbuf after widen-cost reduction (skip D widen for non-D post-ops + B widen moved to compute)
 two_layer_block_bf16_widenopt,11,64,slice3,1059576,48,4.00e+00,2-layer bf16 after widen-cost reduction
 three_layer_block_bf16_widenopt,17,64,slice3,1572170,48,4.00e+00,3-layer bf16 after widen-cost reduction (deeper chains see larger gains)
+transformer_block_f32_streaming,5,64,slice3,459067,48,2.44e-04,Per-stage B streaming — host h2ds one stage at a time; 2% faster than resident
+transformer_block_bf16_streaming,5,64,slice3,540772,48,4.00e+00,bf16+A+C+Bbuf with per-stage B streaming
+two_layer_block_bf16_streaming,11,64,slice3,1050152,48,4.00e+00,2-layer bf16 streaming
+three_layer_block_bf16_streaming,17,64,slice3,1557845,48,4.00e+00,3-layer bf16 streaming — saves 6 KB per-PE B SRAM
+ffn_nonsq_f32_streaming,2,—,slice3,735091,48,4.88e-04,FFN non-square (M=64 D=64 4D=256) f32 with B streaming

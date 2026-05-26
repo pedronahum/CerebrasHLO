@@ -500,9 +500,15 @@ def main() -> int:
         d_total = int(sum(d_slab_sizes)) if any_D else 0
         d_elems = d_total // 2 if host_dtype == "bf16" else d_total
         Nt_out = stage_Nts[-1]
+        # Streaming mode: the kernel was compiled with streaming:1, so
+        # B_all is replaced by B_stream (one stage's slab). Per-stage
+        # h2d "B" between per-stage launches. D / gamma / pre_gamma
+        # stay resident in this MVP (only B streams).
+        streaming_on = ("streaming:1" in m.get("cslc_params", ""))
         with CerebrasRuntime(args.artifact) as rt:
             rt.h2d("A", A_cliff, P, P, a_elems, x=Cb, y=Rb)
-            rt.h2d("B", B_all, P, P, b_elems, x=Cb, y=Rb)
+            if not streaming_on:
+                rt.h2d("B", B_all, P, P, b_elems, x=Cb, y=Rb)
             if any_D:
                 rt.h2d("D", D_all, P, P, d_elems, x=Cb, y=Rb)
             if any_gamma:
@@ -516,7 +522,30 @@ def main() -> int:
                     for py in range(P):
                         g_blocks[py, px] = pre_gamma[px * Kt_in:(px + 1) * Kt_in]
                 rt.h2d("pre_gamma", g_blocks, P, P, Kt_in, x=Cb, y=Rb)
-            rt.launch(m["launch"])
+            if streaming_on:
+                # Per-stage h2d + launch loop. The kernel's
+                # finish_current_stage unblocks the cmd stream between
+                # stages — each rt.launch runs ONE stage and returns.
+                # Stage 0 includes the pre-op prefix (rmsnorm) plus
+                # stage 0's SUMMA; subsequent stages just run their
+                # SUMMA + post-op (unary stages don't need B but still
+                # need a launch to advance current_stage).
+                for k in range(num_stages):
+                    sz_k = int(b_slab_sizes[k])
+                    if sz_k > 0:
+                        # Build this stage's B slab from the existing
+                        # full B_all view (it already contains the
+                        # right per-stage cliff slabs back-to-back).
+                        off_k = int(sum(b_slab_sizes[:k]))
+                        # In bf16 mode B_all is packed so off / sz are
+                        # in PACKED slots; the per-PE arr is (P, P, total).
+                        sz_h2d = sz_k // 2 if host_dtype == "bf16" else sz_k
+                        off_h2d = off_k // 2 if host_dtype == "bf16" else off_k
+                        slab = B_all[:, :, off_h2d:off_h2d + sz_h2d]
+                        rt.h2d("B", slab, P, P, sz_h2d, x=Cb, y=Rb)
+                    rt.launch(m["launch"])
+            else:
+                rt.launch(m["launch"])
             # Storage-bf16 narrows C_tile → C_out (Mt*Nt_out/2 packed slots)
             # on device; read half the count and unpack back to f32.
             c_per_pe = Mt * Nt_out

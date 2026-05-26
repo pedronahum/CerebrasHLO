@@ -131,6 +131,11 @@ param bf16_storage: u16 = 0;
 // Default 0 keeps cycle counts bit-identical to the un-instrumented
 // kernel for the existing regression suite.
 param enable_timing: u16 = 0;
+// Per-stage weight streaming: when 1, each launch runs ONE stage and
+// returns to the host between stages so the host can h2d the next
+// stage's B. Replaces the resident B_all (sum of per-stage slabs)
+// with B_stream (one max stage's slab). Default 0 = resident.
+param streaming: u16 = 0;
 
 const memcpy = @import_module("<memcpy/get_params>", .{
   .width = W,
@@ -240,6 +245,7 @@ layout {
         .pre_op_kind = pre_op_kind,
         .bf16_storage = bf16_storage,
         .enable_timing = enable_timing,
+        .streaming = streaming,
       });
     }
   }
