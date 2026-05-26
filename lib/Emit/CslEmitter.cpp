@@ -437,6 +437,9 @@ void emitRmsNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
 void emitLayerNormComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                             StringRef G, StringRef B, StringRef Y,
                             StringRef rows, StringRef dim);
+void emitReluGradComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef Z,
+                           StringRef G, StringRef O, StringRef rows,
+                           StringRef cols);
 void emitGeluComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
                        StringRef Y, StringRef rows, StringRef cols);
 void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
@@ -4753,6 +4756,22 @@ void emitAddComputeFn(llvm::raw_ostream &os, StringRef fn, StringRef X,
      << "}\n";
 }
 
+/// relu_grad: O = (Z > 0) ? G : 0 — the backward of relu through the
+/// upstream cotangent G. Z is the pre-relu activation; the matcher
+/// guarantees both shapes match O's element count. Per-element scalar
+/// pass (no whole-vector form for the comparison).
+void emitReluGradComputeFn(llvm::raw_ostream &os, StringRef fn,
+                           StringRef Z, StringRef G, StringRef O,
+                           StringRef rows, StringRef cols) {
+  os << "// stage body: relu_grad — " << O << " = (" << Z << " > 0) ? "
+     << G << " : 0\n"
+     << "fn " << fn << "() void {\n"
+     << "  for (@range(i16, " << rows << "*" << cols << ")) |i| {\n"
+     << "    " << O << "[i] = if (" << Z << "[i] > 0.0) " << G << "[i] else 0.0;\n"
+     << "  }\n"
+     << "}\n";
+}
+
 /// gelu: Y[rows,cols] = gelu(X), elementwise. CSL <math> has `sig` but no
 /// `exp`/`tanh`, so this uses the sigmoid approximation gelu(x) = x·σ(1.702·x)
 /// — a per-element scalar pass (no whole-vector form for σ).
@@ -7102,7 +7121,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         callee != "add" && callee != "gelu" && callee != "attention" &&
         callee != "sub" && callee != "mul" && callee != "div" &&
         callee != "softmax" && callee != "log_softmax" &&
-        callee != "swiglu" &&
+        callee != "relu_grad" && callee != "swiglu" &&
         callee != "reshape" && callee != "transpose" &&
         callee != "broadcast" && callee != "activation" &&
         callee != "rope" && callee != "slice" && callee != "concat" &&
@@ -7674,6 +7693,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         emitElementwiseComputeFn(os, fn, op0[i], op1[i], "Cout", callee,
                                  std::to_string(outRows[i]),
                                  std::to_string(outCols[i]));
+      else if (callee == "relu_grad")
+        emitReluGradComputeFn(os, fn, op0[i], op1[i], "Cout",
+                              std::to_string(outRows[i]),
+                              std::to_string(outCols[i]));
       else if (callee == "reshape")
         emitReshapeComputeFn(os, fn, op0[i], "Cout",
                              std::to_string(outRows[i] * outCols[i]));
