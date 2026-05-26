@@ -335,6 +335,18 @@ const B_STREAM_PACKED_LEN: u16 = if (bf16_storage == 1)
     @as(u16, B_CURR_LEN);
 const B_STREAM_LEN: u16 = if (streaming == 1) B_STREAM_PACKED_LEN else @as(u16, 1);
 var B_stream = @zeros([B_STREAM_LEN]f32);
+// D streaming: same per-stage pattern as B, but only the host h2ds for
+// stages whose post-op is add/mul/sub/div (kinds 1/3/4/5). Stages that
+// don't read D skip the h2d AND the widen — combined with the
+// existing post_op_needs_d skip, non-D stages pay no D cost in either
+// time or memory. Sized to D_CURR_LEN (= Mt * Nt_max), packed half
+// in bf16.
+const D_STREAM_PACKED_LEN: u16 = if (bf16_storage == 1)
+    D_CURR_LEN / @as(u16, 2)
+  else
+    D_CURR_LEN;
+const D_STREAM_LEN: u16 = if (streaming == 1) D_STREAM_PACKED_LEN else @as(u16, 1);
+var D_stream = @zeros([D_STREAM_LEN]f32);
 // Per-PE widened scratches. B_curr is sized by B_CURR_LEN (the
 // LARGEST per-stage Kt_<i> * Nt_<i>, emitter-provided) — see the
 // rationale above. D_curr is Mt * Nt_max — D's K dim is always M so
@@ -403,11 +415,13 @@ var ptr_C         : [*]f32 = &C_tile;
 // host's d2h reads half the wire bytes. f32 mode never exports it.
 var ptr_C_out     : [*]f32 = &C_out;
 var ptr_B         : [*]f32 = &B_all;
-// Streaming mode export — host h2ds one stage's B per launch into
-// this buffer. The kernel reads it as the SUMMA source instead of
-// indexing into a resident B_all. Only meaningful when streaming
-// == 1; the @export_symbol below is gated on the same flag.
+// Streaming mode exports — host h2ds one stage's B / D per launch
+// into these buffers. The kernel reads them as the SUMMA / post-op
+// source instead of indexing into resident B_all / D_all. Only
+// meaningful when streaming == 1; the @export_symbol blocks are
+// gated on the same flag.
 var ptr_B_stream  : [*]f32 = &B_stream;
+var ptr_D_stream  : [*]f32 = &D_stream;
 var ptr_D         : [*]f32 = &D_all;
 var ptr_gamma     : [*]f32 = &gamma_all;
 var ptr_pre_gamma : [*]f32 = &pre_gamma;
@@ -548,8 +562,12 @@ fn widen_b_into_curr() void {
 }
 fn widen_d_into_curr() void {
   const half: u16 = cur_D_LEN_packed();
+  const src: [*]f32 = if (streaming == @as(u16, 1))
+                          @ptrcast([*]f32, &D_stream)
+                       else
+                          @ptrcast([*]f32, &D_all[D_off]);
   for (@range(u16, half)) |k| {
-    const word: u32 = @bitcast(u32, D_all[D_off + k]);
+    const word: u32 = @bitcast(u32, src[k]);
     D_curr[@as(u16, 2) * k]                  = @bitcast(f32, (word & @as(u32, 0xFFFF)) << @as(u32, 16));
     D_curr[@as(u16, 2) * k + @as(u16, 1)] = @bitcast(f32, word & @as(u32, 0xFFFF0000));
   }
@@ -664,6 +682,9 @@ fn cur_B_ptr() [*]f32 {
 fn cur_D_ptr() [*]f32 {
   if (bf16_storage == @as(u16, 1)) {
     return @ptrcast([*]f32, &D_curr);
+  }
+  if (streaming == @as(u16, 1)) {
+    return @ptrcast([*]f32, &D_stream);
   }
   return @ptrcast([*]f32, &D_all[D_off]);
 }
@@ -1299,7 +1320,11 @@ comptime {
   } else {
     @export_symbol(ptr_C,     "C");
   }
-  @export_symbol(ptr_D,         "D");
+  if (streaming == @as(u16, 1)) {
+    @export_symbol(ptr_D_stream, "D");
+  } else {
+    @export_symbol(ptr_D,         "D");
+  }
   @export_symbol(ptr_gamma,     "gamma");
   @export_symbol(ptr_pre_gamma, "pre_gamma");
   @export_symbol(ptr_timer,     "timer");

@@ -68,3 +68,8 @@ transformer_block_bf16_streaming,5,64,slice3,540772,48,4.00e+00,bf16+A+C+Bbuf wi
 two_layer_block_bf16_streaming,11,64,slice3,1050152,48,4.00e+00,2-layer bf16 streaming
 three_layer_block_bf16_streaming,17,64,slice3,1557845,48,4.00e+00,3-layer bf16 streaming — saves 6 KB per-PE B SRAM
 ffn_nonsq_f32_streaming,2,—,slice3,735091,48,4.88e-04,FFN non-square (M=64 D=64 4D=256) f32 with B streaming
+transformer_block_f32_stream_BD,5,64,slice3,452121,48,2.44e-04,Per-stage B+D streaming (option C extended) — -3.4% vs resident
+transformer_block_bf16_stream_BD,5,64,slice3,539086,48,4.00e+00,bf16 streaming B+D
+two_layer_bf16_stream_BD,11,64,slice3,1047306,48,4.00e+00,2-layer bf16 streaming B+D
+three_layer_bf16_stream_BD,17,64,slice3,1554369,48,4.00e+00,3-layer bf16 streaming B+D — 11 KB per-PE SRAM saved
+ffn_nonsq_f32_stream_BD,2,—,slice3,733295,48,4.88e-04,FFN non-square f32 streaming B+D — -1.8%

@@ -275,37 +275,47 @@ it. f32 transformer_block stays at 467,996 cycles (the cur_Kt /
 cur_Nt function-call overhead vs the prior 468,603 baseline is
 ~0.13% — square chains still constant-fold through the helper).
 
-### Per-stage B streaming
+### Per-stage B+D streaming
 
-Per-stage weight streaming replaces the resident `B_all` (all stages'
-weights stacked in SRAM) with `B_stream` (one stage's slab). The host
-h2ds stage k's B between launches; CSL globals (`current_stage`,
-`B_off`, `D_off`, `mpi_inited`, …) persist across launches so the
-chain resumes from where it left off via the `finish_current_stage`
-unblock-and-return pattern. Gated by the `streaming` cslc param —
-default 0 leaves the resident path bit-identical.
+Per-stage weight streaming replaces the resident `B_all` and `D_all`
+(all stages' weights stacked in SRAM) with `B_stream` / `D_stream`
+(one stage's slab each). The host h2ds stage k's operands between
+launches; CSL globals (`current_stage`, `B_off`, `D_off`,
+`mpi_inited`, …) persist across launches so the chain resumes from
+where it left off via the `finish_current_stage` unblock-and-return
+pattern. Gated by the `streaming` cslc param — default 0 leaves the
+resident path bit-identical.
 
-Per-stage SRAM saved (bf16-packed): 2 KB (1-layer), 4 KB (2-layer),
-**6 KB (3-layer)**. Scales linearly with chain length — at a
-hypothetical 20-layer chain it'd save ~30 KB per PE, comparable to
-the entire 48 KB budget.
+Per-stage SRAM saved (bf16-packed, M=64 P=4):
 
-| Pattern | Resident | Streaming | Δ |
+| Chain | B_all → B_stream | D_all → D_stream | total |
 |---|---:|---:|---:|
-| transformer_block (5 stages, f32) | 468,193 | 459,067 | **−2.0%** |
-| transformer_block (5 stages, bf16) | 543,326 | 540,772 | −0.5% |
-| two_layer (11 stages, bf16) | 1,059,576 | 1,050,152 | −0.9% |
-| three_layer (17 stages, bf16) | 1,572,170 | 1,557,845 | −0.9% |
-| ffn_nonsq (2 stages, f32) | 746,477 | 735,091 | **−1.5%** |
+| 1L (5 stages) | 2 KB → 0.5 KB | 2 KB → 0.5 KB | **3 KB** |
+| 2L (11 stages) | 4 KB → 0.5 KB | 4 KB → 0.5 KB | **7 KB** |
+| 3L (17 stages) | 6 KB → 0.5 KB | 6 KB → 0.5 KB | **11 KB** |
 
-Streaming is **slightly faster** than resident, not slower —
+Scales linearly with chain length. At a hypothetical 20-layer chain
+the savings (~50+ KB per PE) exceed the entire 48 KB per-PE budget.
+
+Cycle impact across patterns:
+
+| Pattern | Resident | B+D Streaming | Δ |
+|---|---:|---:|---:|
+| `transformer_block` f32 (5 stages) | 468,193 | 452,121 | **−3.4%** |
+| `transformer_block` bf16 | 543,326 | 539,086 | −0.8% |
+| `two_layer` bf16 (11 stages) | 1,059,576 | 1,047,306 | −1.2% |
+| `three_layer` bf16 (17 stages) | 1,572,170 | 1,554,369 | −1.1% |
+| `ffn_nonsq` f32 (2 stages) | 746,477 | 733,295 | **−1.8%** |
+
+Streaming is slightly FASTER than resident, not slower —
 because smaller per-launch h2ds (one stage's slab) have less RPC
 overhead than the single huge h2d of all stages' weights, and the
-extra launch boundaries don't cost much.
+extra launch boundaries don't cost much. Unary / D-less stages skip
+the D h2d entirely (same predicate as the kernel's `post_op_needs_d`
+gate — combined, non-D stages pay no D cost in either time or
+memory).
 
 What this MVP doesn't yet do:
-- D (consumer) operands still stream-on-resident. Same machinery
-  could extend to D streaming.
 - Double-buffering for h2d/compute overlap — the per-launch RPC is
   serial today.
 - Emitter doesn't emit `streaming:1` automatically; users append it

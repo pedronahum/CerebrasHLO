@@ -501,16 +501,16 @@ def main() -> int:
         d_elems = d_total // 2 if host_dtype == "bf16" else d_total
         Nt_out = stage_Nts[-1]
         # Streaming mode: the kernel was compiled with streaming:1, so
-        # B_all is replaced by B_stream (one stage's slab). Per-stage
-        # h2d "B" between per-stage launches. D / gamma / pre_gamma
-        # stay resident in this MVP (only B streams).
+        # B_all / D_all are replaced by B_stream / D_stream (one
+        # stage's slab each). Per-stage h2d between launches. Gamma /
+        # pre_gamma stay resident (they're small).
         streaming_on = ("streaming:1" in m.get("cslc_params", ""))
         with CerebrasRuntime(args.artifact) as rt:
             rt.h2d("A", A_cliff, P, P, a_elems, x=Cb, y=Rb)
             if not streaming_on:
                 rt.h2d("B", B_all, P, P, b_elems, x=Cb, y=Rb)
-            if any_D:
-                rt.h2d("D", D_all, P, P, d_elems, x=Cb, y=Rb)
+                if any_D:
+                    rt.h2d("D", D_all, P, P, d_elems, x=Cb, y=Rb)
             if any_gamma:
                 gamma_total = int(sum(stage_Nts))
                 rt.h2d("gamma", gamma_all, P, P, gamma_total, x=Cb, y=Rb)
@@ -528,21 +528,25 @@ def main() -> int:
                 # stages — each rt.launch runs ONE stage and returns.
                 # Stage 0 includes the pre-op prefix (rmsnorm) plus
                 # stage 0's SUMMA; subsequent stages just run their
-                # SUMMA + post-op (unary stages don't need B but still
-                # need a launch to advance current_stage).
+                # SUMMA + post-op. Unary stages skip both B and D
+                # h2ds but still launch to advance current_stage; D-
+                # less post-ops (gelu/softmax/rmsnorm) skip the D h2d.
                 for k in range(num_stages):
                     sz_k = int(b_slab_sizes[k])
                     if sz_k > 0:
-                        # Build this stage's B slab from the existing
-                        # full B_all view (it already contains the
-                        # right per-stage cliff slabs back-to-back).
                         off_k = int(sum(b_slab_sizes[:k]))
-                        # In bf16 mode B_all is packed so off / sz are
-                        # in PACKED slots; the per-PE arr is (P, P, total).
                         sz_h2d = sz_k // 2 if host_dtype == "bf16" else sz_k
                         off_h2d = off_k // 2 if host_dtype == "bf16" else off_k
                         slab = B_all[:, :, off_h2d:off_h2d + sz_h2d]
                         rt.h2d("B", slab, P, P, sz_h2d, x=Cb, y=Rb)
+                    if any_D:
+                        d_sz_k = int(d_slab_sizes[k])
+                        if d_sz_k > 0:
+                            d_off_k = int(sum(d_slab_sizes[:k]))
+                            d_sz_h2d = d_sz_k // 2 if host_dtype == "bf16" else d_sz_k
+                            d_off_h2d = d_off_k // 2 if host_dtype == "bf16" else d_off_k
+                            d_slab = D_all[:, :, d_off_h2d:d_off_h2d + d_sz_h2d]
+                            rt.h2d("D", d_slab, P, P, d_sz_h2d, x=Cb, y=Rb)
                     rt.launch(m["launch"])
             else:
                 rt.launch(m["launch"])
