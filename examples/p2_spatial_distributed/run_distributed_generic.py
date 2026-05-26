@@ -38,23 +38,14 @@ def decode_timer(words_u32: np.ndarray) -> np.ndarray:
     return lo | (hi << np.uint64(32))
 
 
-def print_timing(timer_u32: np.ndarray, P: int, Cb: int, Rb: int,
-                 num_stages: int) -> None:
-    """Pick PE (Cb, Rb)'s timer slab and print per-region decomposition."""
-    # timer_u32 is shape (P, P, TIMER_U32_SLOTS); PE (Cb, Rb) lives in
-    # the local block. The 1-rt frame returned by d2h is per-PE; we
-    # pulled it only from (Cb, Rb), so it's already the right slab.
-    stamps = decode_timer(timer_u32)
-    main_start = int(stamps[TIMER_MAIN_START])
-    unblock = int(stamps[TIMER_UNBLOCK_AT])
-    total = unblock - main_start
-    if total <= 0:
-        print(f"[timing] timer is empty (enable_timing=0?) — skipping decomposition")
-        return
-
+def _decompose_stamps(stamps, num_stages, main_start, unblock):
+    """Return (rows, summa_total, postop_total, promote_total, setup, final)
+    for a single PE's stamp array. Used both by the single-PE printer and
+    the per-PE variance summary."""
     rows = []
     first_ss = int(stamps[TIMER_STAGE_BASE + 0])
-    rows.append(("Setup -> stage 0", first_ss - main_start))
+    setup = first_ss - main_start
+    rows.append(("Setup -> stage 0", setup))
     last_pd = main_start
     summa_total = postop_total = promote_total = 0
     for k in range(num_stages):
@@ -72,7 +63,84 @@ def print_timing(timer_u32: np.ndarray, P: int, Cb: int, Rb: int,
         last_pd = pd
     final = unblock - last_pd
     rows.append(("Final narrow + unblock", final))
-    rows.append(("TOTAL", total))
+    rows.append(("TOTAL", unblock - main_start))
+    return rows, summa_total, postop_total, promote_total, setup, final
+
+
+def print_per_pe_variance(timer_all_u32: np.ndarray, P: int, Cb: int, Rb: int,
+                          num_stages: int) -> None:
+    """timer_all_u32 has shape (P, P, TIMER_U32_SLOTS) — one slab per PE in
+    the [Cb..Cb+P) x [Rb..Rb+P) sub-block. Compute per-PE TOTAL and the
+    per-stage SUMMA distribution; flag any straggler."""
+    assert timer_all_u32.shape == (P, P, TIMER_U32_SLOTS)
+    totals = np.zeros((P, P), dtype=np.int64)
+    summas = np.zeros((P, P, num_stages), dtype=np.int64)
+    main_starts = np.zeros((P, P), dtype=np.int64)
+    unblocks = np.zeros((P, P), dtype=np.int64)
+    for py in range(P):  # row in d2h frame = py (y dim)
+        for px in range(P):  # col in d2h frame = px (x dim)
+            stamps = decode_timer(timer_all_u32[py, px])
+            ms = int(stamps[TIMER_MAIN_START])
+            ub = int(stamps[TIMER_UNBLOCK_AT])
+            main_starts[py, px] = ms
+            unblocks[py, px] = ub
+            totals[py, px] = ub - ms
+            for k in range(num_stages):
+                ss = int(stamps[TIMER_STAGE_BASE + 3 * k + 0])
+                sd = int(stamps[TIMER_STAGE_BASE + 3 * k + 1])
+                summas[py, px, k] = sd - ss
+
+    # Per-PE TOTAL distribution.
+    flat = totals.reshape(-1)
+    t_min, t_max = int(flat.min()), int(flat.max())
+    t_med = int(np.median(flat))
+    t_mean = int(np.mean(flat))
+    spread = t_max - t_min
+    spread_pct = 100.0 * spread / t_med if t_med > 0 else 0.0
+
+    print()
+    print(f"[timing] per-PE TOTAL (P*P={P*P} PEs)  "
+          f"min={t_min}  median={t_med}  mean={t_mean}  max={t_max}  "
+          f"spread={spread} ({spread_pct:.2f}%)")
+    print(f"  TOTAL by PE (rows = py, cols = px; cell = kernel cycles):")
+    print(f"  {'':>4}", end="")
+    for px in range(P):
+        print(f"  {('px=' + str(px)):>9}", end="")
+    print()
+    for py in range(P):
+        print(f"  py={py:<1}", end="")
+        for px in range(P):
+            print(f"  {int(totals[py, px]):>9}", end="")
+        print()
+
+    # Per-stage SUMMA min/median/max across PEs.
+    print()
+    print(f"  Per-stage SUMMA across PEs (min..max  median):")
+    for k in range(num_stages):
+        sk = summas[:, :, k].reshape(-1)
+        sk_min = int(sk.min())
+        sk_max = int(sk.max())
+        sk_med = int(np.median(sk))
+        sk_spread = sk_max - sk_min
+        # Highlight stages with wide spread (>5% of median).
+        flag = "  <-- straggler" if (sk_med > 0 and 100 * sk_spread / sk_med > 5) else ""
+        print(f"    stage {k:>2}: {sk_min:>7} .. {sk_max:>7}  median={sk_med:>7}  spread={sk_spread:>5}{flag}")
+
+
+def print_timing(timer_u32: np.ndarray, P: int, Cb: int, Rb: int,
+                 num_stages: int) -> None:
+    """Pick PE (Cb, Rb)'s timer slab and print per-region decomposition."""
+    # timer_u32 is shape (TIMER_U32_SLOTS,); the d2h was for one PE only.
+    stamps = decode_timer(timer_u32)
+    main_start = int(stamps[TIMER_MAIN_START])
+    unblock = int(stamps[TIMER_UNBLOCK_AT])
+    total = unblock - main_start
+    if total <= 0:
+        print(f"[timing] timer is empty (enable_timing=0?) — skipping decomposition")
+        return
+
+    rows, summa_total, postop_total, promote_total, setup, final = \
+        _decompose_stamps(stamps, num_stages, main_start, unblock)
 
     print()
     print(f"[timing] per-region (PE ({Cb}, {Rb}), N={num_stages} stages)")
@@ -82,7 +150,6 @@ def print_timing(timer_u32: np.ndarray, P: int, Cb: int, Rb: int,
         pct = (100.0 * cyc / total) if total > 0 else 0
         marker = "  <==" if name == "TOTAL" else ""
         print(f"  {name:<28} {cyc:>10}  {pct:>9.1f}%{marker}")
-    setup = first_ss - main_start
     print()
     print(f"[timing] rollup  SUMMA={summa_total} ({100*summa_total/total:.1f}%)  "
           f"Post-op={postop_total} ({100*postop_total/total:.1f}%)  "
@@ -459,16 +526,22 @@ def main() -> int:
                 # Reshape per-PE then unpack each PE's slab.
                 packed = flat.reshape(P, P, c_elems)
                 flat = unpack_bf16_pairs(packed, c_per_pe).reshape(-1)
-            # Per-region timing: d2h the timer buffer from PE (Cb, Rb)
-            # if the kernel was compiled with enable_timing:1.
+            # Per-region timing: d2h the timer buffer from ALL P*P PEs
+            # in the sub-block if the kernel was compiled with
+            # enable_timing:1. We report PE (Cb, Rb)'s detailed
+            # decomposition plus a per-PE variance summary across the
+            # block (min/median/max + per-stage SUMMA spread).
             timing_on = ("enable_timing:1" in m.get("cslc_params", ""))
             if timing_on:
-                timer_raw = rt.d2h("timer", 1, 1, TIMER_U32_SLOTS,
+                timer_raw = rt.d2h("timer", P, P, TIMER_U32_SLOTS,
                                    dtype=np.uint32, x=Cb, y=Rb)
-                _timer_pe = timer_raw.reshape(TIMER_U32_SLOTS)
+                _timer_all = timer_raw.reshape(P, P, TIMER_U32_SLOTS)
+                _timer_pe = _timer_all[0, 0]  # PE at (px=0, py=0)
+                                              # = corner of the P*P slab
         Y = from_cliff(flat, P, P, c_per_pe, M, N_out)
         if 'timing_on' in locals() and timing_on:
             print_timing(_timer_pe, P, Cb, Rb, num_stages)
+            print_per_pe_variance(_timer_all, P, Cb, Rb, num_stages)
         if pre_op == 6:
             Y_ref = rmsnorm_ref(A, pre_gamma)
         else:

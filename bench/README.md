@@ -275,6 +275,49 @@ it. f32 transformer_block stays at 467,996 cycles (the cur_Kt /
 cur_Nt function-call overhead vs the prior 468,603 baseline is
 ~0.13% — square chains still constant-fold through the helper).
 
+### Per-PE timing variance (load-balance check)
+
+When timing is on, the runner now d2h's ALL P×P PEs' timer slabs
+(not just PE(Cb, Rb)) and prints per-PE TOTAL distribution +
+per-stage SUMMA min/max/median across the block. The question
+this answers: *is the cycle bottleneck a specific straggler PE,
+or is the block balanced?*
+
+**1-layer transformer_block (5 stages), bf16, M=64 P=4 (16 PEs):**
+
+| Stat | Cycles |
+|---|---:|
+| min | 492,267 |
+| median | 492,297 |
+| max | 492,396 |
+| **spread** | **129 (0.03%)** |
+
+**3-layer (17 stages), same fabric:**
+
+| Stat | Cycles |
+|---|---:|
+| min | 1,469,215 |
+| median | 1,469,240 |
+| max | 1,469,344 |
+| **spread** | **129 (0.01%)** |
+
+Per-stage SUMMA spreads are 0-113 cycles across the 16 PEs at every
+stage — the 113-cycle outlier is stage 0 only (the SUMMA following
+the pre-norm rmsnorm reduce, where mpi_x.broadcast ordering causes
+microscopic skew). All other stages: 0-9 cycle spread.
+
+**Concrete conclusion**: slice-3 is achieving near-ideal load balance.
+The 16 PEs are equally utilized — there's no "stretched" PE waiting
+for others. Cycle savings must come from kernel-level work
+(widen / fmacs / post-op) on EVERY PE, not from load-balancing.
+This is the strongest possible confirmation that the spatial
+composer is doing the work right; the next optimization frontier is
+purely the per-PE compute cost.
+
+The py=3 row is consistently the slowest by ~99 cycles (~0.01% off
+the median) — likely an artifact of the broadcast root-ordering in
+mpi_x being last-to-finish on row 3. Negligible.
+
 ### bf16 widen cost reduction (post-timing)
 
 After per-region timing exposed that 83% of bf16 cycles is SUMMA and
