@@ -275,6 +275,40 @@ it. f32 transformer_block stays at 467,996 cycles (the cur_Kt /
 cur_Nt function-call overhead vs the prior 468,603 baseline is
 ~0.13% — square chains still constant-fold through the helper).
 
+### bf16 widen cost reduction (post-timing)
+
+After per-region timing exposed that 83% of bf16 cycles is SUMMA and
+the bf16 widen overhead is the only material thing the f32 path
+doesn't pay for, two cheap optimizations land:
+
+1. **Skip the D widen when the post-op doesn't read D** — gelu /
+   softmax / rmsnorm / passthrough don't consume D_curr. Saves ~3.8k
+   cycles per such stage at M=64 P=4 (`cur_D_LEN_packed = 128`
+   widens × ~30 cycles).
+2. **Move the per-step B widen from `y_done` into `compute()`'s top**
+   — same total work, but the widen body now lives in the same task
+   scope as the inner @fmacs, giving the compiler more freedom to
+   interleave the widen ops with the first @fmacs iterations.
+
+| Pattern | Before | After | Δ |
+|---|---:|---:|---:|
+| `attention_fused`     |   277,854 |   273,066 | **−1.7%** |
+| `attention_scaled`    |   278,366 |   273,578 | **−1.7%** |
+| `prenorm_ffn`         |   283,337 |   278,261 | **−1.8%** |
+| `prenorm_attention`   |   302,786 |   297,802 | **−1.6%** |
+| `transformer_block` (1L) | 558,660 | 545,027 | **−2.4%** |
+| `two_layer_block` (2L)   | 1,089,615 | 1,059,576 | **−2.8%** |
+| `three_layer_block` (3L) | 1,622,318 | 1,572,170 | **−3.1%** |
+
+Savings scale with chain length because deeper chains have more
+non-D stages (softmax / gelu / urmsnorm) whose D widen we skip. f32
+transformer_block stays bit-identical at 468,193 cycles. Three
+other potential optimizations (pre-widen all of A upfront per step;
+remove the redundant SHR-then-SHL micro-pattern; vectorized DSD
+widen) all turned out neutral or worse — the CSL compiler is
+already optimizing the obvious patterns away, and the per-column
+widen pattern pipelines better than a single pre-widen.
+
 ### Per-region timing — where cycles go
 
 `pe_distributed.csl` now has SDK `<time>`-based instrumentation

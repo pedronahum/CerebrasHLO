@@ -60,3 +60,6 @@ ffn_nonsq,2,—,slice3,746477,48,4.88e-04,FFN expand-project (M=64 D=64 4D=256) 
 ffn_nonsq_bf16,2,—,slice3,904031,48,1.60e+01,FFN expand-project bf16+A+C+Bbuf — first real-shape FFN with full bf16 storage
 megatron_ffn_slice3,2,—,slice3,728685,48,4.88e-04,REAL XERN dump (examples/14_megatron_tp.xern) — Megatron FFN expand-project through slice-3
 three_layer_block_bf16,17,64,slice3,1622318,48,4.00e+00,3-layer pre-norm transformer ONE dispatch (17 stages + prefix) — bf16+A+C+Bbuf
+transformer_block_bf16_widenopt,5,64,slice3,545027,48,4.00e+00,bf16+A+C+Bbuf after widen-cost reduction (skip D widen for non-D post-ops + B widen moved to compute)
+two_layer_block_bf16_widenopt,11,64,slice3,1059576,48,4.00e+00,2-layer bf16 after widen-cost reduction
+three_layer_block_bf16_widenopt,17,64,slice3,1572170,48,4.00e+00,3-layer bf16 after widen-cost reduction (deeper chains see larger gains)
