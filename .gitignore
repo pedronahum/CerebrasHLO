@@ -286,3 +286,9 @@ examples/p2_transformer_block/*_timing.fabric.mlir
 # LLaMA-shape FFN ceiling probes: generated CSL + fabric MLIR
 examples/p2_llama_ffn/csl_*/
 examples/p2_llama_ffn/*.fabric.mlir
+
+# Bigger-P sweep build artifacts (run via bench/p_sweep_distributed.sh)
+bench/results/p_sweep_*/
+
+# Per-shape P=16 build artifacts
+examples/p2_llama_ffn/csl_*_P16/

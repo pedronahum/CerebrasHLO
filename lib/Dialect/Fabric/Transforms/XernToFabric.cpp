@@ -309,8 +309,19 @@ bool rowReplicableKernel(StringRef callee) {
 /// from the problem dimensions). A worthwhile spatial split leaves each PE a
 /// real slab of work; below `kMinTile` the SUMMA / routing overhead dominates
 /// (the bench learnings). `kGridCap` bounds the rectangle.
+///
+/// kGridCap=16 was validated end-to-end on the slice-3 substrate
+/// (`bench/p_sweep_distributed.sh`): SDK c2d_subrect broadcasts and the
+/// per-PE distributed kernel both scale to a 16×16 sub-rect (256 PEs) with
+/// no code changes — only the standalone gather-snake path (slice 2c) is
+/// limited by the 24-colour budget, and slice-3 doesn't use that snake.
+/// At kMinTile=16 the auto-selector only picks P=16 for M,K,N >= 256, so
+/// LLaMA-shape probes opt in via explicit `--gemm-grid=16`. Lowering
+/// kMinTile globally would change every existing example's layout — kept
+/// deliberately conservative; users who want bigger P at smaller shapes
+/// set it explicitly.
 constexpr int64_t kMinTile = 16;
-constexpr int64_t kGridCap = 8;
+constexpr int64_t kGridCap = 16;
 
 /// The square SUMMA grid for a standalone M×K×N matmul: the largest P
 /// (2..kGridCap) dividing all three dims with every per-PE tile >= kMinTile;
