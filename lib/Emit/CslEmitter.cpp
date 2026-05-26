@@ -7362,6 +7362,24 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     program.emitOpError("graph composer needs at least one fabric.collect");
     return failure();
   }
+  // Sort outputs by their `out<i>` index so the manifest matches JAX's
+  // return-value position. CollectOp walk order is IR-emission order
+  // — JAX may schedule grads in a different order than their declared
+  // return position, which would otherwise scramble the host-side
+  // unpack.
+  std::sort(outputs.begin(), outputs.end(),
+            [](const OutputInfo &a, const OutputInfo &b) {
+              auto idx = [](const std::string &n) -> int {
+                if (n.size() <= 3 || n.compare(0, 3, "out") != 0) return 0;
+                int v = 0;
+                for (size_t i = 3; i < n.size(); ++i) {
+                  if (n[i] < '0' || n[i] > '9') return 0;
+                  v = v * 10 + (n[i] - '0');
+                }
+                return v;
+              };
+              return idx(a.name) < idx(b.name);
+            });
 
   // One record per distinct dist name — for buffer/export declarations (a
   // shared input has the same buffer on every PE). `dists` keeps the per-PE
