@@ -1008,8 +1008,14 @@ cell — which is where tiling meets the route distribute/gather.
 A `@fused` stage (front-end CSL, commit 3562602) normally occupies one PE. With
 `spmd_ranks = P` (P ≥ 2) it occupies P consecutive positions of the snake —
 the ranks of a **group** — and every rank runs the same stage body; the
-body tells ranks apart by the comptime params `grp_rank` (0..P-1) and
-`grp_size`. All ranks of the group share the rectangle's `pe_id`, so the
+body tells ranks apart by `grp_rank` (0..P-1) and the param `grp_size`.
+`grp_rank` is a run-time variable: `main()` reads the PE's coordinates
+(`<layout>`'s `get_x_coord` / `get_y_coord`, the row taken within its
+replica band), turns them into a snake position and subtracts the param
+`grp_base` (rank 0's position). The only other per-rank params are
+`grp_pos` (first, middle or last rank of the chain) and the chain colors,
+so ranks with the same column, position and parity share one compiled
+program: cslc builds a handful per group, not one per rank. All ranks of the group share the rectangle's `pe_id`, so the
 stage's buffers (`[if (pe_id == k) N else 1]`) exist on each of them. This
 is how CerebrasStableHLO runs a computation too big for one PE
 (CerebrasStableHLO DESIGN.md §3.5).
@@ -1041,6 +1047,13 @@ every rank; the host splits an input into the ranks' blocks and assembles
 the result from them. Each PE sizes a host input to what it reads (a rank
 its block, a one-PE stage the whole tensor). `test/Dialect/Fabric/
 spmd_fused_group.mlir` checks the layout, primitives and manifest.
+
+**Several results.** A `@fused` kernel may return several dtensors (a group
+computing several results of one cone). Result 0 leaves through `Cout`;
+result k > 0 through the module-scope f32 array `csl_outs[k - 1]` names
+(`@@PE@@` resolved), which every PE exports under that result's collect
+name, with its split in `spmd_outs[k - 1]`
+(`spmd_fused_multi_result.mlir`).
 
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most
