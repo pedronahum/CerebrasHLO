@@ -7,6 +7,8 @@ host<->device memcpy, RPC launch, collect. It is the seed of the P1+ runtime.
 Importable only inside the `cs_sdk` VM under `cs_python` — it imports the SDK's
 `sdkruntimepybind`.
 """
+import os
+
 import numpy as np
 from cerebras.sdk.runtime.sdkruntimepybind import (  # pylint: disable=no-name-in-module
     SdkRuntime, MemcpyDataType, MemcpyOrder)
@@ -31,7 +33,13 @@ class CerebrasRuntime:
 
     def __init__(self, artifact_dir, cmaddr=None):
         self.artifact_dir = str(artifact_dir)
-        self._runner = SdkRuntime(self.artifact_dir, cmaddr=cmaddr)
+        # The simulator traces every tile's instructions, wavelet landings
+        # and stalls to simfab_traces/ unless told not to: tens of GB for a
+        # few hundred PEs, and most of the simulation time. Off unless
+        # CEREBRASHLO_SIMFAB_TRACE=1 (only the simulator honours it).
+        trace = os.environ.get("CEREBRASHLO_SIMFAB_TRACE") == "1"
+        kwargs = {} if cmaddr or trace else {"suppress_simfab_trace": True}
+        self._runner = SdkRuntime(self.artifact_dir, cmaddr=cmaddr, **kwargs)
         self._loaded = False
 
     # -- lifecycle ---------------------------------------------------------
