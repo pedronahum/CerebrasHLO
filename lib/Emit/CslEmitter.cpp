@@ -7025,7 +7025,8 @@ static LogicalResult emitFusedStage(raw_ostream &os, StringRef fn, KernelOp k,
 static constexpr int kGrpColor0 = 8;
 
 /// The SPMD group primitive spliced into pe.csl when a program has an SPMD
-/// @fused kernel (DESIGN.md §12.7). `grp_bcast(src, s, dst, n)` copies the
+/// @fused kernel (DESIGN.md §12.7); `grp_rank` is a run-time variable set by
+/// main() from the PE's coordinates. `grp_bcast(src, s, dst, n)` copies the
 /// n 32-bit words at `src` on rank s into `dst` on every rank of the group:
 /// rank s sends them down the forward chain (each rank in between forwards
 /// them fabric to fabric), the last rank stores them and broadcasts them
@@ -7560,6 +7561,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     SmallVector<int64_t> shape;
     bool sharded;
     DictionaryAttr spmd; // the result of an SPMD group (`spmd_out`)
+    // A @fused kernel's result k > 0 leaves through its own module-scope
+    // array (`csl_outs[k - 1]`, @@PE@@ resolved) instead of Cout.
+    std::string sym;
   };
   SmallVector<OutputInfo> outputs;
   program.getBody().walk([&](CollectOp c) {
@@ -7576,16 +7580,43 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       info.shape.assign(t.getShape().begin(), t.getShape().end());
       info.sharded = rowShardFactor(t) > 0;
     }
+    // Which of the kernel's results the collect takes.
+    unsigned k = 0;
+    if (auto r = dyn_cast<OpResult>(c.getValue()))
+      if (r.getOwner() == Ks[b].getOperation())
+        k = r.getResultNumber();
+    if (k > 0) {
+      auto syms = Ks[b]->getAttrOfType<ArrayAttr>("csl_outs");
+      StringAttr sym =
+          Ks[b].getCallee() == "fused" && syms && syms.size() >= k
+              ? dyn_cast<StringAttr>(syms[k - 1])
+              : StringAttr();
+      if (!sym) {
+        Ks[b].emitOpError("a kernel result other than the first must be a "
+                          "@fused kernel's, named in csl_outs");
+        info.sym = "?";
+      } else {
+        info.sym = sym.getValue().str();
+        for (size_t at; (at = info.sym.find("@@PE@@")) != std::string::npos;)
+          info.sym.replace(at, 6, std::to_string(b));
+      }
+    }
     if (ranks[b] > 1) {
-      info.spmd = Ks[b]->getAttrOfType<DictionaryAttr>("spmd_out");
+      if (k == 0) {
+        info.spmd = Ks[b]->getAttrOfType<DictionaryAttr>("spmd_out");
+      } else if (auto outs = Ks[b]->getAttrOfType<ArrayAttr>("spmd_outs")) {
+        if (outs.size() >= k)
+          info.spmd = dyn_cast<DictionaryAttr>(outs[k - 1]);
+      }
       if (!info.spmd)
         Ks[b].emitOpError("an SPMD @fused kernel needs an spmd_out "
-                          "dictionary");
+                          "dictionary (spmd_outs for results past the "
+                          "first)");
     }
     outputs.push_back(std::move(info));
   });
   for (const OutputInfo &o : outputs)
-    if (ranks[o.pe] > 1 && !o.spmd)
+    if ((ranks[o.pe] > 1 && !o.spmd) || o.sym == "?")
       return failure();
   if (outputs.empty()) {
     program.emitOpError("graph composer needs at least one fabric.collect");
@@ -7744,8 +7775,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         os << "  @set_tile_code(" << gcol(p) << ", " << growR(p, r)
            << ", \"pe.csl\", .{\n"
            << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n";
+        // A rank's number is read at run time from its coordinates
+        // (grp_base: rank 0's snake position), so ranks with the same
+        // column, parity and position in the chain share one compiled
+        // program: cslc compiles a few dozen instead of one per rank.
         if (anySpmd)
-          os << "    .grp_rank = " << g << ", .grp_size = " << ranks[i]
+          os << "    .grp_base = " << pos0[i] << ", .grp_size = " << ranks[i]
+             << ", .grp_pos = "
+             << (ranks[i] == 1 ? 3 : g == 0 ? 0 : g == ranks[i] - 1 ? 2 : 1)
              << ", .ge_send = " << (g % 2 ? "gc1" : "gc0")
              << ", .ge_recv = " << (g % 2 ? "gc0" : "gc1")
              << ", .gbc = gc2,\n";
@@ -7767,9 +7804,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         os << "  @set_tile_code(" << gcol(p) << ", " << growR(p, r)
            << ", \"pe.csl\", .{\n"
            << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n"
-           << (anySpmd ? "    .grp_rank = 0, .grp_size = 1, .ge_send = gc0, "
-                         ".ge_recv = gc0, .gbc = gc0,\n"
-                       : "")
+           << (anySpmd ? "    .grp_base = " + std::to_string(p) +
+                             ", .grp_size = 1, .grp_pos = 3, .ge_send = gc0, "
+                             ".ge_recv = gc0, .gbc = gc0,\n"
+                       : std::string())
            << "    .pe_id = " << p << ", .expected = 0, .n_out = 0,\n"
            << "    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,\n"
            << "    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,\n"
@@ -7854,11 +7892,15 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "param recv_ext_c: i16;\n"
        << "param send_ext: i16;\n";
     if (anySpmd)
-      os << "param grp_rank: i16;  // rank within the PE's SPMD group\n"
+      os << "param grp_base: i16;  // snake position of the group's rank 0\n"
          << "param grp_size: i16;  // ranks in the group (1: none)\n"
+         << "param grp_pos: i16;   // 0 first, 1 middle, 2 last rank, 3 none\n"
          << "param ge_send: color;\n"
          << "param ge_recv: color;\n"
-         << "param gbc: color;\n";
+         << "param gbc: color;\n"
+         << "const layout_mod = @import_module(\"<layout>\");\n"
+         << "// This PE's rank in its SPMD group, from its coordinates (main).\n"
+         << "var grp_rank: i16 = 0;\n";
     os << "\n"
        << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
           "memcpy_params);\n"
@@ -8186,6 +8228,17 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "  if (done == n_out) { sys_mod.unblock_cmd_stream(); }\n"
        << "}\n\n"
        << "fn main() void {\n"
+       << (anySpmd ? "  {\n"
+                     "    const x = @as(i16, layout_mod.get_x_coord());\n"
+                     "    const y = @as(i16, layout_mod.get_y_coord());\n"
+                     "    const w: i16 = " + std::to_string(W) + ";\n"
+                     "    // The row within this PE's replica band.\n"
+                     "    const yb = y % " + std::to_string(H) + ";\n"
+                     "    var p = yb * w + x;\n"
+                     "    if (yb % 2 == 1) { p = yb * w + (w - 1 - x); }\n"
+                     "    grp_rank = p - grp_base;\n"
+                     "  }\n"
+                   : std::string())
        << "  if (expected == 0) {\n"
        << "    fire();\n"
        << "  } else {\n"
@@ -8193,8 +8246,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "    if (expected >= 2) { recv_b(); }\n"
        << "    if (expected == 3) { recv_c(); }\n"
        << "  }\n"
-       << "}\n\n"
-       << "comptime {\n"
+       << "}\n\n";
+    // Further results of a multi-result @fused kernel: their f32 arrays
+    // exist on every PE (one word where the kernel does not run).
+    for (const OutputInfo &o : outputs)
+      if (!o.sym.empty())
+        os << "var " << o.sym << "_ptr: [*]f32 = &" << o.sym << ";\n";
+    os << "comptime {\n"
        << "  @bind_local_task(recv_a_task, recv_a_task_id);\n"
        << "  @bind_local_task(recv_b_task, recv_b_task_id);\n"
        << "  @bind_local_task(recv_c_task, recv_c_task_id);\n"
@@ -8224,14 +8282,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "  }\n";
     if (anySpmd)
       os << "  if (grp_size > 1) {\n"
-         << "    if (grp_rank < grp_size - 1) {\n"
+         << "    if (grp_pos < 2) {\n"
          << "      @initialize_queue(g_oq_e, .{ .color = ge_send });\n"
          << "      @initialize_queue(g_iq_b, .{ .color = gbc });\n"
          << "    }\n"
-         << "    if (grp_rank > 0) {\n"
+         << "    if (grp_pos > 0) {\n"
          << "      @initialize_queue(g_iq_e, .{ .color = ge_recv });\n"
          << "    }\n"
-         << "    if (grp_rank == grp_size - 1) {\n"
+         << "    if (grp_pos == 2) {\n"
          << "      @initialize_queue(g_oq_b, .{ .color = gbc });\n"
          << "    }\n"
          << "  }\n";
@@ -8241,7 +8299,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     // the producing PE's Cout has the right bytes for a given name; the
     // host reads each output from the right (col, row) per the manifest.
     for (const OutputInfo &o : outputs)
-      os << "  @export_symbol(Cout_ptr, \"" << o.name << "\");\n";
+      os << "  @export_symbol("
+         << (o.sym.empty() ? std::string("Cout") : o.sym) << "_ptr, \""
+         << o.name << "\");\n";
     os << "  @export_symbol(main);\n"
        << "}\n";
   }
@@ -8288,7 +8348,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       for (const char *k : {"dims", "blocks", "counts"}) {
         js << ", \"" << k << "\": [";
         if (auto a = d.getAs<DenseI64ArrayAttr>(k))
-          for (size_t q = 0; q < a.size(); ++q)
+          for (int64_t q = 0; q < a.size(); ++q)
             js << (q ? ", " : "") << a[q];
         js << "]";
       }
