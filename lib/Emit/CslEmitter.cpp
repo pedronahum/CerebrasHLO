@@ -8049,10 +8049,11 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     for (size_t d = 0; d < dists.size(); ++d) {
       const DistInfo &di = dists[d];
       os << "    { \"name\": \"" << di.name << "\", \"shape\": [";
-      // Use the original dtensor shape verbatim. For tiled programs
-      // (T > 1) the row-tiled inputs get T multiplied into the leading
-      // dim. Fall back to the rows × cols form if shape isn't tracked
-      // (shouldn't happen with the current emitter but be defensive).
+      // The manifest carries the whole (global) tensor shape; the host
+      // splits a "rows" tensor into T slabs. The dtensor shape already is
+      // the global one (rowsOf divides it by T for the per-band rows), so
+      // it is emitted verbatim. Only the rows × cols fallback (shape not
+      // tracked) holds a per-band row count and is scaled back up.
       if (di.shape.empty()) {
         int64_t fullR = di.rowTiled ? di.r * T : di.r;
         os << fullR;
@@ -8060,9 +8061,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       } else {
         for (size_t i = 0; i < di.shape.size(); ++i) {
           if (i) os << ", ";
-          int64_t dim = di.shape[i];
-          if (i == 0 && di.rowTiled) dim *= T;
-          os << dim;
+          os << di.shape[i];
         }
       }
       os << "], \"dtype\": \"" << di.dtype << "\", ";
@@ -8078,12 +8077,10 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                             ? ArrayRef<int64_t>(o.shape)
                             : ArrayRef<int64_t>(outShape[o.pe]);
       os << "    { \"name\": \"" << o.name << "\", \"shape\": [";
+      // The collect's dtensor shape is global, like the inputs' (above).
       for (size_t i = 0; i < osh.size(); ++i) {
         if (i) os << ", ";
-        int64_t dim = osh[i];
-        // Apply per-band scaling to the first (rows) axis only.
-        if (i == 0 && o.sharded) dim *= T;
-        os << dim;
+        os << osh[i];
       }
       os << "], \"dtype\": \"" << o.dtype << "\", ";
       place(o.pe, o.sharded);
