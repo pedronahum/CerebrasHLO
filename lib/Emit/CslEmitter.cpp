@@ -7018,6 +7018,93 @@ static LogicalResult emitFusedStage(raw_ostream &os, StringRef fn, KernelOp k,
   return success();
 }
 
+/// First of the three fabric colors an SPMD group's chain uses (gc0, gc1:
+/// the forward chain, alternating by rank parity; gc2: the broadcast back).
+/// A program with SPMD groups has no fabric.route, so these never collide
+/// with route colors.
+static constexpr int kGrpColor0 = 8;
+
+/// The SPMD group primitive spliced into pe.csl when a program has an SPMD
+/// @fused kernel (DESIGN.md §12.7). `grp_bcast(src, s, dst, n)` copies the
+/// n 32-bit words at `src` on rank s into `dst` on every rank of the group:
+/// rank s sends them down the forward chain (each rank in between forwards
+/// them fabric to fabric), the last rank stores them and broadcasts them
+/// back to all the others on gc2 — two pipelined streams, about 2n + 2P
+/// cycles. Every rank of the group calls it with the same s and n, in the
+/// same order; the code is synchronous, so the group stays in lockstep and
+/// a round's data never overtakes the previous one's (both streams are
+/// FIFO). rank s also receives its own words back unless it is the last.
+/// `grp_send_next` / `grp_recv_prev` move n words one hop down the forward
+/// chain (a chain reduction: each rank receives its predecessor's words,
+/// combines, sends on); all ranks must agree on which ranks send.
+static const char *kGrpPrimitives = R"CSL(
+// ---- SPMD group primitives (CerebrasHLO graph composer) ----
+const g_oq_e = @get_output_queue(5);
+const g_iq_e = @get_input_queue(5);
+const g_oq_b = @get_output_queue(6);
+const g_iq_b = @get_input_queue(6);
+var g_dummy = @zeros([1]u32);
+
+fn grp_bcast(src: [*]u32, s: i16, dst: [*]u32, n: i16) void {
+  if (grp_size == 1) {
+    for (@range(i16, n)) |i| { dst[i] = src[i]; }
+    return;
+  }
+  const last = grp_size - 1;
+  var fin = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_e });
+  fin = @set_dsd_length(fin, @bitcast(u16, n));
+  var fout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_e });
+  fout = @set_dsd_length(fout, @bitcast(u16, n));
+  var bin = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_b });
+  bin = @set_dsd_length(bin, @bitcast(u16, n));
+  var bout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_b });
+  bout = @set_dsd_length(bout, @bitcast(u16, n));
+  var msrc = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+  msrc = @set_dsd_base_addr(msrc, src);
+  msrc = @set_dsd_length(msrc, @bitcast(u16, n));
+  var mdst = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+  mdst = @set_dsd_base_addr(mdst, dst);
+  mdst = @set_dsd_length(mdst, @bitcast(u16, n));
+  if (grp_rank == s) {
+    if (grp_rank < last) {
+      @mov32(fout, msrc);
+    } else {
+      @mov32(bout, msrc);
+      @mov32(mdst, msrc);
+    }
+  } else if (grp_rank > s and grp_rank < last) {
+    @mov32(fout, fin);
+  }
+  if (grp_rank == last and s < last) {
+    @mov32(mdst, fin);
+    @mov32(bout, mdst);
+  }
+  if (grp_rank < last) {
+    @mov32(mdst, bin);
+  }
+}
+
+// The n words at src to the next rank of the group (forward chain).
+fn grp_send_next(src: [*]u32, n: i16) void {
+  var fout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_e });
+  fout = @set_dsd_length(fout, @bitcast(u16, n));
+  var msrc = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+  msrc = @set_dsd_base_addr(msrc, src);
+  msrc = @set_dsd_length(msrc, @bitcast(u16, n));
+  @mov32(fout, msrc);
+}
+
+// n words from the previous rank of the group into dst.
+fn grp_recv_prev(dst: [*]u32, n: i16) void {
+  var fin = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_e });
+  fin = @set_dsd_length(fin, @bitcast(u16, n));
+  var mdst = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+  mdst = @set_dsd_base_addr(mdst, dst);
+  mdst = @set_dsd_length(mdst, @bitcast(u16, n));
+  @mov32(mdst, fin);
+}
+)CSL";
+
 //===-- Generic graph composer -------------------------------------------===//
 
 /// A topology-agnostic composer. It places rect i on PE i (program order, so
@@ -7120,6 +7207,35 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     }
   }
 
+  // ---- SPMD groups (DESIGN.md §12.7) ----
+  // A @fused kernel with `spmd_ranks = P` runs the same stage on P PEs —
+  // ranks 0..P-1, consecutive on the snake — that exchange data through the
+  // group primitives (grp_bcast). Its host inputs and its result may be
+  // split across the ranks (`spmd_in` / `spmd_out`). Rect i occupies snake
+  // positions pos0[i] .. pos0[i] + ranks[i] - 1.
+  SmallVector<int> ranks(n, 1), pos0(n, 0);
+  bool anySpmd = false;
+  for (int i = 0; i < n; ++i)
+    if (auto a = Ks[i]->getAttrOfType<IntegerAttr>("spmd_ranks")) {
+      if (Ks[i].getCallee() != "fused" || a.getInt() < 1 ||
+          a.getInt() > 4096) {
+        Ks[i].emitOpError("spmd_ranks must be 1..4096 on a @fused kernel");
+        return failure();
+      }
+      ranks[i] = static_cast<int>(a.getInt());
+      anySpmd |= ranks[i] > 1;
+    }
+  if (anySpmd && (R > 0 || T > 1)) {
+    program.emitOpError("SPMD groups take no fabric.route and no row "
+                        "replication (DESIGN.md §12.7)");
+    return failure();
+  }
+  int npe = 0;
+  for (int i = 0; i < n; ++i) {
+    pos0[i] = npe;
+    npe += ranks[i];
+  }
+
   // ---- per-rect: incoming (operand order) / outgoing route lists ----
   SmallVector<SmallVector<int>> inR(n), outR(n);
   for (int j = 0; j < R; ++j)
@@ -7156,6 +7272,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     // so the host shape matches what JAX expects, even when the per-PE
     // layout is just rows × cols.
     SmallVector<int64_t> shape;
+    // An input of an SPMD group: its split across the ranks (`spmd_in`).
+    DictionaryAttr spmd;
   };
   SmallVector<DistInfo> dists;
   SmallVector<std::string> op0(n), op1(n), op2(n);
@@ -7401,7 +7519,18 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
                     t.getShape().size() == 2 ? t.getShape()[1] : 0, i,
                     dty.empty() ? "f32" : dty,
                     rowShardFactor(t) > 0,
-                    {t.getShape().begin(), t.getShape().end()}};
+                    {t.getShape().begin(), t.getShape().end()},
+                    DictionaryAttr()};
+        if (ranks[i] > 1) {
+          auto arr = Ks[i]->getAttrOfType<ArrayAttr>("spmd_in");
+          if (!arr || arr.size() != arity ||
+              !isa<DictionaryAttr>(arr[k])) {
+            Ks[i].emitOpError("an SPMD @fused kernel needs one spmd_in "
+                              "dictionary per operand");
+            return failure();
+          }
+          di.spmd = cast<DictionaryAttr>(arr[k]);
+        }
         // One record per (name, PE): a graph input shared by ops on different
         // PEs is loaded onto each of them (host h2d targets each PE).
         bool seen = false;
@@ -7430,6 +7559,7 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     std::string dtype;
     SmallVector<int64_t> shape;
     bool sharded;
+    DictionaryAttr spmd; // the result of an SPMD group (`spmd_out`)
   };
   SmallVector<OutputInfo> outputs;
   program.getBody().walk([&](CollectOp c) {
@@ -7446,8 +7576,17 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       info.shape.assign(t.getShape().begin(), t.getShape().end());
       info.sharded = rowShardFactor(t) > 0;
     }
+    if (ranks[b] > 1) {
+      info.spmd = Ks[b]->getAttrOfType<DictionaryAttr>("spmd_out");
+      if (!info.spmd)
+        Ks[b].emitOpError("an SPMD @fused kernel needs an spmd_out "
+                          "dictionary");
+    }
     outputs.push_back(std::move(info));
   });
+  for (const OutputInfo &o : outputs)
+    if (ranks[o.pe] > 1 && !o.spmd)
+      return failure();
   if (outputs.empty()) {
     program.emitOpError("graph composer needs at least one fabric.collect");
     return failure();
@@ -7530,9 +7669,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
   // south neighbour at a row turn). The route topology is therefore unchanged
   // from the 1-D case; only the per-hop compass direction varies.
   int W = 1;
-  while (W * W < n)
+  while (W * W < npe)
     ++W;
-  int H = (n + W - 1) / W;
+  int H = (npe + W - 1) / W;
   auto gcol = [&](int p) {
     int row = p / W, within = p % W;
     return (row % 2 == 0) ? within : (W - 1 - within);
@@ -7574,6 +7713,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
          << " fabric color(s) (DESIGN.md §5.3, §12.6).\n";
     for (int v : distinctColors)
       os << "const c" << v << ": color = @get_color(" << v << ");\n";
+    if (anySpmd)
+      // SPMD group chains: two colors alternating along the forward chain
+      // (a rank sends on one and receives on the other) and the broadcast
+      // color from the last rank back to all others. Groups sit on disjoint
+      // snake segments, so every group reuses the same three.
+      os << "const gc0: color = @get_color(" << kGrpColor0 << ");\n"
+         << "const gc1: color = @get_color(" << kGrpColor0 + 1 << ");\n"
+         << "const gc2: color = @get_color(" << kGrpColor0 + 2 << ");\n";
     os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
           ".{ .width = "
        << W << ", .height = " << (H * T) << " });\n\n"
@@ -7591,11 +7738,18 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     // Each replica band r holds one full copy of the rectangle graph; the
     // hop colors are reused band to band (every @set_color_config is per-PE).
     for (int r = 0; r < T; ++r) {
-      for (int i = 0; i < n; ++i) {
-        os << "  @set_tile_code(" << gcol(i) << ", " << growR(i, r)
+      for (int i = 0; i < n; ++i)
+      for (int g = 0; g < ranks[i]; ++g) {
+        int p = pos0[i] + g;
+        os << "  @set_tile_code(" << gcol(p) << ", " << growR(p, r)
            << ", \"pe.csl\", .{\n"
-           << "    .memcpy_params = memcpy.get_params(" << gcol(i) << "),\n"
-           << "    .pe_id = " << i << ", .expected = " << inR[i].size()
+           << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n";
+        if (anySpmd)
+          os << "    .grp_rank = " << g << ", .grp_size = " << ranks[i]
+             << ", .ge_send = " << (g % 2 ? "gc1" : "gc0")
+             << ", .ge_recv = " << (g % 2 ? "gc0" : "gc1")
+             << ", .gbc = gc2,\n";
+        os << "    .pe_id = " << i << ", .expected = " << inR[i].size()
            << ", .n_out = " << outR[i].size() << ",\n"
            << "    .in_color_a = " << inC(i, 0) << ", .in_color_b = "
            << inC(i, 1) << ", .in_color_c = " << inC(i, 2) << ",\n"
@@ -7609,10 +7763,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       }
       // Trailing grid cells (the grid is WxH ≥ n) get an idle filler tile so
       // every PE in the rectangle is programmed; a filler has no routes.
-      for (int p = n; p < W * H; ++p)
+      for (int p = npe; p < W * H; ++p)
         os << "  @set_tile_code(" << gcol(p) << ", " << growR(p, r)
            << ", \"pe.csl\", .{\n"
            << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n"
+           << (anySpmd ? "    .grp_rank = 0, .grp_size = 1, .ge_send = gc0, "
+                         ".ge_recv = gc0, .gbc = gc0,\n"
+                       : "")
            << "    .pe_id = " << p << ", .expected = 0, .n_out = 0,\n"
            << "    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,\n"
            << "    .out_color_a = c0, .out_color_b = c0, .out_color_c = c0,\n"
@@ -7638,6 +7795,31 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
            << ", " << c << ", .{ .routes = .{ .rx = .{ " << bwd(rDst[j])
            << " }, .tx = .{ RAMP } } });\n";
       }
+    // Each SPMD group's chain and broadcast colors (the routes the group
+    // primitives in pe.csl drive): rank g sends forward on its ge_send and
+    // receives from rank g - 1 on its ge_recv; gc2 carries the last rank's
+    // broadcast back down the chain to every other rank.
+    for (int i = 0; i < n; ++i) {
+      int P = ranks[i];
+      for (int g = 0; P > 1 && g < P; ++g) {
+        int p = pos0[i] + g;
+        auto cfg = [&](const char *c, std::string rx, std::string tx) {
+          os << "  @set_color_config(" << gcol(p) << ", " << grow(p) << ", "
+             << c << ", .{ .routes = .{ .rx = .{ " << rx << " }, .tx = .{ "
+             << tx << " } } });\n";
+        };
+        if (g < P - 1)
+          cfg(g % 2 ? "gc1" : "gc0", "RAMP", fwd(p));
+        if (g > 0)
+          cfg(g % 2 ? "gc0" : "gc1", bwd(p), "RAMP");
+        if (g == P - 1)
+          cfg("gc2", "RAMP", bwd(p));
+        else if (g == 0)
+          cfg("gc2", fwd(p), "RAMP");
+        else
+          cfg("gc2", fwd(p), "RAMP, " + bwd(p));
+      }
+    }
     for (const DistInfo &d : uniqDists) {
       const std::string distEltTy = d.dtype == "i32" ? "i32" : "f32";
       os << "  @export_name(\"" << d.name << "\", [*]" << distEltTy
@@ -7670,7 +7852,14 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "param recv_ext_a: i16;\n"
        << "param recv_ext_b: i16;\n"
        << "param recv_ext_c: i16;\n"
-       << "param send_ext: i16;\n\n"
+       << "param send_ext: i16;\n";
+    if (anySpmd)
+      os << "param grp_rank: i16;  // rank within the PE's SPMD group\n"
+         << "param grp_size: i16;  // ranks in the group (1: none)\n"
+         << "param ge_send: color;\n"
+         << "param ge_recv: color;\n"
+         << "param gbc: color;\n";
+    os << "\n"
        << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
           "memcpy_params);\n"
        << "const math    = @import_module(\"<math>\");\n\n"
@@ -7700,16 +7889,34 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       // (the gather kernel reads the ids as int32).
       const std::string distEltTy = d.dtype == "i32" ? "i32" : "f32";
       if (anyFused) {
-        // Only the PEs that consume a host input hold its full buffer;
-        // every other PE keeps a 1-element placeholder (pe_id is a
-        // comptime param, so the extent folds per tile).
-        std::string cond;
+        // Only the PEs that consume a host input hold its buffer, sized to
+        // what they hold (an SPMD rank holds its block); every other PE
+        // keeps a 1-element placeholder (pe_id is a comptime param, so the
+        // extent folds per tile).
+        std::string ext;
         for (const DistInfo &e : dists)
-          if (e.name == d.name)
-            cond += (cond.empty() ? "" : " or ") +
-                    ("pe_id == " + std::to_string(e.pe));
-        os << "var " << d.name << " = @zeros([if (" << cond << ") "
-           << totalElems << " else 1]" << distEltTy << ");\n";
+          if (e.name == d.name) {
+            int64_t n = 1;
+            for (int64_t s : e.shape)
+              n *= s;
+            if (e.shape.empty())
+              n = e.c ? e.r * e.c : e.r;
+            ext += "if (pe_id == " + std::to_string(e.pe) + ") " +
+                   std::to_string(n) + " else ";
+          }
+        if (!anySpmd) {
+          // Unchanged form when no SPMD group exists.
+          std::string cond;
+          for (const DistInfo &e : dists)
+            if (e.name == d.name)
+              cond += (cond.empty() ? "" : " or ") +
+                      ("pe_id == " + std::to_string(e.pe));
+          os << "var " << d.name << " = @zeros([if (" << cond << ") "
+             << totalElems << " else 1]" << distEltTy << ");\n";
+          continue;
+        }
+        os << "var " << d.name << " = @zeros([" << ext << "1]" << distEltTy
+           << ");\n";
         continue;
       }
       os << "var " << d.name << " = @zeros([" << totalElems
@@ -7738,6 +7945,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
     }
     os << "var Cout_ptr: [*]f32 = &Cout;\n\n";
     // Shared helpers the @fused stage bodies call (emitted once).
+    if (anySpmd)
+      os << kGrpPrimitives << "\n";
     if (auto pre = program->getAttrOfType<StringAttr>("csl_prelude"))
       os << pre.getValue() << "\n";
     // one stage fn per rectangle.
@@ -8013,6 +8222,19 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
        << "    @initialize_queue(oq4,\n"
        << "      if (@is_arch(\"wse3\")) .{ .color = out_color_c } else .{});\n"
        << "  }\n";
+    if (anySpmd)
+      os << "  if (grp_size > 1) {\n"
+         << "    if (grp_rank < grp_size - 1) {\n"
+         << "      @initialize_queue(g_oq_e, .{ .color = ge_send });\n"
+         << "      @initialize_queue(g_iq_b, .{ .color = gbc });\n"
+         << "    }\n"
+         << "    if (grp_rank > 0) {\n"
+         << "      @initialize_queue(g_iq_e, .{ .color = ge_recv });\n"
+         << "    }\n"
+         << "    if (grp_rank == grp_size - 1) {\n"
+         << "      @initialize_queue(g_oq_b, .{ .color = gbc });\n"
+         << "    }\n"
+         << "  }\n";
     for (const DistInfo &d : uniqDists)
       os << "  @export_symbol(" << d.name << "_ptr, \"" << d.name << "\");\n";
     // Every PE exports its local Cout under every output's name. Only
@@ -8044,7 +8266,43 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         os << "\"tiling\": \"" << (rowTiled ? "rows" : "replicated")
            << "\", \"col\": " << gcol(pe) << ", \"row\": " << grow(pe) << " }";
       else
-        os << "\"pe\": [" << gcol(pe) << ", " << grow(pe) << "] }";
+        os << "\"pe\": [" << gcol(pos0[pe]) << ", " << grow(pos0[pe])
+           << "] }";
+    };
+    // An SPMD group's tensor: the PE of every rank, and how the tensor is
+    // split — a block distribution: rank r's number read as mixed-radix
+    // digits over `counts` (the first most significant), digit k selecting
+    // block `digit * blocks[k]` .. `+ blocks[k]` of dimension dims[k] (dims
+    // -1: no dimension, the ranks along that digit hold the same blocks);
+    // ranks past the product of the counts hold nothing. No dims: every
+    // rank holds it whole. `words`: 32-bit words per element. Shape stays
+    // global.
+    auto spmdJson = [&](int rect, DictionaryAttr d) -> std::string {
+      std::string j;
+      llvm::raw_string_ostream js(j);
+      js << "\"spmd\": { \"ranks\": [";
+      for (int g = 0; g < ranks[rect]; ++g)
+        js << (g ? ", " : "") << "[" << gcol(pos0[rect] + g) << ", "
+           << grow(pos0[rect] + g) << "]";
+      js << "]";
+      for (const char *k : {"dims", "blocks", "counts"}) {
+        js << ", \"" << k << "\": [";
+        if (auto a = d.getAs<DenseI64ArrayAttr>(k))
+          for (size_t q = 0; q < a.size(); ++q)
+            js << (q ? ", " : "") << a[q];
+        js << "]";
+      }
+      int64_t w = 1;
+      if (auto a = d.getAs<IntegerAttr>("words"))
+        w = a.getInt();
+      js << ", \"words\": " << w << " }, ";
+      return j;
+    };
+    auto globalShape = [](DictionaryAttr d) -> SmallVector<int64_t> {
+      SmallVector<int64_t> v;
+      if (auto a = d.getAs<DenseI64ArrayAttr>("shape"))
+        v.assign(a.asArrayRef().begin(), a.asArrayRef().end());
+      return v;
     };
     for (size_t d = 0; d < dists.size(); ++d) {
       const DistInfo &di = dists[d];
@@ -8054,7 +8312,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       // the global one (rowsOf divides it by T for the per-band rows), so
       // it is emitted verbatim. Only the rows × cols fallback (shape not
       // tracked) holds a per-band row count and is scaled back up.
-      if (di.shape.empty()) {
+      SmallVector<int64_t> gsh;
+      if (di.spmd)
+        gsh = globalShape(di.spmd);
+      if (!gsh.empty()) {
+        for (size_t i = 0; i < gsh.size(); ++i)
+          os << (i ? ", " : "") << gsh[i];
+      } else if (di.shape.empty()) {
         int64_t fullR = di.rowTiled ? di.r * T : di.r;
         os << fullR;
         if (di.c) os << ", " << di.c;
@@ -8065,6 +8329,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         }
       }
       os << "], \"dtype\": \"" << di.dtype << "\", ";
+      if (di.spmd)
+        os << spmdJson(di.pe, di.spmd);
       place(di.pe, di.rowTiled);
       os << (d + 1 < dists.size() ? "," : "") << "\n";
     }
@@ -8073,9 +8339,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       const OutputInfo &o = outputs[oi];
       // Use the collect's recorded shape; outShape[o.pe] would only
       // be correct if every output came from a different PE.
-      const auto &osh = !o.shape.empty()
-                            ? ArrayRef<int64_t>(o.shape)
-                            : ArrayRef<int64_t>(outShape[o.pe]);
+      SmallVector<int64_t> gsh;
+      if (o.spmd)
+        gsh = globalShape(o.spmd);
+      const auto &osh = !gsh.empty()        ? ArrayRef<int64_t>(gsh)
+                        : !o.shape.empty() ? ArrayRef<int64_t>(o.shape)
+                                           : ArrayRef<int64_t>(outShape[o.pe]);
       os << "    { \"name\": \"" << o.name << "\", \"shape\": [";
       // The collect's dtensor shape is global, like the inputs' (above).
       for (size_t i = 0; i < osh.size(); ++i) {
@@ -8083,6 +8352,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
         os << osh[i];
       }
       os << "], \"dtype\": \"" << o.dtype << "\", ";
+      if (o.spmd)
+        os << spmdJson(o.pe, o.spmd);
       place(o.pe, o.sharded);
       os << (oi + 1 < outputs.size() ? "," : "") << "\n";
     }

@@ -1003,6 +1003,45 @@ increments: the contraction dimension (SUMMA-style, with an inter-PE
 reduction); and making a *composer stage* occupy a PE tile rather than one
 cell — which is where tiling meets the route distribute/gather.
 
+### 12.7 SPMD groups of `@fused` stages
+
+A `@fused` stage (front-end CSL, commit 3562602) normally occupies one PE. With
+`spmd_ranks = P` (P ≥ 2) it occupies P consecutive positions of the snake —
+the ranks of a **group** — and every rank runs the same stage body; the
+body tells ranks apart by the comptime params `grp_rank` (0..P-1) and
+`grp_size`. All ranks of the group share the rectangle's `pe_id`, so the
+stage's buffers (`[if (pe_id == k) N else 1]`) exist on each of them. This
+is how CerebrasStableHLO runs a computation too big for one PE
+(CerebrasStableHLO DESIGN.md §3.5).
+
+**Fabric.** Each group gets three colors (`gc0`..`gc2`, ids 8–10): a forward
+chain down the snake whose two colors alternate by rank parity (rank g sends
+on `ge_send`, receives rank g-1 on `ge_recv`), and `gc2`, on which the last
+rank's words travel back up the chain to every other rank (each forwards
+and delivers). Groups sit on disjoint stretches of the snake, so they reuse
+the same three colors; a program with a group takes no `fabric.route` and
+no row replication (a typed error otherwise). The composer splices three
+group primitives into pe.csl, all synchronous, called by every rank in the
+same order:
+
+- `grp_bcast(src, s, dst, n)`: rank s's n words land in `dst` on every
+  rank — rank s sends them down the chain (ranks in between move them
+  fabric to fabric), the last rank stores them and broadcasts them back on
+  `gc2`. Two pipelined streams: about 2n cycles plus ~15 per rank of latency.
+- `grp_send_next(src, n)` / `grp_recv_prev(dst, n)`: one hop down the chain
+  (a chain reduction).
+
+Queues 5 and 6 carry them (memcpy has 0–1, routes 2–4).
+
+**Host I/O.** A group's kernel carries, per operand and for its result, the
+tensor's global shape and its block distribution (`spmd_in` / `spmd_out`:
+mixed-radix digits over `counts`, each selecting a block of `blocks` along
+`dims`, or nothing for -1). The manifest repeats it with the position of
+every rank; the host splits an input into the ranks' blocks and assembles
+the result from them. Each PE sizes a host input to what it reads (a rank
+its block, a one-PE stage the whole tensor). `test/Dialect/Fabric/
+spmd_fused_group.mlir` checks the layout, primitives and manifest.
+
 De-risking principle: **P0 isolates runtime risk; P1 and P3 must prove the
 toolchain and the performance ceiling before P4 commits.** P3 and P4 carry most
 of the project's risk, so their exit criteria are the most concrete in this doc.
