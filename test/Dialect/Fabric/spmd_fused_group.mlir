@@ -2,6 +2,7 @@
 // RUN: cerebras-hlo-translate %s -o %t
 // RUN: FileCheck %s --check-prefix=LAYOUT --input-file=%t/layout.csl
 // RUN: FileCheck %s --check-prefix=PE --input-file=%t/pe.csl
+// RUN: FileCheck %s --check-prefix=BWD --input-file=%t/layout.csl
 // RUN: FileCheck %s --check-prefix=MANIFEST --input-file=%t/manifest.json
 //
 // An SPMD group (DESIGN.md §12.7): a @fused kernel with spmd_ranks = 3 runs
@@ -38,6 +39,13 @@
 // LAYOUT: @set_color_config(1, 0, gc2, .{ .routes = .{ .rx = .{ SOUTH }, .tx = .{ RAMP, WEST } } });
 // LAYOUT: @set_color_config(1, 1, gc1, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
 // LAYOUT: @set_color_config(1, 1, gc2, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ NORTH } } });
+// The backward chain for segmented broadcasts: rank 1 sends west on gc3,
+// rank 0 receives it from the east; rank 2 sends north on gc4, rank 1
+// receives it from the south.
+// BWD: @set_color_config(0, 0, gc3, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+// BWD: @set_color_config(1, 0, gc3, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+// BWD: @set_color_config(1, 0, gc4, .{ .routes = .{ .rx = .{ SOUTH }, .tx = .{ RAMP } } });
+// BWD: @set_color_config(1, 1, gc4, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ NORTH } } });
 
 // PE: param grp_base: i16;
 // PE: var grp_rank: i16 = 0;
@@ -47,6 +55,7 @@
 // PE: fn grp_bcast(src: [*]u32, s: i16, dst: [*]u32, n: i16) void {
 // PE: fn grp_send_next(src: [*]u32, n: i16) void {
 // PE: fn grp_recv_prev(dst: [*]u32, n: i16) void {
+// PE: fn grp_bcast_seg(src: [*]u32, s: i16, dst: [*]u32, n: i16, lo: i16, hi: i16) void {
 // PE: grp_rank = p - grp_base;
 // PE: if (grp_pos < 2) {
 // PE-NEXT: @initialize_queue(g_oq_e, .{ .color = ge_send });

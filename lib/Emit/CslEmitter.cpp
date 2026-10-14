@@ -7044,6 +7044,8 @@ const g_oq_e = @get_output_queue(5);
 const g_iq_e = @get_input_queue(5);
 const g_oq_b = @get_output_queue(6);
 const g_iq_b = @get_input_queue(6);
+const g_oq_w = @get_output_queue(7);
+const g_iq_w = @get_input_queue(7);
 var g_dummy = @zeros([1]u32);
 
 fn grp_bcast(src: [*]u32, s: i16, dst: [*]u32, n: i16) void {
@@ -7103,6 +7105,40 @@ fn grp_recv_prev(dst: [*]u32, n: i16) void {
   mdst = @set_dsd_base_addr(mdst, dst);
   mdst = @set_dsd_length(mdst, @bitcast(u16, n));
   @mov32(mdst, fin);
+}
+
+// Rank s's n words into dst on every rank of the segment [lo, hi) of
+// consecutive ranks holding the caller (s in it): down the forward chain
+// to hi - 1 and up the backward chain to lo, each rank storing and passing
+// them on. Segments are independent: every rank of a segment calls it with
+// the same s, n, lo, hi in the same order; ranks of other segments may be
+// in other calls.
+fn grp_bcast_seg(src: [*]u32, s: i16, dst: [*]u32, n: i16, lo: i16, hi: i16) void {
+  var mdst = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+  mdst = @set_dsd_base_addr(mdst, dst);
+  mdst = @set_dsd_length(mdst, @bitcast(u16, n));
+  var fout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_e });
+  fout = @set_dsd_length(fout, @bitcast(u16, n));
+  var wout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_w });
+  wout = @set_dsd_length(wout, @bitcast(u16, n));
+  if (grp_rank == s) {
+    var msrc = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+    msrc = @set_dsd_base_addr(msrc, src);
+    msrc = @set_dsd_length(msrc, @bitcast(u16, n));
+    @mov32(mdst, msrc);
+    if (grp_rank < hi - 1) { @mov32(fout, msrc); }
+    if (grp_rank > lo) { @mov32(wout, msrc); }
+  } else if (grp_rank > s) {
+    var fin = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_e });
+    fin = @set_dsd_length(fin, @bitcast(u16, n));
+    @mov32(mdst, fin);
+    if (grp_rank < hi - 1) { @mov32(fout, mdst); }
+  } else {
+    var win = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_w });
+    win = @set_dsd_length(win, @bitcast(u16, n));
+    @mov32(mdst, win);
+    if (grp_rank > lo) { @mov32(wout, mdst); }
+  }
 }
 )CSL";
 
@@ -7751,7 +7787,9 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
       // snake segments, so every group reuses the same three.
       os << "const gc0: color = @get_color(" << kGrpColor0 << ");\n"
          << "const gc1: color = @get_color(" << kGrpColor0 + 1 << ");\n"
-         << "const gc2: color = @get_color(" << kGrpColor0 + 2 << ");\n";
+         << "const gc2: color = @get_color(" << kGrpColor0 + 2 << ");\n"
+         << "const gc3: color = @get_color(" << kGrpColor0 + 3 << ");\n"
+         << "const gc4: color = @get_color(" << kGrpColor0 + 4 << ");\n";
     os << "\nconst memcpy = @import_module(\"<memcpy/get_params>\", "
           ".{ .width = "
        << W << ", .height = " << (H * T) << " });\n\n"
@@ -7785,7 +7823,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
              << (ranks[i] == 1 ? 3 : g == 0 ? 0 : g == ranks[i] - 1 ? 2 : 1)
              << ", .ge_send = " << (g % 2 ? "gc1" : "gc0")
              << ", .ge_recv = " << (g % 2 ? "gc0" : "gc1")
-             << ", .gbc = gc2,\n";
+             << ", .gbc = gc2, .gw_send = " << (g % 2 ? "gc3" : "gc4")
+             << ", .gw_recv = " << (g % 2 ? "gc4" : "gc3") << ",\n";
         os << "    .pe_id = " << i << ", .expected = " << inR[i].size()
            << ", .n_out = " << outR[i].size() << ",\n"
            << "    .in_color_a = " << inC(i, 0) << ", .in_color_b = "
@@ -7806,7 +7845,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
            << "    .memcpy_params = memcpy.get_params(" << gcol(p) << "),\n"
            << (anySpmd ? "    .grp_base = " + std::to_string(p) +
                              ", .grp_size = 1, .grp_pos = 3, .ge_send = gc0, "
-                             ".ge_recv = gc0, .gbc = gc0,\n"
+                             ".ge_recv = gc0, .gbc = gc0, .gw_send = gc0, "
+                             ".gw_recv = gc0,\n"
                        : std::string())
            << "    .pe_id = " << p << ", .expected = 0, .n_out = 0,\n"
            << "    .in_color_a = c0, .in_color_b = c0, .in_color_c = c0,\n"
@@ -7856,6 +7896,13 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
           cfg("gc2", fwd(p), "RAMP");
         else
           cfg("gc2", fwd(p), "RAMP, " + bwd(p));
+        // The backward chain (gc3 / gc4 alternating by parity): rank g
+        // sends to rank g - 1 on its gw_send, receives rank g + 1 on its
+        // gw_recv (segmented broadcasts, grp_bcast_seg).
+        if (g > 0)
+          cfg(g % 2 ? "gc3" : "gc4", "RAMP", bwd(p));
+        if (g < P - 1)
+          cfg(g % 2 ? "gc4" : "gc3", fwd(p), "RAMP");
       }
     }
     for (const DistInfo &d : uniqDists) {
@@ -7898,6 +7945,8 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
          << "param ge_send: color;\n"
          << "param ge_recv: color;\n"
          << "param gbc: color;\n"
+         << "param gw_send: color;\n"
+         << "param gw_recv: color;\n"
          << "const layout_mod = @import_module(\"<layout>\");\n"
          << "// This PE's rank in its SPMD group, from its coordinates (main).\n"
          << "var grp_rank: i16 = 0;\n";
@@ -8291,6 +8340,12 @@ FailureOr<EmitResult> emitGraphPipeline(ArrayRef<RectOp> rects,
          << "    }\n"
          << "    if (grp_pos == 2) {\n"
          << "      @initialize_queue(g_oq_b, .{ .color = gbc });\n"
+         << "    }\n"
+         << "    if (grp_pos > 0) {\n"
+         << "      @initialize_queue(g_oq_w, .{ .color = gw_send });\n"
+         << "    }\n"
+         << "    if (grp_pos < 2) {\n"
+         << "      @initialize_queue(g_iq_w, .{ .color = gw_recv });\n"
          << "    }\n"
          << "  }\n";
     for (const DistInfo &d : uniqDists)
