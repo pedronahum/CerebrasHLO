@@ -39,6 +39,12 @@ class CerebrasRuntime:
         # CEREBRASHLO_SIMFAB_TRACE=1 (only the simulator honours it).
         trace = os.environ.get("CEREBRASHLO_SIMFAB_TRACE") == "1"
         kwargs = {} if cmaddr or trace else {"suppress_simfab_trace": True}
+        # Simulator worker threads (SDK default 16): CEREBRASHLO_SIMFAB_THREADS.
+        # Small fabrics simulate fastest with one (a 17-tile program: 3.6 s
+        # with 1 thread, 15.7 s with 16, on a 4-vCPU VM).
+        threads = os.environ.get("CEREBRASHLO_SIMFAB_THREADS")
+        if threads and not cmaddr:
+            kwargs["simfab_numthreads"] = int(threads)
         self._runner = SdkRuntime(self.artifact_dir, cmaddr=cmaddr, **kwargs)
         self._loaded = False
 
