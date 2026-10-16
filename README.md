@@ -116,6 +116,14 @@ examples/p3_flash_attention/p3_flash.sh
 examples/p5_graph/run.sh               # two residual blocks, generic graph composer
 ```
 
+`runtime/cerebrashlo/cslc_driver.py` runs `cslc` under a watchdog: a
+compile that makes no CPU progress for 180 s (`CSLC_DRIVER_IDLE_TIMEOUT`) or
+runs past 2 h (`CSLC_DRIVER_TIMEOUT`) is killed and retried up to twice
+(`CSLC_DRIVER_RETRIES`), because `cslc` occasionally hangs in `futex_wait`.
+`CEREBRASHLO_SIMFAB_THREADS=<n>` sets the simulator's worker threads; the
+SDK default oversubscribes a small VM, and one thread is fastest on small
+fabrics.
+
 To run JAX or tlaloc programs, use
 [CerebrasStableHLO](https://github.com/pedronahum/CerebrasStableHLO).
 
