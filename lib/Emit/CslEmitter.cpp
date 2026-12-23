@@ -635,6 +635,11 @@ FailureOr<EmitResult> emitRowTiledKernel(ProgramOp program, RectOp rect,
   }
   // ---- pe.csl: each PE runs the kernel body on its Mt rows ----
   {
+    // @rmsnorm's eps comes from the kernel's `eps` attr (default 1e-5);
+    // gemm/gelu/add never read it, so the const is harmless for them.
+    double eps = 1.0e-5;
+    if (auto e = kernel->getAttrOfType<FloatAttr>("eps"))
+      eps = e.getValueAsDouble();
     llvm::raw_string_ostream os(result.peCsl);
     os << "// CerebrasHLO row-tiled " << callee
        << " — generated, do not edit.\n"
@@ -644,7 +649,7 @@ FailureOr<EmitResult> emitRowTiledKernel(ProgramOp program, RectOp rect,
        << "const sys_mod = @import_module(\"<memcpy/memcpy>\", "
           "memcpy_params);\n"
        << "const math    = @import_module(\"<math>\");\n"
-       << "const eps: f32 = 1.0e-5;\n\n";
+       << "const eps: f32 = " << llvm::format("%.8e", eps) << ";\n\n";
     for (const In &in : ins)
       os << "var " << in.name << " = @zeros([" << in.ext << "]f32);\n";
     os << "var " << outName << " = @zeros([Mt*N]f32);\n";
@@ -3746,6 +3751,7 @@ FailureOr<EmitResult> emitFlashAttention(ProgramOp program) {
 struct RmsNormSpec {
   int64_t rows = 0, d = 0;
   SmallVector<int64_t> shape;   // rank ≥ 2; manifest reports this verbatim.
+  double eps = 1.0e-5;          // read from the kernel's `eps` attr if present
   std::string xName, gName, yName;
   std::string kernelLoc;
 };
@@ -3822,6 +3828,8 @@ FailureOr<RmsNormSpec> matchRmsNorm(ProgramOp program) {
   s.gName = distG.getName().str();
   s.yName = collectY.getName().str();
   s.kernelLoc = locStr(kernel);
+  if (auto e = kernel->getAttrOfType<FloatAttr>("eps"))
+    s.eps = e.getValueAsDouble();
   return s;
 }
 
@@ -3837,7 +3845,7 @@ std::string buildRmsNormPeCsl(const RmsNormSpec &s) {
      << "const math = @import_module(\"<math>\");\n\n"
      << "const Rows: i16 = " << s.rows << ";\n"
      << "const D:    i16 = " << s.d << ";\n"
-     << "const eps:  f32 = 1.0e-5;\n\n"
+     << "const eps:  f32 = " << llvm::format("%.8e", s.eps) << ";\n\n"
      << "var " << X << ": [Rows*D]f32;\n"
      << "var " << G << ": [D]f32;\n"
      << "var " << Y << ": [Rows*D]f32;\n\n"
