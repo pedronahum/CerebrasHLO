@@ -1,0 +1,43 @@
+# CI: build + lit suite (no Lima VM required).
+# Needs Homebrew LLVM/MLIR 22; runs on a self-hosted macOS runner with it
+# preinstalled. Simulator examples need the cs_sdk Lima VM and run manually.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lit:
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preflight
+        run: |
+          set -e
+          # Verify LLVM 22 is available
+          /opt/homebrew/opt/llvm/bin/llvm-config --version | grep -q '^22\.' || {
+            echo "ERROR: LLVM 22 not found at /opt/homebrew/opt/llvm"
+            exit 1
+          }
+          # Verify Ninja is available
+          which ninja || { echo "ERROR: ninja not found"; exit 1; }
+          # Verify CMake is available
+          which cmake || { echo "ERROR: cmake not found"; exit 1; }
+          echo "Preflight OK: LLVM $(/opt/homebrew/opt/llvm/bin/llvm-config --version), ninja $(ninja --version), cmake $(cmake --version | head -1)"
+      - name: Configure
+        run: |
+          cmake -G Ninja -B build \
+            -DMLIR_DIR=/opt/homebrew/opt/llvm/lib/cmake/mlir \
+            -DLLVM_DIR=/opt/homebrew/opt/llvm/lib/cmake/llvm
+      - name: Build
+        run: cmake --build build
+      - name: Lit suite
+        run: cmake --build build --target check-cerebras-hlo
