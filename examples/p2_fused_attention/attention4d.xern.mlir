@@ -1,4 +1,4 @@
-"builtin.module"() <{sym_name = "/Users/pedro/programming/XERN/examples/01_attention.xern"}> ({
+"builtin.module"() <{sym_name = "XERN/examples/01_attention.xern"}> ({
   "xern.kernel"() <{any_layout = false, diff_order = 1 : i64, differentiable = false, function_type = (!xern.tensor<[<"Batch", -1>, <"Time", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>, !xern.tensor<[<"Batch", -1>, <"KeyTime", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>, !xern.tensor<[<"Batch", -1>, <"KeyTime", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>) -> !xern.tensor<[<"Batch", -1>, <"Time", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>, sym_name = "attention"}> ({
   ^bb0(%arg8: !xern.tensor<[<"Batch", -1>, <"Time", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>, %arg9: !xern.tensor<[<"Batch", -1>, <"KeyTime", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>, %arg10: !xern.tensor<[<"Batch", -1>, <"KeyTime", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>):
     %8 = "xat.quantize"(%arg9) <{target_dtype = "bf16"}> : (!xern.tensor<[<"Batch", -1>, <"KeyTime", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>) -> !xern.tensor<[<"Batch", -1>, <"KeyTime", -1>, <"Heads", -1>, <"HeadDim", -1>], f32>

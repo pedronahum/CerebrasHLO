@@ -1,4 +1,4 @@
-"builtin.module"() <{sym_name = "/Users/pedro/programming/XERN/examples/44_attention_smoke.xern"}> ({
+"builtin.module"() <{sym_name = "XERN/examples/44_attention_smoke.xern"}> ({
   "xern.kernel"() <{any_layout = false, diff_order = 1 : i64, differentiable = false, function_type = (!xern.tensor<[<"BatchHeads", -1>, <"Seq", -1>, <"HeadDim", -1>], f32>, !xern.tensor<[<"BatchHeads", -1>, <"KeySeq", -1>, <"HeadDim", -1>], f32>, !xern.tensor<[<"BatchHeads", -1>, <"KeySeq", -1>, <"HeadDim", -1>], f32>) -> !xern.tensor<[<"BatchHeads", -1>, <"Seq", -1>, <"HeadDim", -1>], f32>, sym_name = "attention_kernel"}> ({
   ^bb0(%arg0: !xern.tensor<[<"BatchHeads", -1>, <"Seq", -1>, <"HeadDim", -1>], f32>, %arg1: !xern.tensor<[<"BatchHeads", -1>, <"KeySeq", -1>, <"HeadDim", -1>], f32>, %arg2: !xern.tensor<[<"BatchHeads", -1>, <"KeySeq", -1>, <"HeadDim", -1>], f32>):
     %10 = "xat.quantize"(%arg1) <{target_dtype = "bf16"}> : (!xern.tensor<[<"BatchHeads", -1>, <"KeySeq", -1>, <"HeadDim", -1>], f32>) -> !xern.tensor<[<"BatchHeads", -1>, <"KeySeq", -1>, <"HeadDim", -1>], f32>

@@ -1,4 +1,4 @@
-"builtin.module"() <{sym_name = "/Users/pedro/programming/XERN/examples/14_megatron_tp.xern"}> ({
+"builtin.module"() <{sym_name = "XERN/examples/14_megatron_tp.xern"}> ({
   "sdy.mesh"() <{mesh = #sdy.mesh<["data"=2, "model"=4]>, sym_name = "cluster"}> : () -> ()
   "xern.kernel"() <{any_layout = false, diff_order = 1 : i64, differentiable = false, function_type = (!xern.tensor<[<"Batch", -1>, <"Seq", -1>, <"Dim", -1>], f32>, !xern.tensor<[<"Dim", -1>, <"Hidden", -1>], f32>) -> !xern.tensor<[<"Batch", -1>, <"Seq", -1>, <"Hidden", -1>], f32>, sym_name = "column_parallel"}> ({
   ^bb0(%arg15: !xern.tensor<[<"Batch", -1>, <"Seq", -1>, <"Dim", -1>], f32>, %arg16: !xern.tensor<[<"Dim", -1>, <"Hidden", -1>], f32>):

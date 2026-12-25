@@ -1,4 +1,4 @@
-"builtin.module"() <{sym_name = "/Users/pedro/programming/XERN/examples/42_fused_matmul_smoke.xern"}> ({
+"builtin.module"() <{sym_name = "XERN/examples/42_fused_matmul_smoke.xern"}> ({
   "xern.kernel"() <{any_layout = false, diff_order = 1 : i64, differentiable = false, function_type = (!xern.tensor<[<"Batch", -1>, <"K", -1>], f32>, !xern.tensor<[<"K", -1>, <"N", -1>], f32>, !xern.tensor<[<"N", -1>], f32>) -> !xern.tensor<[<"Batch", -1>, <"N", -1>], f32>, sym_name = "fused_matmul_kernel"}> ({
   ^bb0(%arg0: !xern.tensor<[<"Batch", -1>, <"K", -1>], f32>, %arg1: !xern.tensor<[<"K", -1>, <"N", -1>], f32>, %arg2: !xern.tensor<[<"N", -1>], f32>):
     %10 = "xat.fused_matmul"(%arg0, %arg1, %arg2) <{activation_kind = "none"}> : (!xern.tensor<[<"Batch", -1>, <"K", -1>], f32>, !xern.tensor<[<"K", -1>, <"N", -1>], f32>, !xern.tensor<[<"N", -1>], f32>) -> !xern.tensor<[<"Batch", -1>, <"N", -1>], f32>

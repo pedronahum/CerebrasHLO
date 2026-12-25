@@ -2,7 +2,7 @@
 
 **Status:** Draft v0.6 — P0–P4 complete; multi-kernel composition (B) under way
 **Last updated:** 2026-05-17
-**Repository:** `/Users/pedro/programming/CerebrasHLO` (standalone, sibling to `XERN/` and `MetalHLO/`)
+**Repository:** `~/programming/CerebrasHLO` (standalone, sibling to `XERN/` and `MetalHLO/`)
 
 CerebrasHLO is a standalone compiler + runtime that takes a high-level tensor
 program and executes it on the Cerebras Wafer-Scale Engine (WSE-2 / WSE-3). It
@@ -383,11 +383,11 @@ host) — the normal macOS workflow, not a blocker.
 | Item | Value |
 |---|---|
 | SDK version | 2.10.0 (`sdk-cbcore-2.10.0-sdk-202604101435-4586d3f0d8.sif`) |
-| SDK location | `/Users/pedro/programming/cerebras/sdk/` (shared host↔VM) |
+| SDK location | `~/programming/cerebras/sdk/` (shared host↔VM) |
 | Build/sim/CI host | Lima VM **`cs_sdk`** — Ubuntu, `aarch64`, kernel 6.8, 4 CPU / 4 GiB / 100 GiB |
 | Container runtime | `apptainer 1.5.0` (as `/usr/bin/singularity`) inside the VM |
 | Toolchain | `cslc`, `cs_python` — host wrapper scripts that exec `singularity` against the `.sif` |
-| Validation | ~56 SDK examples smoke-tested 2026-05-17 (gemv, pipeline, topics, FFT, BiCGStab, Cholesky, conjugate gradient, GEMM collectives, Mandelbrot, power method, PCG) — all passing; logs in `/Users/pedro/programming/cerebras/smoketest-logs/` |
+| Validation | ~56 SDK examples smoke-tested 2026-05-17 (gemv, pipeline, topics, FFT, BiCGStab, Cholesky, conjugate gradient, GEMM collectives, Mandelbrot, power method, PCG) — all passing; logs in `~/programming/cerebras/smoketest-logs/` |
 
 **Implications:**
 
@@ -1119,7 +1119,7 @@ Recorded in this session's project memory so it survives across sessions (and
 mirrored here at the project owner's request):
 
 - **CerebrasHLO** is a standalone repository at
-  `/Users/pedro/programming/CerebrasHLO`, sibling to `XERN/` and `MetalHLO/`: a
+  `~/programming/CerebrasHLO`, sibling to `XERN/` and `MetalHLO/`: a
   Cerebras WSE compiler + runtime for XERN. It is **not** a `TileBackend` inside
   XERN (§2) and **not** a MetalHLO clone (§3).
 - It is **a spatial kernel composer** (D5): it composes hand-tuned spatial CSL
@@ -1129,7 +1129,7 @@ mirrored here at the project owner's request):
   is **SdkRuntime** (no XLA / no PjRt backend). StableHLO/PJRT is **out of scope
   for v1** (D4).
 - The Cerebras SDK (v2.10.0) is installed at
-  `/Users/pedro/programming/cerebras/sdk/` and **works** — ~56 passing SDK
+  `~/programming/cerebras/sdk/` and **works** — ~56 passing SDK
   example smoke-tests on 2026-05-17.
 - Build / simulate / CI host is the **`cs_sdk` Lima VM** (Ubuntu, aarch64,
   apptainer 1.5.0). `cslc` / `cs_python` run only inside the VM.

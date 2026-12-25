@@ -1,4 +1,4 @@
-"builtin.module"() <{sym_name = "/Users/pedro/programming/XERN/examples/43_fused_swiglu_smoke.xern"}> ({
+"builtin.module"() <{sym_name = "XERN/examples/43_fused_swiglu_smoke.xern"}> ({
   "xern.kernel"() <{any_layout = false, diff_order = 1 : i64, differentiable = false, function_type = (!xern.tensor<[<"B", -1>, <"H", -1>], f32>, !xern.tensor<[<"H", -1>, <"I", -1>], f32>, !xern.tensor<[<"H", -1>, <"I", -1>], f32>, !xern.tensor<[<"I", -1>, <"H_out", -1>], f32>) -> !xern.tensor<[<"B", -1>, <"H_out", -1>], f32>, sym_name = "swiglu_kernel"}> ({
   ^bb0(%arg0: !xern.tensor<[<"B", -1>, <"H", -1>], f32>, %arg1: !xern.tensor<[<"H", -1>, <"I", -1>], f32>, %arg2: !xern.tensor<[<"H", -1>, <"I", -1>], f32>, %arg3: !xern.tensor<[<"I", -1>, <"H_out", -1>], f32>):
     %13 = "xat.fused_swiglu"(%arg0, %arg1, %arg2, %arg3) : (!xern.tensor<[<"B", -1>, <"H", -1>], f32>, !xern.tensor<[<"H", -1>, <"I", -1>], f32>, !xern.tensor<[<"H", -1>, <"I", -1>], f32>, !xern.tensor<[<"I", -1>, <"H_out", -1>], f32>) -> !xern.tensor<[<"B", -1>, <"H_out", -1>], f32>

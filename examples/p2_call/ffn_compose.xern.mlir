@@ -1,4 +1,4 @@
-"builtin.module"() <{sym_name = "/Users/pedro/programming/CerebrasHLO/examples/p2_call/ffn_compose.xern"}> ({
+"builtin.module"() <{sym_name = "CerebrasHLO/examples/p2_call/ffn_compose.xern"}> ({
   "xern.kernel"() <{any_layout = false, diff_order = 1 : i64, differentiable = false, function_type = (!xern.tensor<[<"B", 4>, <"D", 4>], f32>, !xern.tensor<[<"D", 4>, <"H", 8>], f32>) -> !xern.tensor<[<"B", 4>, <"H", 8>], f32>, sym_name = "proj_in"}> ({
   ^bb0(%arg5: !xern.tensor<[<"B", 4>, <"D", 4>], f32>, %arg6: !xern.tensor<[<"D", 4>, <"H", 8>], f32>):
     %8 = "xern.contract"(%arg5, %arg6) <{contracted_indices = ["D"]}> : (!xern.tensor<[<"B", 4>, <"D", 4>], f32>, !xern.tensor<[<"D", 4>, <"H", 8>], f32>) -> !xern.tensor<[<"B", 4>, <"H", 8>], f32>

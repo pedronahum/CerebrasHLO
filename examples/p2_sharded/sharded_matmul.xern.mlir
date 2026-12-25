@@ -1,4 +1,4 @@
-"builtin.module"() <{sym_name = "/Users/pedro/programming/CerebrasHLO/examples/p2_sharded/sharded_matmul.xern"}> ({
+"builtin.module"() <{sym_name = "CerebrasHLO/examples/p2_sharded/sharded_matmul.xern"}> ({
   "sdy.mesh"() <{mesh = #sdy.mesh<["data"=2, "model"=4]>, sym_name = "cluster"}> : () -> ()
   "xern.kernel"() <{any_layout = false, arg_shardings = [{kind = "none"}, {device_set = "cluster", kind = "shard", mesh_dim = "model", over_index = "N"}], diff_order = 1 : i64, differentiable = false, function_type = (!xern.tensor<[<"M", 4>, <"K", 4>], f32>, !xern.tensor<[<"K", 4>, <"N", 4>], f32>) -> !xern.tensor<[<"M", 4>, <"N", 4>], f32>, sym_name = "sharded_matmul"}> ({
   ^bb0(%arg0: !xern.tensor<[<"M", 4>, <"K", 4>], f32>, %arg1: !xern.tensor<[<"K", 4>, <"N", 4>], f32>):
