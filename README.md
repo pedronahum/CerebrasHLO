@@ -50,7 +50,7 @@ builds and runs on its own, but has no JAX or StableHLO front end.
   large for one PE's 48 KB runs across many.
 
 About 80 end-to-end examples run on the WSE simulator with numeric parity
-against NumPy, and the lit suite (76 tests) is green. Through
+against NumPy, and the lit suite (78 tests) is green. Through
 CerebrasStableHLO, tlaloc's device test suite runs on the simulator; its
 status is tracked in CerebrasStableHLO's KNOWN_ISSUES.md.
 

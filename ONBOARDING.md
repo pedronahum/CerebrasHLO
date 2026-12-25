@@ -7,20 +7,31 @@ is the *how*.
 
 ## 1. What CerebrasHLO is
 
-CerebrasHLO compiles **XERN** programs to the Cerebras Wafer-Scale Engine. It
-is a standalone repo — a sibling of `XERN/` — not a XERN backend: XERN's
-`TileBackend` is HBM-shaped and cannot express WSE spatial placement, and there
-is no Cerebras XLA/PjRt to compose against, so Cerebras gets its own compiler,
-IR, runtime, and toolchain (DESIGN.md §0, D5).
+CerebrasHLO is a compiler and runtime for the **Cerebras Wafer-Scale Engine**
+(WSE-2 / WSE-3). Programs are lowered through the **`fabric` MLIR dialect**,
+which models the wafer — PE rectangles, distributed tensor layouts
+(`!fabric.dtensor`), routing colours, dataflow tasks — composed into CSL from
+hand-tuned spatial kernels and generated per-PE code, compiled with `cslc` and
+run through the Cerebras SDK.
+
+It is the back end of **CerebrasStableHLO** (the sibling checkout), the PJRT
+plugin that brings JAX and tlaloc programs to the wafer: CerebrasStableHLO
+lowers StableHLO to Fabric IR and CerebrasHLO places, routes and emits it.
+CerebrasHLO also builds and runs standalone — see [README.md](README.md) for
+the which-repository-do-I-need table and the current status.
 
 It is a **spatial kernel composer** (D5): it composes hand-tuned spatial CSL
 kernels — GEMM, attention, norms — via a placement + routing layer. It does
 *not* do general auto-placement.
 
-Two IRs:
-- a graph level (reuses XERN's pattern recognizers), and
-- the **`fabric` MLIR dialect** that models the wafer: PE rectangles,
-  distributed tensor layouts (`!fabric.dtensor`), routing colours, dataflow.
+Two front doors into Fabric IR:
+
+- **`--stablehlo-to-fabric`** (in CerebrasStableHLO) — StableHLO from JAX /
+  tlaloc, the main path today; and
+- **`--xern-to-fabric`** (here, §6–§7) — XERN MLIR dumps, the original front
+  door. XERN's `TileBackend` is HBM-shaped and cannot express WSE spatial
+  placement, which is why Cerebras gets its own compiler, IR, runtime, and
+  toolchain (DESIGN.md §0, D5).
 
 ## 2. Prerequisites
 
@@ -64,18 +75,21 @@ python3 test/fuzz/fuzz_composer.py [iters] [seed]
 
 ## 4. The pipeline
 
-A XERN program reaches the WSE in five hops:
+A program reaches the WSE through Fabric IR, from either front door:
 
 ```
-program.xern
-  └─ xernc lower --stop-after=manual-computation   [XERN repo]  → Xern MLIR dump
-       └─ cerebras-hlo-opt --xern-to-fabric                     → Fabric IR
-            └─ cerebras-hlo-translate                           → CSL + manifest.json
-                 └─ cslc                            [cs_sdk VM] → WSE artifact
-                      └─ CerebrasHLO runtime         [cs_sdk VM] → run + verify
+ front door A: StableHLO (JAX / tlaloc, via CerebrasStableHLO)
+                 └─ --stablehlo-to-fabric          [CerebrasStableHLO repo]
+ front door B: XERN dump (xernc lower --stop-after=manual-computation)
+                 └─ cerebras-hlo-opt --xern-to-fabric
+                              ▼
+                          Fabric IR
+                              └─ cerebras-hlo-translate → CSL + manifest.json
+                                   └─ cslc      [cs_sdk VM] → WSE artifact
+                                        └─ CerebrasHLO runtime [cs_sdk VM] → run + verify
 ```
 
-The interception point is **after `ManualComputationPass`** in XERN's pass
+The XERN interception point is **after `ManualComputationPass`** in XERN's pass
 pipeline: autodiff and sharding lowering are done, SDY attributes are present,
 nothing has been lowered to StableHLO/TileIR yet (DESIGN.md §10).
 
@@ -155,8 +169,6 @@ dtype).
   targets.
 - **Generated CSL is gitignored** per example (`csl/`, `*.fabric.mlir`) — add
   the entry when you add an example.
-- **Commit messages** carry no AI/assistant attribution — match the existing
-  history.
 - **`xat` / `sdy` ops parse generically** — the import dialects register the
   dialect (so a dump parses) but mirror no ops; the front door walks ops by
   name. `-allow-unregistered-dialect` does *not* cover pretty-form dialect
